@@ -1,3 +1,8 @@
+use crate::core::{
+    capture::CaptureSource,
+    encode::EncoderMode,
+    output::{Output, OutputSink, OutputStatus},
+};
 use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
 use egui::{Color32, Context, RichText, Rounding, Stroke, Ui};
 use serde::{Deserialize, Serialize};
@@ -25,65 +30,6 @@ impl Panel {
             Panel::AudioMixer => "Audio Mixer",
             Panel::Controls => "Controls",
             Panel::MultiOutput => "Multi-Output",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum OutputService {
-    Twitch,
-    YouTube,
-    CustomRTMP,
-    LocalRecording,
-}
-
-impl OutputService {
-    fn label(&self) -> &str {
-        match self {
-            OutputService::Twitch => "Twitch",
-            OutputService::YouTube => "YouTube",
-            OutputService::CustomRTMP => "Custom RTMP",
-            OutputService::LocalRecording => "Local Recording",
-        }
-    }
-
-    fn all() -> Vec<OutputService> {
-        vec![
-            OutputService::Twitch,
-            OutputService::YouTube,
-            OutputService::CustomRTMP,
-            OutputService::LocalRecording,
-        ]
-    }
-}
-
-#[derive(Clone, Debug)]
-struct Output {
-    name: String,
-    service: OutputService,
-    status: String,
-    live: bool,
-    bitrate: u32,
-    independent_encoder: bool,
-    server: String,
-    stream_key: String,
-    // For local recording
-    recording_path: String,
-}
-
-impl Output {
-    fn new(service: OutputService) -> Self {
-        let name = service.label().to_string();
-        Self {
-            name,
-            service,
-            status: "Idle".to_string(),
-            live: false,
-            bitrate: 6000,
-            independent_encoder: false,
-            server: String::new(),
-            stream_key: String::new(),
-            recording_path: String::new(),
         }
     }
 }
@@ -117,6 +63,7 @@ pub struct ObsNextApp {
     selected_scene: usize,
     outputs: Vec<Output>,
     scenes: Vec<ImportedScene>,
+    preview_source: Option<CaptureSource>,
     show_import_dialog: bool,
     import_path: String,
     import_preview: Option<ImportSummary>,
@@ -177,15 +124,19 @@ impl ObsNextApp {
             },
         ];
 
+        let mut preview = CaptureSource::display("Main Display", 0);
+        let _ = preview.start();
+
         let mut app = Self {
             dock_state,
             selected_scene: 0,
             outputs: vec![
-                Output::new(OutputService::Twitch),
-                Output::new(OutputService::YouTube),
-                Output::new(OutputService::LocalRecording),
+                Output::rtmp("Twitch", "rtmp://live.twitch.tv/app", "", 6000, false),
+                Output::rtmp("YouTube", "rtmp://a.rtmp.youtube.com/live2", "", 6000, false),
+                Output::file("Local Recording", "", 6000, false),
             ],
             scenes: default_scenes,
+            preview_source: Some(preview),
             show_import_dialog: false,
             import_path: String::new(),
             import_preview: None,
@@ -548,6 +499,7 @@ impl eframe::App for ObsNextApp {
                     selected_scene: &mut self.selected_scene,
                     outputs: &mut self.outputs,
                     scenes: &self.scenes,
+                    preview_source: &self.preview_source,
                 },
             );
     }
@@ -557,6 +509,7 @@ struct PanelViewer<'a> {
     selected_scene: &'a mut usize,
     outputs: &'a mut Vec<Output>,
     scenes: &'a Vec<ImportedScene>,
+    preview_source: &'a Option<CaptureSource>,
 }
 
 impl<'a> TabViewer for PanelViewer<'a> {
@@ -577,7 +530,12 @@ impl<'a> TabViewer for PanelViewer<'a> {
                             .color(Color32::from_rgb(180, 180, 180)),
                     );
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Main preview stays large and focused").weak());
+                    if let Some(src) = self.preview_source {
+                        let status = if src.active { "Active" } else { "Inactive" };
+                        ui.label(RichText::new(format!("Display Capture · {}", status)).weak());
+                    } else {
+                        ui.label(RichText::new("No capture source").weak());
+                    }
                     ui.add_space(12.0);
                     ui.label(RichText::new("Tip: Drag panel tabs to undock them into floating windows.").small().weak());
                 });
@@ -690,7 +648,7 @@ impl<'a> TabViewer for PanelViewer<'a> {
                 ui.add_space(4.0);
 
                 for output in self.outputs.iter_mut() {
-                    let status_color = if output.live {
+                    let status_color = if output.status.is_live() {
                         Color32::from_rgb(0, 212, 255)
                     } else {
                         Color32::from_rgb(120, 120, 120)
@@ -704,17 +662,20 @@ impl<'a> TabViewer for PanelViewer<'a> {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&output.name).strong());
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(RichText::new(&output.status).color(status_color).small());
+                                    ui.label(RichText::new(output.status.label()).color(status_color).small());
                                 });
                             });
                             ui.add_space(2.0);
-                            ui.label(format!("{} · {} kbps", output.service.label(), output.bitrate));
+                            ui.label(format!("{} · {} kbps", output.sink.label(), output.encoder.bitrate));
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
-                                let btn_text = if output.live { "Stop" } else { "Start" };
+                                let btn_text = if output.status.is_live() { "Stop" } else { "Start" };
                                 if ui.small_button(btn_text).clicked() {
-                                    output.live = !output.live;
-                                    output.status = if output.live { "Live".into() } else { "Idle".into() };
+                                    if output.status.is_live() {
+                                        output.stop();
+                                    } else {
+                                        let _ = output.start();
+                                    }
                                 }
                             });
                         });
@@ -738,59 +699,58 @@ impl<'a> TabViewer for PanelViewer<'a> {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&output.name).strong());
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let color = if output.live {
+                                    let color = if output.status.is_live() {
                                         Color32::from_rgb(0, 212, 255)
                                     } else {
                                         Color32::GRAY
                                     };
-                                    ui.label(RichText::new(&output.status).color(color));
+                                    ui.label(RichText::new(output.status.label()).color(color));
                                 });
                             });
                             ui.add_space(6.0);
 
-                            ui.horizontal(|ui| {
-                                ui.label("Service:");
-                                egui::ComboBox::from_id_salt(format!("service_{}", i))
-                                    .selected_text(output.service.label())
-                                    .show_ui(ui, |ui| {
-                                        for svc in OutputService::all() {
-                                            ui.selectable_value(&mut output.service, svc.clone(), svc.label());
-                                        }
+                            match &mut output.sink {
+                                OutputSink::Rtmp { server, key } => {
+                                    ui.horizontal(|ui| {
+                                        ui.label("Server:");
+                                        ui.add(egui::TextEdit::singleline(server).desired_width(220.0));
                                     });
-                            });
-
-                            if matches!(output.service, OutputService::CustomRTMP) {
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.label("Server:");
-                                    ui.add(egui::TextEdit::singleline(&mut output.server).desired_width(220.0));
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("Key:");
-                                    ui.add(egui::TextEdit::singleline(&mut output.stream_key).password(true).desired_width(220.0));
-                                });
-                            } else if matches!(output.service, OutputService::LocalRecording) {
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.label("Path:");
-                                    ui.add(egui::TextEdit::singleline(&mut output.recording_path).desired_width(220.0));
-                                });
+                                    ui.horizontal(|ui| {
+                                        ui.label("Key:");
+                                        ui.add(egui::TextEdit::singleline(key).password(true).desired_width(220.0));
+                                    });
+                                }
+                                OutputSink::File { path } => {
+                                    ui.horizontal(|ui| {
+                                        ui.label("Path:");
+                                        ui.add(egui::TextEdit::singleline(path).desired_width(220.0));
+                                    });
+                                }
+                                OutputSink::VirtualCam => {
+                                    ui.label("Virtual Camera");
+                                }
                             }
 
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 ui.label("Bitrate:");
-                                ui.add(egui::DragValue::new(&mut output.bitrate).range(100..=50000).suffix(" kbps"));
+                                ui.add(egui::DragValue::new(&mut output.encoder.bitrate).range(100..=50000).suffix(" kbps"));
                             });
                             ui.add_space(4.0);
-                            ui.checkbox(&mut output.independent_encoder, "Independent encoder");
+                            let mut independent = matches!(output.encoder.mode, EncoderMode::Independent);
+                            if ui.checkbox(&mut independent, "Independent encoder").changed() {
+                                output.encoder.mode = if independent { EncoderMode::Independent } else { EncoderMode::Shared };
+                            }
 
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
-                                let btn = if output.live { "Stop" } else { "Start" };
+                                let btn = if output.status.is_live() { "Stop" } else { "Start" };
                                 if ui.button(btn).clicked() {
-                                    output.live = !output.live;
-                                    output.status = if output.live { "Live".into() } else { "Idle".into() };
+                                    if output.status.is_live() {
+                                        output.stop();
+                                    } else {
+                                        let _ = output.start();
+                                    }
                                 }
                                 if ui.button("Remove").clicked() {
                                     to_remove = Some(i);
@@ -807,16 +767,16 @@ impl<'a> TabViewer for PanelViewer<'a> {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if ui.button("+ Twitch").clicked() {
-                        self.outputs.push(Output::new(OutputService::Twitch));
+                        self.outputs.push(Output::rtmp("Twitch", "rtmp://live.twitch.tv/app", "", 6000, false));
                     }
                     if ui.button("+ YouTube").clicked() {
-                        self.outputs.push(Output::new(OutputService::YouTube));
+                        self.outputs.push(Output::rtmp("YouTube", "rtmp://a.rtmp.youtube.com/live2", "", 6000, false));
                     }
                     if ui.button("+ Custom RTMP").clicked() {
-                        self.outputs.push(Output::new(OutputService::CustomRTMP));
+                        self.outputs.push(Output::rtmp("Custom RTMP", "", "", 6000, false));
                     }
                     if ui.button("+ Recording").clicked() {
-                        self.outputs.push(Output::new(OutputService::LocalRecording));
+                        self.outputs.push(Output::file("Recording", "", 6000, false));
                     }
                 });
             }

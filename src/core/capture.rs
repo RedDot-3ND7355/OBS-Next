@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 #[derive(Debug, Clone)]
 pub enum CaptureKind {
     Display { index: u32 },
@@ -13,23 +11,25 @@ pub enum CaptureKind {
 pub struct CaptureSource {
     pub name: String,
     pub kind: CaptureKind,
-    // Later: platform handle / texture
+    pub active: bool,
 }
 
 impl CaptureSource {
-    pub fn new(name: impl Into<String>, kind: CaptureKind) -> Self {
+    pub fn display(name: impl Into<String>, index: u32) -> Self {
         Self {
             name: name.into(),
-            kind,
+            kind: CaptureKind::Display { index },
+            active: false,
         }
     }
 
     pub fn start(&mut self) -> Result<(), String> {
         // Stub: platform capture start
+        self.active = true;
         Ok(())
     }
 
     pub fn stop(&mut self) {
-        // Stub
+        self.active = false;
     }
 }

@@ -1,4 +1,4 @@
-use super::encode::EncoderSession;
+use super::encode::{EncoderMode, EncoderSession};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum OutputStatus {
@@ -8,7 +8,22 @@ pub enum OutputStatus {
     Error(String),
 }
 
-#[derive(Debug)]
+impl OutputStatus {
+    pub fn label(&self) -> String {
+        match self {
+            OutputStatus::Idle => "Idle".into(),
+            OutputStatus::Connecting => "Connecting".into(),
+            OutputStatus::Live => "Live".into(),
+            OutputStatus::Error(e) => format!("Error: {}", e),
+        }
+    }
+
+    pub fn is_live(&self) -> bool {
+        matches!(self, OutputStatus::Live)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum OutputSink {
     Rtmp {
         server: String,
@@ -20,6 +35,16 @@ pub enum OutputSink {
     VirtualCam,
 }
 
+impl OutputSink {
+    pub fn label(&self) -> &str {
+        match self {
+            OutputSink::Rtmp { .. } => "RTMP",
+            OutputSink::File { .. } => "File",
+            OutputSink::VirtualCam => "Virtual Cam",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Output {
     pub name: String,
@@ -29,6 +54,29 @@ pub struct Output {
 }
 
 impl Output {
+    pub fn rtmp(name: impl Into<String>, server: impl Into<String>, key: impl Into<String>, bitrate: u32, independent: bool) -> Self {
+        let mode = if independent { EncoderMode::Independent } else { EncoderMode::Shared };
+        Self {
+            name: name.into(),
+            sink: OutputSink::Rtmp {
+                server: server.into(),
+                key: key.into(),
+            },
+            encoder: EncoderSession::new(bitrate, mode),
+            status: OutputStatus::Idle,
+        }
+    }
+
+    pub fn file(name: impl Into<String>, path: impl Into<String>, bitrate: u32, independent: bool) -> Self {
+        let mode = if independent { EncoderMode::Independent } else { EncoderMode::Shared };
+        Self {
+            name: name.into(),
+            sink: OutputSink::File { path: path.into() },
+            encoder: EncoderSession::new(bitrate, mode),
+            status: OutputStatus::Idle,
+        }
+    }
+
     pub fn start(&mut self) -> Result<(), String> {
         self.status = OutputStatus::Connecting;
         self.encoder.start()?;
