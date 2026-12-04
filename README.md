@@ -32,14 +32,28 @@ This launches the UI prototype built with egui + egui_dock. You can already dock
 
 ## Status
 
-Early UI shell / scaffolding stage. Core functionality is stubbed so we can iterate on the interaction model first.
+UI shell + migration + multi-output foundation stage.
+
+### Done
+- Custom dark cyan theme matching design mockups
+- Preview-focused main window with dockable panels (Scenes, Sources, Audio Mixer, Controls, Multi-Output)
+- Native file picker for scene import
+- Named layouts (save/load under `layouts/`)
+- Multi-monitor layout persistence via full DockState serialization
+- Scene import with real source mapping, nested scene/group reporting, and unknown-type highlighting
+- Multi-output configuration (service selector, bitrate, independent encoder, Custom RTMP server/key, local recording path)
+
+### Next
+- Core modules (capture, compositing, encoding)
+- Real output status and pipeline
+- Profile import
 
 ## Goals
 
 - [x] Project structure and design docs
 - [x] Basic UI shell with docking system
-- [ ] Scene / profile import from existing OBS
-- [ ] Multi-output foundation
+- [x] Scene / profile import foundation
+- [x] Multi-output foundation
 - [ ] Core modules
 
 ## Documentation
@@ -49,6 +63,7 @@ Early UI shell / scaffolding stage. Core functionality is stubbed so we can iter
 - [Multi-Output](docs/MULTI_OUTPUT.md)
 - [Scene Import](docs/SCENE_IMPORT.md)
 - [Roadmap](docs/ROADMAP.md)
+- [Core Modules](docs/CORE.md)
 
 ## License
 
