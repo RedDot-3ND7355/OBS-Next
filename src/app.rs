@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
+use std::path::PathBuf;
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 enum Panel {
@@ -66,18 +67,19 @@ pub struct ObsNextApp {
     selected_scene: usize,
     outputs: Vec<Output>,
     scenes: Vec<ImportedScene>,
-    // Import dialog state
     show_import_dialog: bool,
     import_path: String,
     import_preview: Option<(String, Vec<ImportedScene>)>,
     import_error: Option<String>,
+    layout_name: String,
+    available_layouts: Vec<String>,
 }
 
 impl ObsNextApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_theme(&cc.egui_ctx);
 
-        let dock_state = Self::load_layout().unwrap_or_else(|| {
+        let dock_state = Self::load_layout("default").unwrap_or_else(|| {
             let mut dock_state = DockState::new(vec![Panel::Preview]);
             dock_state.main_surface_mut().split_left(
                 NodeIndex::root(),
@@ -92,7 +94,6 @@ impl ObsNextApp {
             dock_state
         });
 
-        // Default scenes with placeholder sources
         let default_scenes = vec![
             ImportedScene {
                 name: "Gaming".into(),
@@ -118,7 +119,7 @@ impl ObsNextApp {
             },
         ];
 
-        Self {
+        let mut app = Self {
             dock_state,
             selected_scene: 0,
             outputs: vec![
@@ -131,21 +132,46 @@ impl ObsNextApp {
             import_path: String::new(),
             import_preview: None,
             import_error: None,
-        }
+            layout_name: "default".into(),
+            available_layouts: Vec::new(),
+        };
+        app.refresh_layouts();
+        app
     }
 
-    fn load_layout() -> Option<DockState<Panel>> {
-        let path = "layout.json";
-        if let Ok(data) = fs::read_to_string(path) {
+    fn layouts_dir() -> PathBuf {
+        PathBuf::from("layouts")
+    }
+
+    fn layout_path(name: &str) -> PathBuf {
+        Self::layouts_dir().join(format!("{}.json", name))
+    }
+
+    fn refresh_layouts(&mut self) {
+        self.available_layouts.clear();
+        if let Ok(entries) = fs::read_dir(Self::layouts_dir()) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.path().file_stem().and_then(|s| s.to_str()) {
+                    self.available_layouts.push(name.to_string());
+                }
+            }
+        }
+        self.available_layouts.sort();
+    }
+
+    fn load_layout(name: &str) -> Option<DockState<Panel>> {
+        let path = Self::layout_path(name);
+        if let Ok(data) = fs::read_to_string(&path) {
             serde_json::from_str(&data).ok()
         } else {
             None
         }
     }
 
-    fn save_layout(&self) {
+    fn save_layout(&self, name: &str) {
+        let _ = fs::create_dir_all(Self::layouts_dir());
         if let Ok(json) = serde_json::to_string_pretty(&self.dock_state) {
-            let _ = fs::write("layout.json", json);
+            let _ = fs::write(Self::layout_path(name), json);
         }
     }
 
@@ -159,8 +185,7 @@ impl ObsNextApp {
             .unwrap_or("Untitled Collection")
             .to_string();
 
-        // Build map of all sources by name
-        let mut all_sources: HashMap<String, (String, String)> = HashMap::new(); // name -> (id, type)
+        let mut all_sources: HashMap<String, (String, String)> = HashMap::new();
         if let Some(sources) = json.get("sources").and_then(|v| v.as_array()) {
             for src in sources {
                 if let (Some(name), Some(id)) = (
@@ -199,7 +224,6 @@ impl ObsNextApp {
                                         .get(src_name)
                                         .cloned()
                                         .unwrap_or(("unknown".into(), "unknown".into()));
-                                    // Skip nested scenes/groups for the source list display
                                     if src_id != "scene" && src_id != "group" {
                                         scene_sources.push(SourceInfo {
                                             name: src_name.to_string(),
@@ -268,16 +292,33 @@ impl eframe::App for ObsNextApp {
                     }
                 });
                 ui.menu_button("Layouts", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Name:");
+                        ui.add(egui::TextEdit::singleline(&mut self.layout_name).desired_width(120.0));
+                    });
+                    ui.separator();
                     if ui.button("Save Current Layout").clicked() {
-                        self.save_layout();
-                        ui.close_menu();
-                    }
-                    if ui.button("Load Layout").clicked() {
-                        if let Some(loaded) = Self::load_layout() {
-                            self.dock_state = loaded;
+                        if !self.layout_name.trim().is_empty() {
+                            self.save_layout(&self.layout_name);
+                            self.refresh_layouts();
                         }
                         ui.close_menu();
                     }
+                    ui.separator();
+                    ui.label(RichText::new("Load Layout").weak());
+                    for name in self.available_layouts.clone() {
+                        if ui.button(&name).clicked() {
+                            if let Some(loaded) = Self::load_layout(&name) {
+                                self.dock_state = loaded;
+                                self.layout_name = name;
+                            }
+                            ui.close_menu();
+                        }
+                    }
+                    if self.available_layouts.is_empty() {
+                        ui.label(RichText::new("No saved layouts").weak());
+                    }
+                    ui.separator();
                     if ui.button("Reset to Default").clicked() {
                         let mut dock_state = DockState::new(vec![Panel::Preview]);
                         dock_state.main_surface_mut().split_left(
@@ -295,6 +336,8 @@ impl eframe::App for ObsNextApp {
                     }
                 });
                 ui.menu_button("View", |ui| {
+                    ui.label(RichText::new("Drag any tab to undock it into a floating window.").weak());
+                    ui.add_space(4.0);
                     if ui.button("Multi-Output Panel").clicked() {
                         ui.close_menu();
                     }
@@ -307,15 +350,20 @@ impl eframe::App for ObsNextApp {
             egui::Window::new("Import OBS Scene Collection")
                 .collapsible(false)
                 .resizable(true)
-                .default_width(520.0)
+                .default_width(560.0)
                 .show(ctx, |ui| {
                     ui.label("Select an OBS scene collection (.json) file:");
                     ui.add_space(4.0);
 
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.import_path).desired_width(380.0));
+                        ui.add(egui::TextEdit::singleline(&mut self.import_path).desired_width(400.0));
                         if ui.button("Browse...").clicked() {
-                            // Path entry for now
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("OBS Scene Collection", &["json"])
+                                .pick_file()
+                            {
+                                self.import_path = path.display().to_string();
+                            }
                         }
                     });
 
@@ -371,7 +419,7 @@ impl eframe::App for ObsNextApp {
                         });
                     } else if self.import_error.is_none() {
                         ui.add_space(8.0);
-                        ui.label(RichText::new("Enter a path and click Preview").weak());
+                        ui.label(RichText::new("Enter a path or click Browse, then Preview").weak());
                     }
                 });
         }
@@ -416,6 +464,8 @@ impl<'a> TabViewer for PanelViewer<'a> {
                     );
                     ui.add_space(8.0);
                     ui.label(RichText::new("Main preview stays large and focused").weak());
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("Tip: Drag panel tabs to undock them into floating windows.").small().weak());
                 });
             }
             Panel::Scenes => {
