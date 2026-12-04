@@ -57,7 +57,6 @@ impl Compositor {
         self.program_scene.and_then(|i| self.scenes.get_mut(i))
     }
 
-    /// Poll active sources and update preview frame info
     pub fn tick(&mut self) {
         if let Some(scene) = self.current_scene_mut() {
             for item in &mut scene.items {
@@ -90,7 +89,10 @@ impl Compositor {
         };
 
         if let Some(frame) = &self.last_preview {
-            format!("{} | {}x{}", base, frame.width, frame.height)
+            format!(
+                "{} | {}x{} ({} pixels)",
+                base, frame.width, frame.height, frame.pixel_count
+            )
         } else {
             base
         }
