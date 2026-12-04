@@ -1,7 +1,9 @@
 use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
 use egui::{Color32, Context, RichText, Rounding, Stroke, Ui};
+use serde::{Deserialize, Serialize};
+use std::fs;
 
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 enum Panel {
     Preview,
     Scenes,
@@ -51,19 +53,20 @@ impl ObsNextApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_theme(&cc.egui_ctx);
 
-        let mut dock_state = DockState::new(vec![Panel::Preview]);
-
-        dock_state.main_surface_mut().split_left(
-            NodeIndex::root(),
-            0.20,
-            vec![Panel::Scenes, Panel::Sources],
-        );
-
-        dock_state.main_surface_mut().split_right(
-            NodeIndex::root(),
-            0.22,
-            vec![Panel::AudioMixer, Panel::Controls],
-        );
+        let dock_state = Self::load_layout().unwrap_or_else(|| {
+            let mut dock_state = DockState::new(vec![Panel::Preview]);
+            dock_state.main_surface_mut().split_left(
+                NodeIndex::root(),
+                0.20,
+                vec![Panel::Scenes, Panel::Sources],
+            );
+            dock_state.main_surface_mut().split_right(
+                NodeIndex::root(),
+                0.22,
+                vec![Panel::AudioMixer, Panel::Controls],
+            );
+            dock_state
+        });
 
         Self {
             dock_state,
@@ -73,6 +76,21 @@ impl ObsNextApp {
                 Output::new("YouTube"),
                 Output::new("Local Recording"),
             ],
+        }
+    }
+
+    fn load_layout() -> Option<DockState<Panel>> {
+        let path = "layout.json";
+        if let Ok(data) = fs::read_to_string(path) {
+            serde_json::from_str(&data).ok()
+        } else {
+            None
+        }
+    }
+
+    fn save_layout(&self) {
+        if let Ok(json) = serde_json::to_string_pretty(&self.dock_state) {
+            let _ = fs::write("layout.json", json);
         }
     }
 }
@@ -116,9 +134,28 @@ impl eframe::App for ObsNextApp {
                 });
                 ui.menu_button("Layouts", |ui| {
                     if ui.button("Save Current Layout").clicked() {
+                        self.save_layout();
+                        ui.close_menu();
+                    }
+                    if ui.button("Load Layout").clicked() {
+                        if let Some(loaded) = Self::load_layout() {
+                            self.dock_state = loaded;
+                        }
                         ui.close_menu();
                     }
                     if ui.button("Reset to Default").clicked() {
+                        let mut dock_state = DockState::new(vec![Panel::Preview]);
+                        dock_state.main_surface_mut().split_left(
+                            NodeIndex::root(),
+                            0.20,
+                            vec![Panel::Scenes, Panel::Sources],
+                        );
+                        dock_state.main_surface_mut().split_right(
+                            NodeIndex::root(),
+                            0.22,
+                            vec![Panel::AudioMixer, Panel::Controls],
+                        );
+                        self.dock_state = dock_state;
                         ui.close_menu();
                     }
                 });
@@ -292,6 +329,7 @@ impl<'a> TabViewer for PanelViewer<'a> {
                 ui.separator();
                 ui.add_space(8.0);
 
+                let mut to_remove = None;
                 for (i, output) in self.outputs.iter_mut().enumerate() {
                     egui::Frame::none()
                         .fill(Color32::from_rgb(40, 40, 40))
@@ -317,11 +355,15 @@ impl<'a> TabViewer for PanelViewer<'a> {
                                     output.status = if output.live { "Live".into() } else { "Idle".into() };
                                 }
                                 if ui.button("Remove").clicked() {
-                                    // Mark for removal (simple approach)
+                                    to_remove = Some(i);
                                 }
                             });
                         });
                     ui.add_space(8.0);
+                }
+
+                if let Some(i) = to_remove {
+                    self.outputs.remove(i);
                 }
 
                 ui.add_space(4.0);
