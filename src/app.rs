@@ -54,12 +54,24 @@ impl Output {
 struct SourceInfo {
     name: String,
     source_type: String,
+    is_nested: bool,
 }
 
 #[derive(Clone, Debug)]
 struct ImportedScene {
     name: String,
     sources: Vec<SourceInfo>,
+    nested_count: usize,
+    unknown_count: usize,
+}
+
+#[derive(Clone, Debug)]
+struct ImportSummary {
+    collection_name: String,
+    scenes: Vec<ImportedScene>,
+    total_sources: usize,
+    total_nested: usize,
+    total_unknown: usize,
 }
 
 pub struct ObsNextApp {
@@ -69,7 +81,7 @@ pub struct ObsNextApp {
     scenes: Vec<ImportedScene>,
     show_import_dialog: bool,
     import_path: String,
-    import_preview: Option<(String, Vec<ImportedScene>)>,
+    import_preview: Option<ImportSummary>,
     import_error: Option<String>,
     layout_name: String,
     available_layouts: Vec<String>,
@@ -98,24 +110,32 @@ impl ObsNextApp {
             ImportedScene {
                 name: "Gaming".into(),
                 sources: vec![
-                    SourceInfo { name: "Display Capture".into(), source_type: "monitor_capture".into() },
-                    SourceInfo { name: "Webcam".into(), source_type: "dshow_input".into() },
+                    SourceInfo { name: "Display Capture".into(), source_type: "monitor_capture".into(), is_nested: false },
+                    SourceInfo { name: "Webcam".into(), source_type: "dshow_input".into(), is_nested: false },
                 ],
+                nested_count: 0,
+                unknown_count: 0,
             },
             ImportedScene {
                 name: "Just Chatting".into(),
                 sources: vec![
-                    SourceInfo { name: "Webcam".into(), source_type: "dshow_input".into() },
-                    SourceInfo { name: "Browser Source".into(), source_type: "browser_source".into() },
+                    SourceInfo { name: "Webcam".into(), source_type: "dshow_input".into(), is_nested: false },
+                    SourceInfo { name: "Browser Source".into(), source_type: "browser_source".into(), is_nested: false },
                 ],
+                nested_count: 0,
+                unknown_count: 0,
             },
             ImportedScene {
                 name: "IRL".into(),
-                sources: vec![SourceInfo { name: "Camera".into(), source_type: "dshow_input".into() }],
+                sources: vec![SourceInfo { name: "Camera".into(), source_type: "dshow_input".into(), is_nested: false }],
+                nested_count: 0,
+                unknown_count: 0,
             },
             ImportedScene {
                 name: "Starting Soon".into(),
-                sources: vec![SourceInfo { name: "Text Overlay".into(), source_type: "text_gdiplus".into() }],
+                sources: vec![SourceInfo { name: "Text Overlay".into(), source_type: "text_gdiplus".into(), is_nested: false }],
+                nested_count: 0,
+                unknown_count: 0,
             },
         ];
 
@@ -175,7 +195,7 @@ impl ObsNextApp {
         }
     }
 
-    fn parse_obs_collection(path: &str) -> Result<(String, Vec<ImportedScene>), String> {
+    fn parse_obs_collection(path: &str) -> Result<ImportSummary, String> {
         let data = fs::read_to_string(path).map_err(|e| format!("Failed to read file: {}", e))?;
         let json: Value = serde_json::from_str(&data).map_err(|e| format!("Invalid JSON: {}", e))?;
 
@@ -202,6 +222,10 @@ impl ObsNextApp {
         }
 
         let mut scenes = Vec::new();
+        let mut total_sources = 0;
+        let mut total_nested = 0;
+        let mut total_unknown = 0;
+
         if let Some(sources) = json.get("sources").and_then(|v| v.as_array()) {
             for src in sources {
                 if let Some(id) = src.get("id").and_then(|v| v.as_str()) {
@@ -213,6 +237,9 @@ impl ObsNextApp {
                             .to_string();
 
                         let mut scene_sources = Vec::new();
+                        let mut nested_count = 0;
+                        let mut unknown_count = 0;
+
                         if let Some(items) = src
                             .get("settings")
                             .and_then(|s| s.get("items"))
@@ -224,19 +251,34 @@ impl ObsNextApp {
                                         .get(src_name)
                                         .cloned()
                                         .unwrap_or(("unknown".into(), "unknown".into()));
-                                    if src_id != "scene" && src_id != "group" {
-                                        scene_sources.push(SourceInfo {
-                                            name: src_name.to_string(),
-                                            source_type: src_type,
-                                        });
+
+                                    let is_nested = src_id == "scene" || src_id == "group";
+                                    if is_nested {
+                                        nested_count += 1;
                                     }
+                                    if src_type == "unknown" {
+                                        unknown_count += 1;
+                                    }
+
+                                    // Include nested for reporting, but mark them
+                                    scene_sources.push(SourceInfo {
+                                        name: src_name.to_string(),
+                                        source_type: if is_nested { format!("nested {}", src_type) } else { src_type },
+                                        is_nested,
+                                    });
                                 }
                             }
                         }
 
+                        total_sources += scene_sources.len();
+                        total_nested += nested_count;
+                        total_unknown += unknown_count;
+
                         scenes.push(ImportedScene {
                             name: scene_name,
                             sources: scene_sources,
+                            nested_count,
+                            unknown_count,
                         });
                     }
                 }
@@ -247,7 +289,13 @@ impl ObsNextApp {
             return Err("No scenes found in collection".into());
         }
 
-        Ok((collection_name, scenes))
+        Ok(ImportSummary {
+            collection_name,
+            scenes,
+            total_sources,
+            total_nested,
+            total_unknown,
+        })
     }
 }
 
@@ -345,18 +393,17 @@ impl eframe::App for ObsNextApp {
             });
         });
 
-        // Import dialog
         if self.show_import_dialog {
             egui::Window::new("Import OBS Scene Collection")
                 .collapsible(false)
                 .resizable(true)
-                .default_width(560.0)
+                .default_width(600.0)
                 .show(ctx, |ui| {
                     ui.label("Select an OBS scene collection (.json) file:");
                     ui.add_space(4.0);
 
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.import_path).desired_width(400.0));
+                        ui.add(egui::TextEdit::singleline(&mut self.import_path).desired_width(420.0));
                         if ui.button("Browse...").clicked() {
                             if let Some(path) = rfd::FileDialog::new()
                                 .add_filter("OBS Scene Collection", &["json"])
@@ -387,29 +434,59 @@ impl eframe::App for ObsNextApp {
                         ui.colored_label(Color32::from_rgb(255, 100, 100), err);
                     }
 
-                    if let Some((collection_name, scenes)) = &self.import_preview {
+                    if let Some(summary) = &self.import_preview {
                         ui.add_space(12.0);
                         ui.separator();
                         ui.add_space(8.0);
-                        ui.label(RichText::new(format!("Collection: {}", collection_name)).strong());
+                        ui.label(RichText::new(format!("Collection: {}", summary.collection_name)).strong());
                         ui.add_space(4.0);
-                        ui.label(format!("{} scene(s) found:", scenes.len()));
+                        ui.label(format!(
+                            "{} scene(s) · {} source(s) · {} nested · {} unknown",
+                            summary.scenes.len(),
+                            summary.total_sources,
+                            summary.total_nested,
+                            summary.total_unknown
+                        ));
+                        if summary.total_unknown > 0 || summary.total_nested > 0 {
+                            ui.colored_label(
+                                Color32::from_rgb(255, 180, 80),
+                                "Nested scenes/groups and unknown types are noted below",
+                            );
+                        }
                         ui.add_space(4.0);
 
-                        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                            for scene in scenes {
+                        egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                            for scene in &summary.scenes {
                                 ui.label(RichText::new(&scene.name).strong());
-                                for src in &scene.sources {
-                                    ui.label(format!("    • {} ({})", src.name, src.source_type));
+                                if scene.nested_count > 0 || scene.unknown_count > 0 {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "  ({} nested, {} unknown)",
+                                            scene.nested_count, scene.unknown_count
+                                        ))
+                                        .small()
+                                        .weak(),
+                                    );
                                 }
-                                ui.add_space(4.0);
+                                for src in &scene.sources {
+                                    let color = if src.is_nested || src.source_type.contains("unknown") {
+                                        Color32::from_rgb(255, 180, 80)
+                                    } else {
+                                        Color32::WHITE
+                                    };
+                                    ui.colored_label(
+                                        color,
+                                        format!("    • {} ({})", src.name, src.source_type),
+                                    );
+                                }
+                                ui.add_space(6.0);
                             }
                         });
 
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
                             if ui.button(RichText::new("Import").color(Color32::from_rgb(0, 212, 255))).clicked() {
-                                self.scenes = scenes.clone();
+                                self.scenes = summary.scenes.clone();
                                 self.selected_scene = 0;
                                 self.show_import_dialog = false;
                             }
@@ -517,13 +594,23 @@ impl<'a> TabViewer for PanelViewer<'a> {
                         ui.label(RichText::new("No sources in this scene").weak());
                     } else {
                         for src in &scene.sources {
+                            let bg = if src.is_nested {
+                                Color32::from_rgb(50, 45, 30)
+                            } else {
+                                Color32::from_rgb(40, 40, 40)
+                            };
                             egui::Frame::none()
-                                .fill(Color32::from_rgb(40, 40, 40))
+                                .fill(bg)
                                 .rounding(Rounding::same(6.0))
                                 .inner_margin(egui::Margin::symmetric(8.0, 6.0))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.label(&src.name);
+                                        let name_text = if src.is_nested {
+                                            RichText::new(&src.name).italics()
+                                        } else {
+                                            RichText::new(&src.name)
+                                        };
+                                        ui.label(name_text);
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                             ui.label(RichText::new(&src.source_type).small().weak());
                                         });
