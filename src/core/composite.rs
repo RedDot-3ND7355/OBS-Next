@@ -1,4 +1,4 @@
-use super::capture::{CaptureKind, CaptureSource};
+use super::capture::{CaptureKind, CaptureSource, FrameInfo};
 
 #[derive(Debug)]
 pub struct SceneItem {
@@ -32,6 +32,7 @@ impl Scene {
 pub struct Compositor {
     pub scenes: Vec<Scene>,
     pub program_scene: Option<usize>,
+    pub last_preview: Option<FrameInfo>,
 }
 
 impl Compositor {
@@ -56,9 +57,22 @@ impl Compositor {
         self.program_scene.and_then(|i| self.scenes.get_mut(i))
     }
 
-    /// Stub render: returns a description of what would be shown
+    /// Poll active sources and update preview frame info
+    pub fn tick(&mut self) {
+        if let Some(scene) = self.current_scene_mut() {
+            for item in &mut scene.items {
+                if item.visible && item.source.active {
+                    item.source.poll_frame();
+                    if let Some(info) = &item.source.last_frame {
+                        self.last_preview = Some(info.clone());
+                    }
+                }
+            }
+        }
+    }
+
     pub fn preview_description(&self) -> String {
-        match self.current_scene() {
+        let base = match self.current_scene() {
             Some(scene) => {
                 let visible: Vec<_> = scene
                     .items
@@ -73,6 +87,12 @@ impl Compositor {
                 }
             }
             None => "No scene selected".into(),
+        };
+
+        if let Some(frame) = &self.last_preview {
+            format!("{} | {}x{}", base, frame.width, frame.height)
+        } else {
+            base
         }
     }
 }
