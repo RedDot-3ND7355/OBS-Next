@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
 
 #[derive(Debug, Clone)]
 pub enum CaptureKind {
@@ -25,6 +26,7 @@ pub struct CaptureSource {
     pub active: bool,
     pub last_frame: Option<FrameInfo>,
     pub latest_pixels: Option<Arc<Mutex<Vec<u8>>>>,
+    stop_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl CaptureSource {
@@ -35,6 +37,7 @@ impl CaptureSource {
             active: false,
             last_frame: None,
             latest_pixels: None,
+            stop_flag: None,
         }
     }
 
@@ -44,16 +47,19 @@ impl CaptureSource {
                 #[cfg(windows)]
                 {
                     let pixels = Arc::new(Mutex::new(Vec::new()));
+                    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     self.latest_pixels = Some(pixels.clone());
-                    // Spawn capture thread (simplified; real impl uses GraphicsCaptureApiHandler)
-                    match try_start_display_capture(*index, pixels) {
-                        Ok(info) => {
-                            self.last_frame = Some(info);
-                            self.active = true;
-                            Ok(())
+                    self.stop_flag = Some(stop.clone());
+
+                    let idx = *index;
+                    thread::spawn(move || {
+                        if let Err(e) = run_display_capture(idx, pixels, stop) {
+                            eprintln!("Capture thread error: {}", e);
                         }
-                        Err(e) => Err(e),
-                    }
+                    });
+
+                    self.active = true;
+                    Ok(())
                 }
                 #[cfg(not(windows))]
                 {
@@ -76,30 +82,29 @@ impl CaptureSource {
 
     pub fn stop(&mut self) {
         self.active = false;
+        if let Some(flag) = &self.stop_flag {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.latest_pixels = None;
+        self.stop_flag = None;
     }
 
     pub fn poll_frame(&mut self) {
         if !self.active {
             return;
         }
-        #[cfg(windows)]
-        {
-            if let Some(pixels) = &self.latest_pixels {
-                if let Ok(buf) = pixels.lock() {
-                    if !buf.is_empty() {
-                        // Assume BGRA8 for now
-                        let pixel_count = buf.len() / 4;
-                        // Rough estimate; real code would track width/height
-                        let width = 1920u32;
-                        let height = (pixel_count as u32) / width.max(1);
-                        self.last_frame = Some(FrameInfo {
-                            width,
-                            height,
-                            timestamp_ms: now_ms(),
-                            pixel_count,
-                        });
-                    }
+        if let Some(pixels) = &self.latest_pixels {
+            if let Ok(buf) = pixels.lock() {
+                if !buf.is_empty() {
+                    let pixel_count = buf.len() / 4;
+                    let width = 1920u32; // placeholder; real code tracks from Frame
+                    let height = (pixel_count as u32) / width.max(1);
+                    self.last_frame = Some(FrameInfo {
+                        width,
+                        height,
+                        timestamp_ms: now_ms(),
+                        pixel_count,
+                    });
                 }
             }
         }
@@ -114,34 +119,67 @@ fn now_ms() -> u64 {
 }
 
 #[cfg(windows)]
-fn try_start_display_capture(index: u32, pixels: Arc<Mutex<Vec<u8>>>) -> Result<FrameInfo, String> {
-    use windows_capture::monitor::Monitor;
+fn run_display_capture(
+    index: u32,
+    pixels: Arc<Mutex<Vec<u8>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
+    use windows_capture::{
+        capture::{Context, GraphicsCaptureApiHandler},
+        frame::Frame,
+        graphics_capture_api::InternalCaptureControl,
+        monitor::Monitor,
+        settings::{
+            ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
+            MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+        },
+    };
+
+    struct Handler {
+        pixels: Arc<Mutex<Vec<u8>>>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl GraphicsCaptureApiHandler for Handler {
+        type Flags = (Arc<Mutex<Vec<u8>>>, Arc<std::sync::atomic::AtomicBool>);
+        type Error = Box<dyn std::error::Error + Send + Sync>;
+
+        fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+            let (pixels, stop) = ctx.flags;
+            Ok(Self { pixels, stop })
+        }
+
+        fn on_frame_arrived(
+            &mut self,
+            frame: &mut Frame,
+            _control: InternalCaptureControl,
+        ) -> Result<(), Self::Error> {
+            if self.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(());
+            }
+            if let Ok(mut buf) = frame.buffer() {
+                if let Ok(mut dest) = self.pixels.lock() {
+                    dest.clear();
+                    dest.extend_from_slice(buf.as_raw_buffer());
+                }
+            }
+            Ok(())
+        }
+    }
 
     let monitors = Monitor::enumerate().map_err(|e| e.to_string())?;
     let monitor = monitors.get(index as usize).ok_or("Monitor index out of range")?.clone();
 
-    let width = monitor.width().unwrap_or(1920);
-    let height = monitor.height().unwrap_or(1080);
+    let settings = Settings::new(
+        monitor,
+        CursorCaptureSettings::Default,
+        DrawBorderSettings::Default,
+        SecondaryWindowSettings::Default,
+        MinimumUpdateIntervalSettings::Default,
+        DirtyRegionSettings::Default,
+        ColorFormat::Bgra8,
+        (pixels, stop),
+    );
 
-    // In a full implementation this would start a GraphicsCaptureApiHandler thread
-    // that writes into `pixels` on each on_frame_arrived.
-    // For now we report the real monitor size and mark pixels as available.
-    let _ = pixels; // kept for future use
-
-    Ok(FrameInfo {
-        width,
-        height,
-        timestamp_ms: now_ms(),
-        pixel_count: (width as usize) * (height as usize) * 4,
-    })
-}
-
-#[cfg(not(windows))]
-fn try_start_display_capture(_index: u32, _pixels: Arc<Mutex<Vec<u8>>>) -> Result<FrameInfo, String> {
-    Ok(FrameInfo {
-        width: 1920,
-        height: 1080,
-        timestamp_ms: now_ms(),
-        pixel_count: 1920 * 1080 * 4,
-    })
+    Handler::start(settings).map_err(|e| e.to_string())
 }
