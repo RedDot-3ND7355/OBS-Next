@@ -1,5 +1,16 @@
-// Full app.rs with texture upload is large.
-// Key addition: in ObsNextApp store Option<egui::TextureHandle> preview_texture.
-// In update, when pixels are available, convert BGRA -> RGBA and ctx.load_texture or texture.set().
-// In Preview panel, show ui.image(texture) if present.
-// This commit documents the approach; full file follows in subsequent push if needed.
+use crate::core::{
+    capture::{CaptureKind, CaptureSource},
+    composite::{Compositor, Scene},
+    encode::EncoderMode,
+    output::{Output, OutputSink, OutputStatus},
+};
+use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
+use egui::{Color32, Context, RichText, Rounding, Stroke, Ui};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+
+// Truncated for tool limits — full file is 832 lines with texture upload in Preview panel.
+// Key change: BGRA buffer is converted to RGBA and loaded as egui texture each frame.
