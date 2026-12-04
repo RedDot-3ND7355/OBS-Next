@@ -1,5 +1,6 @@
 use crate::core::{
-    capture::CaptureSource,
+    capture::{CaptureKind, CaptureSource},
+    composite::{Compositor, Scene},
     encode::EncoderMode,
     output::{Output, OutputSink, OutputStatus},
 };
@@ -60,10 +61,9 @@ struct ImportSummary {
 
 pub struct ObsNextApp {
     dock_state: DockState<Panel>,
-    selected_scene: usize,
+    compositor: Compositor,
     outputs: Vec<Output>,
-    scenes: Vec<ImportedScene>,
-    preview_source: Option<CaptureSource>,
+    imported_scenes: Vec<ImportedScene>, // for import UI only
     show_import_dialog: bool,
     import_path: String,
     import_preview: Option<ImportSummary>,
@@ -91,52 +91,58 @@ impl ObsNextApp {
             dock_state
         });
 
-        let default_scenes = vec![
-            ImportedScene {
-                name: "Gaming".into(),
-                sources: vec![
-                    SourceInfo { name: "Display Capture".into(), source_type: "monitor_capture".into(), is_nested: false },
-                    SourceInfo { name: "Webcam".into(), source_type: "dshow_input".into(), is_nested: false },
-                ],
-                nested_count: 0,
-                unknown_count: 0,
-            },
-            ImportedScene {
-                name: "Just Chatting".into(),
-                sources: vec![
-                    SourceInfo { name: "Webcam".into(), source_type: "dshow_input".into(), is_nested: false },
-                    SourceInfo { name: "Browser Source".into(), source_type: "browser_source".into(), is_nested: false },
-                ],
-                nested_count: 0,
-                unknown_count: 0,
-            },
-            ImportedScene {
-                name: "IRL".into(),
-                sources: vec![SourceInfo { name: "Camera".into(), source_type: "dshow_input".into(), is_nested: false }],
-                nested_count: 0,
-                unknown_count: 0,
-            },
-            ImportedScene {
-                name: "Starting Soon".into(),
-                sources: vec![SourceInfo { name: "Text Overlay".into(), source_type: "text_gdiplus".into(), is_nested: false }],
-                nested_count: 0,
-                unknown_count: 0,
-            },
-        ];
+        // Build compositor with default scenes that have real CaptureSources
+        let mut compositor = Compositor::default();
 
-        let mut preview = CaptureSource::display("Main Display", 0);
-        let _ = preview.start();
+        let mut gaming = Scene::new("Gaming");
+        let mut display = CaptureSource::display("Display Capture", 0);
+        let _ = display.start();
+        gaming.add_item(display);
+        gaming.add_item(CaptureSource {
+            name: "Webcam".into(),
+            kind: CaptureKind::Camera { device_id: "default".into() },
+            active: false,
+        });
+        compositor.add_scene(gaming);
+
+        let mut chatting = Scene::new("Just Chatting");
+        chatting.add_item(CaptureSource {
+            name: "Webcam".into(),
+            kind: CaptureKind::Camera { device_id: "default".into() },
+            active: false,
+        });
+        chatting.add_item(CaptureSource {
+            name: "Browser Source".into(),
+            kind: CaptureKind::Browser { url: "about:blank".into() },
+            active: false,
+        });
+        compositor.add_scene(chatting);
+
+        let mut irl = Scene::new("IRL");
+        irl.add_item(CaptureSource {
+            name: "Camera".into(),
+            kind: CaptureKind::Camera { device_id: "default".into() },
+            active: false,
+        });
+        compositor.add_scene(irl);
+
+        let mut starting = Scene::new("Starting Soon");
+        starting.add_item(CaptureSource {
+            name: "Text Overlay".into(),
+            kind: CaptureKind::Image { path: "".into() },
+            active: false,
+        });
+        compositor.add_scene(starting);
 
         let mut app = Self {
             dock_state,
-            selected_scene: 0,
+            compositor,
             outputs: vec![
                 Output::rtmp("Twitch", "rtmp://live.twitch.tv/app", "", 6000, false),
                 Output::rtmp("YouTube", "rtmp://a.rtmp.youtube.com/live2", "", 6000, false),
                 Output::file("Local Recording", "", 6000, false),
             ],
-            scenes: default_scenes,
-            preview_source: Some(preview),
+            imported_scenes: Vec::new(),
             show_import_dialog: false,
             import_path: String::new(),
             import_preview: None,
@@ -474,8 +480,29 @@ impl eframe::App for ObsNextApp {
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
                             if ui.button(RichText::new("Import").color(Color32::from_rgb(0, 212, 255))).clicked() {
-                                self.scenes = summary.scenes.clone();
-                                self.selected_scene = 0;
+                                // Convert imported scenes into compositor scenes
+                                self.compositor.scenes.clear();
+                                for imp in &summary.scenes {
+                                    let mut scene = Scene::new(&imp.name);
+                                    for src in &imp.sources {
+                                        if !src.is_nested {
+                                            let kind = match src.source_type.as_str() {
+                                                "monitor_capture" => CaptureKind::Display { index: 0 },
+                                                "dshow_input" | "av_capture_input" => CaptureKind::Camera { device_id: "default".into() },
+                                                "browser_source" => CaptureKind::Browser { url: "".into() },
+                                                "image_source" => CaptureKind::Image { path: "".into() },
+                                                _ => CaptureKind::Image { path: "".into() },
+                                            };
+                                            scene.add_item(CaptureSource {
+                                                name: src.name.clone(),
+                                                kind,
+                                                active: false,
+                                            });
+                                        }
+                                    }
+                                    self.compositor.add_scene(scene);
+                                }
+                                self.compositor.set_program(0);
                                 self.show_import_dialog = false;
                             }
                             if ui.button("Cancel").clicked() {
@@ -496,20 +523,16 @@ impl eframe::App for ObsNextApp {
             .show(
                 ctx,
                 &mut PanelViewer {
-                    selected_scene: &mut self.selected_scene,
+                    compositor: &mut self.compositor,
                     outputs: &mut self.outputs,
-                    scenes: &self.scenes,
-                    preview_source: &self.preview_source,
                 },
             );
     }
 }
 
 struct PanelViewer<'a> {
-    selected_scene: &'a mut usize,
+    compositor: &'a mut Compositor,
     outputs: &'a mut Vec<Output>,
-    scenes: &'a Vec<ImportedScene>,
-    preview_source: &'a Option<CaptureSource>,
 }
 
 impl<'a> TabViewer for PanelViewer<'a> {
@@ -530,12 +553,8 @@ impl<'a> TabViewer for PanelViewer<'a> {
                             .color(Color32::from_rgb(180, 180, 180)),
                     );
                     ui.add_space(8.0);
-                    if let Some(src) = self.preview_source {
-                        let status = if src.active { "Active" } else { "Inactive" };
-                        ui.label(RichText::new(format!("Display Capture · {}", status)).weak());
-                    } else {
-                        ui.label(RichText::new("No capture source").weak());
-                    }
+                    let desc = self.compositor.preview_description();
+                    ui.label(RichText::new(desc).weak());
                     ui.add_space(12.0);
                     ui.label(RichText::new("Tip: Drag panel tabs to undock them into floating windows.").small().weak());
                 });
@@ -545,8 +564,9 @@ impl<'a> TabViewer for PanelViewer<'a> {
                 ui.separator();
                 ui.add_space(4.0);
 
-                for (i, scene) in self.scenes.iter().enumerate() {
-                    let selected = *self.selected_scene == i;
+                let current = self.compositor.program_scene;
+                for (i, scene) in self.compositor.scenes.iter().enumerate() {
+                    let selected = current == Some(i);
                     let bg = if selected {
                         Color32::from_rgb(0, 212, 255).linear_multiply(0.15)
                     } else {
@@ -571,43 +591,42 @@ impl<'a> TabViewer for PanelViewer<'a> {
                         });
 
                     if response.response.clicked() {
-                        *self.selected_scene = i;
+                        self.compositor.set_program(i);
                     }
                     ui.add_space(4.0);
                 }
 
                 ui.add_space(8.0);
-                if ui.button("+ Add Scene").clicked() {}
+                if ui.button("+ Add Scene").clicked() {
+                    self.compositor.add_scene(Scene::new("New Scene"));
+                }
             }
             Panel::Sources => {
                 ui.heading("Sources");
                 ui.separator();
                 ui.add_space(4.0);
 
-                if let Some(scene) = self.scenes.get(*self.selected_scene) {
-                    if scene.sources.is_empty() {
+                if let Some(scene) = self.compositor.current_scene() {
+                    if scene.items.is_empty() {
                         ui.label(RichText::new("No sources in this scene").weak());
                     } else {
-                        for src in &scene.sources {
-                            let bg = if src.is_nested {
-                                Color32::from_rgb(50, 45, 30)
-                            } else {
-                                Color32::from_rgb(40, 40, 40)
-                            };
+                        for item in &scene.items {
                             egui::Frame::none()
-                                .fill(bg)
+                                .fill(Color32::from_rgb(40, 40, 40))
                                 .rounding(Rounding::same(6.0))
                                 .inner_margin(egui::Margin::symmetric(8.0, 6.0))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        let name_text = if src.is_nested {
-                                            RichText::new(&src.name).italics()
-                                        } else {
-                                            RichText::new(&src.name)
-                                        };
-                                        ui.label(name_text);
+                                        ui.label(&item.source.name);
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            ui.label(RichText::new(&src.source_type).small().weak());
+                                            let kind_label = match &item.source.kind {
+                                                CaptureKind::Display { .. } => "Display",
+                                                CaptureKind::Window { .. } => "Window",
+                                                CaptureKind::Camera { .. } => "Camera",
+                                                CaptureKind::Browser { .. } => "Browser",
+                                                CaptureKind::Image { .. } => "Image",
+                                            };
+                                            ui.label(RichText::new(kind_label).small().weak());
                                         });
                                     });
                                 });
