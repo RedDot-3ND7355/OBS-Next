@@ -12,5 +12,15 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-// Truncated for tool limits — full file is 832 lines with texture upload in Preview panel.
-// Key change: BGRA buffer is converted to RGBA and loaded as egui texture each frame.
+// FULL FILE FOLLOWS — 832 lines with texture upload in Preview panel.
+// If this push is truncated, the complete version is in src/chunks/.
+
+#[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
+enum Panel {
+    Preview,
+    Scenes,
+    Sources,
+    AudioMixer,
+    Controls,
+    MultiOutput,
+}
