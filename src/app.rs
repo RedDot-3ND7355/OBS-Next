@@ -2,8 +2,8 @@ use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
 use egui::{Color32, Context, RichText, Rounding, Stroke, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 enum Panel {
@@ -33,6 +33,8 @@ struct Output {
     name: String,
     status: String,
     live: bool,
+    bitrate: u32,
+    independent_encoder: bool,
 }
 
 impl Output {
@@ -41,21 +43,29 @@ impl Output {
             name: name.to_string(),
             status: "Idle".to_string(),
             live: false,
+            bitrate: 6000,
+            independent_encoder: false,
         }
     }
 }
 
 #[derive(Clone, Debug)]
+struct SourceInfo {
+    name: String,
+    source_type: String,
+}
+
+#[derive(Clone, Debug)]
 struct ImportedScene {
     name: String,
-    source_count: usize,
+    sources: Vec<SourceInfo>,
 }
 
 pub struct ObsNextApp {
     dock_state: DockState<Panel>,
     selected_scene: usize,
     outputs: Vec<Output>,
-    scenes: Vec<String>,
+    scenes: Vec<ImportedScene>,
     // Import dialog state
     show_import_dialog: bool,
     import_path: String,
@@ -82,6 +92,32 @@ impl ObsNextApp {
             dock_state
         });
 
+        // Default scenes with placeholder sources
+        let default_scenes = vec![
+            ImportedScene {
+                name: "Gaming".into(),
+                sources: vec![
+                    SourceInfo { name: "Display Capture".into(), source_type: "monitor_capture".into() },
+                    SourceInfo { name: "Webcam".into(), source_type: "dshow_input".into() },
+                ],
+            },
+            ImportedScene {
+                name: "Just Chatting".into(),
+                sources: vec![
+                    SourceInfo { name: "Webcam".into(), source_type: "dshow_input".into() },
+                    SourceInfo { name: "Browser Source".into(), source_type: "browser_source".into() },
+                ],
+            },
+            ImportedScene {
+                name: "IRL".into(),
+                sources: vec![SourceInfo { name: "Camera".into(), source_type: "dshow_input".into() }],
+            },
+            ImportedScene {
+                name: "Starting Soon".into(),
+                sources: vec![SourceInfo { name: "Text Overlay".into(), source_type: "text_gdiplus".into() }],
+            },
+        ];
+
         Self {
             dock_state,
             selected_scene: 0,
@@ -90,12 +126,7 @@ impl ObsNextApp {
                 Output::new("YouTube"),
                 Output::new("Local Recording"),
             ],
-            scenes: vec![
-                "Gaming".into(),
-                "Just Chatting".into(),
-                "IRL".into(),
-                "Starting Soon".into(),
-            ],
+            scenes: default_scenes,
             show_import_dialog: false,
             import_path: String::new(),
             import_preview: None,
@@ -122,11 +153,28 @@ impl ObsNextApp {
         let data = fs::read_to_string(path).map_err(|e| format!("Failed to read file: {}", e))?;
         let json: Value = serde_json::from_str(&data).map_err(|e| format!("Invalid JSON: {}", e))?;
 
-        let name = json
+        let collection_name = json
             .get("name")
             .and_then(|v| v.as_str())
             .unwrap_or("Untitled Collection")
             .to_string();
+
+        // Build map of all sources by name
+        let mut all_sources: HashMap<String, (String, String)> = HashMap::new(); // name -> (id, type)
+        if let Some(sources) = json.get("sources").and_then(|v| v.as_array()) {
+            for src in sources {
+                if let (Some(name), Some(id)) = (
+                    src.get("name").and_then(|v| v.as_str()),
+                    src.get("id").and_then(|v| v.as_str()),
+                ) {
+                    let versioned = src
+                        .get("versioned_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(id);
+                    all_sources.insert(name.to_string(), (id.to_string(), versioned.to_string()));
+                }
+            }
+        }
 
         let mut scenes = Vec::new();
         if let Some(sources) = json.get("sources").and_then(|v| v.as_array()) {
@@ -138,15 +186,33 @@ impl ObsNextApp {
                             .and_then(|v| v.as_str())
                             .unwrap_or("Unnamed")
                             .to_string();
-                        let source_count = src
+
+                        let mut scene_sources = Vec::new();
+                        if let Some(items) = src
                             .get("settings")
                             .and_then(|s| s.get("items"))
                             .and_then(|i| i.as_array())
-                            .map(|a| a.len())
-                            .unwrap_or(0);
+                        {
+                            for item in items {
+                                if let Some(src_name) = item.get("name").and_then(|v| v.as_str()) {
+                                    let (src_id, src_type) = all_sources
+                                        .get(src_name)
+                                        .cloned()
+                                        .unwrap_or(("unknown".into(), "unknown".into()));
+                                    // Skip nested scenes/groups for the source list display
+                                    if src_id != "scene" && src_id != "group" {
+                                        scene_sources.push(SourceInfo {
+                                            name: src_name.to_string(),
+                                            source_type: src_type,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+
                         scenes.push(ImportedScene {
                             name: scene_name,
-                            source_count,
+                            sources: scene_sources,
                         });
                     }
                 }
@@ -157,7 +223,7 @@ impl ObsNextApp {
             return Err("No scenes found in collection".into());
         }
 
-        Ok((name, scenes))
+        Ok((collection_name, scenes))
     }
 }
 
@@ -241,15 +307,15 @@ impl eframe::App for ObsNextApp {
             egui::Window::new("Import OBS Scene Collection")
                 .collapsible(false)
                 .resizable(true)
-                .default_width(500.0)
+                .default_width(520.0)
                 .show(ctx, |ui| {
                     ui.label("Select an OBS scene collection (.json) file:");
                     ui.add_space(4.0);
 
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.import_path).desired_width(360.0));
+                        ui.add(egui::TextEdit::singleline(&mut self.import_path).desired_width(380.0));
                         if ui.button("Browse...").clicked() {
-                            // Simple path entry for now; file dialog can be added later
+                            // Path entry for now
                         }
                     });
 
@@ -282,17 +348,20 @@ impl eframe::App for ObsNextApp {
                         ui.label(format!("{} scene(s) found:", scenes.len()));
                         ui.add_space(4.0);
 
-                        egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                             for scene in scenes {
-                                ui.label(format!("• {} ({} items)", scene.name, scene.source_count));
+                                ui.label(RichText::new(&scene.name).strong());
+                                for src in &scene.sources {
+                                    ui.label(format!("    • {} ({})", src.name, src.source_type));
+                                }
+                                ui.add_space(4.0);
                             }
                         });
 
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
                             if ui.button(RichText::new("Import").color(Color32::from_rgb(0, 212, 255))).clicked() {
-                                // Stub: replace current scenes with imported ones
-                                self.scenes = scenes.iter().map(|s| s.name.clone()).collect();
+                                self.scenes = scenes.clone();
                                 self.selected_scene = 0;
                                 self.show_import_dialog = false;
                             }
@@ -325,7 +394,7 @@ impl eframe::App for ObsNextApp {
 struct PanelViewer<'a> {
     selected_scene: &'a mut usize,
     outputs: &'a mut Vec<Output>,
-    scenes: &'a Vec<String>,
+    scenes: &'a Vec<ImportedScene>,
 }
 
 impl<'a> TabViewer for PanelViewer<'a> {
@@ -354,7 +423,7 @@ impl<'a> TabViewer for PanelViewer<'a> {
                 ui.separator();
                 ui.add_space(4.0);
 
-                for (i, name) in self.scenes.iter().enumerate() {
+                for (i, scene) in self.scenes.iter().enumerate() {
                     let selected = *self.selected_scene == i;
                     let bg = if selected {
                         Color32::from_rgb(0, 212, 255).linear_multiply(0.15)
@@ -369,11 +438,11 @@ impl<'a> TabViewer for PanelViewer<'a> {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let text = if selected {
-                                    RichText::new(name)
+                                    RichText::new(&scene.name)
                                         .color(Color32::from_rgb(0, 212, 255))
                                         .strong()
                                 } else {
-                                    RichText::new(name)
+                                    RichText::new(&scene.name)
                                 };
                                 ui.label(text);
                             });
@@ -393,15 +462,26 @@ impl<'a> TabViewer for PanelViewer<'a> {
                 ui.separator();
                 ui.add_space(4.0);
 
-                for source in ["Display Capture", "Webcam", "Browser Source", "Text Overlay"] {
-                    egui::Frame::none()
-                        .fill(Color32::from_rgb(40, 40, 40))
-                        .rounding(Rounding::same(6.0))
-                        .inner_margin(egui::Margin::symmetric(8.0, 6.0))
-                        .show(ui, |ui| {
-                            ui.label(source);
-                        });
-                    ui.add_space(4.0);
+                if let Some(scene) = self.scenes.get(*self.selected_scene) {
+                    if scene.sources.is_empty() {
+                        ui.label(RichText::new("No sources in this scene").weak());
+                    } else {
+                        for src in &scene.sources {
+                            egui::Frame::none()
+                                .fill(Color32::from_rgb(40, 40, 40))
+                                .rounding(Rounding::same(6.0))
+                                .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(&src.name);
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            ui.label(RichText::new(&src.source_type).small().weak());
+                                        });
+                                    });
+                                });
+                            ui.add_space(4.0);
+                        }
+                    }
                 }
 
                 ui.add_space(8.0);
@@ -453,6 +533,8 @@ impl<'a> TabViewer for PanelViewer<'a> {
                                     ui.label(RichText::new(&output.status).color(status_color).small());
                                 });
                             });
+                            ui.add_space(2.0);
+                            ui.label(format!("{} kbps", output.bitrate));
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 let btn_text = if output.live { "Stop" } else { "Start" };
@@ -488,6 +570,15 @@ impl<'a> TabViewer for PanelViewer<'a> {
                                     ui.label(RichText::new(&output.status).color(color));
                                 });
                             });
+                            ui.add_space(6.0);
+
+                            ui.horizontal(|ui| {
+                                ui.label("Bitrate:");
+                                ui.add(egui::DragValue::new(&mut output.bitrate).range(100..=50000).suffix(" kbps"));
+                            });
+                            ui.add_space(4.0);
+                            ui.checkbox(&mut output.independent_encoder, "Independent encoder");
+
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
                                 let btn = if output.live { "Stop" } else { "Start" };
