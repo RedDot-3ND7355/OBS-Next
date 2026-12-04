@@ -22,17 +22,33 @@ The UI prioritizes breathing room. The main window stays focused on the preview.
 
 Multi-output is treated as a primary feature rather than an afterthought or external plugin.
 
+## Getting Started
+
+```bash
+cargo run
+```
+
+This launches the UI prototype built with egui + egui_dock. You can already dock, undock, and rearrange panels.
+
 ## Status
 
-Early planning / scaffolding stage.
+Early UI shell / scaffolding stage. Core functionality is stubbed so we can iterate on the interaction model first.
 
 ## Goals
 
-- [ ] Project structure and build system
-- [ ] Basic UI shell with docking system
+- [x] Project structure and design docs
+- [x] Basic UI shell with docking system
 - [ ] Scene / profile import from existing OBS
 - [ ] Multi-output foundation
-- [ ] Core Rust modules (hybrid approach)
+- [ ] Core modules
+
+## Documentation
+
+- [Architecture](docs/ARCHITECTURE.md)
+- [UI Design](docs/UI.md)
+- [Multi-Output](docs/MULTI_OUTPUT.md)
+- [Scene Import](docs/SCENE_IMPORT.md)
+- [Roadmap](docs/ROADMAP.md)
 
 ## License
 

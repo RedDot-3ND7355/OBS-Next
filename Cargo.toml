@@ -1,0 +1,12 @@
+[package]
+name = "obs-next"
+version = "0.1.0"
+edition = "2021"
+authors = ["RedDot-3ND7355"]
+description = "OBS Next — modern reimagining of OBS Studio"
+license = "GPL-2.0-or-later"
+
+[dependencies]
+eframe = "0.31"
+egui = "0.31"
+egui_dock = "0.16"
