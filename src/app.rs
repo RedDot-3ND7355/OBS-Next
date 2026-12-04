@@ -29,23 +29,61 @@ impl Panel {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum OutputService {
+    Twitch,
+    YouTube,
+    CustomRTMP,
+    LocalRecording,
+}
+
+impl OutputService {
+    fn label(&self) -> &str {
+        match self {
+            OutputService::Twitch => "Twitch",
+            OutputService::YouTube => "YouTube",
+            OutputService::CustomRTMP => "Custom RTMP",
+            OutputService::LocalRecording => "Local Recording",
+        }
+    }
+
+    fn all() -> Vec<OutputService> {
+        vec![
+            OutputService::Twitch,
+            OutputService::YouTube,
+            OutputService::CustomRTMP,
+            OutputService::LocalRecording,
+        ]
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Output {
     name: String,
+    service: OutputService,
     status: String,
     live: bool,
     bitrate: u32,
     independent_encoder: bool,
+    server: String,
+    stream_key: String,
+    // For local recording
+    recording_path: String,
 }
 
 impl Output {
-    fn new(name: &str) -> Self {
+    fn new(service: OutputService) -> Self {
+        let name = service.label().to_string();
         Self {
-            name: name.to_string(),
+            name,
+            service,
             status: "Idle".to_string(),
             live: false,
             bitrate: 6000,
             independent_encoder: false,
+            server: String::new(),
+            stream_key: String::new(),
+            recording_path: String::new(),
         }
     }
 }
@@ -143,9 +181,9 @@ impl ObsNextApp {
             dock_state,
             selected_scene: 0,
             outputs: vec![
-                Output::new("Twitch"),
-                Output::new("YouTube"),
-                Output::new("Local Recording"),
+                Output::new(OutputService::Twitch),
+                Output::new(OutputService::YouTube),
+                Output::new(OutputService::LocalRecording),
             ],
             scenes: default_scenes,
             show_import_dialog: false,
@@ -260,7 +298,6 @@ impl ObsNextApp {
                                         unknown_count += 1;
                                     }
 
-                                    // Include nested for reporting, but mark them
                                     scene_sources.push(SourceInfo {
                                         name: src_name.to_string(),
                                         source_type: if is_nested { format!("nested {}", src_type) } else { src_type },
@@ -671,7 +708,7 @@ impl<'a> TabViewer for PanelViewer<'a> {
                                 });
                             });
                             ui.add_space(2.0);
-                            ui.label(format!("{} kbps", output.bitrate));
+                            ui.label(format!("{} · {} kbps", output.service.label(), output.bitrate));
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 let btn_text = if output.live { "Stop" } else { "Start" };
@@ -687,6 +724,8 @@ impl<'a> TabViewer for PanelViewer<'a> {
             Panel::MultiOutput => {
                 ui.heading("Multi-Output");
                 ui.separator();
+                ui.add_space(4.0);
+                ui.label(RichText::new("Independent encoder = separate encode per output (higher CPU). Shared = one encode, multiple destinations.").small().weak());
                 ui.add_space(8.0);
 
                 let mut to_remove = None;
@@ -709,6 +748,36 @@ impl<'a> TabViewer for PanelViewer<'a> {
                             });
                             ui.add_space(6.0);
 
+                            ui.horizontal(|ui| {
+                                ui.label("Service:");
+                                egui::ComboBox::from_id_salt(format!("service_{}", i))
+                                    .selected_text(output.service.label())
+                                    .show_ui(ui, |ui| {
+                                        for svc in OutputService::all() {
+                                            ui.selectable_value(&mut output.service, svc.clone(), svc.label());
+                                        }
+                                    });
+                            });
+
+                            if matches!(output.service, OutputService::CustomRTMP) {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Server:");
+                                    ui.add(egui::TextEdit::singleline(&mut output.server).desired_width(220.0));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Key:");
+                                    ui.add(egui::TextEdit::singleline(&mut output.stream_key).password(true).desired_width(220.0));
+                                });
+                            } else if matches!(output.service, OutputService::LocalRecording) {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Path:");
+                                    ui.add(egui::TextEdit::singleline(&mut output.recording_path).desired_width(220.0));
+                                });
+                            }
+
+                            ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 ui.label("Bitrate:");
                                 ui.add(egui::DragValue::new(&mut output.bitrate).range(100..=50000).suffix(" kbps"));
@@ -736,9 +805,20 @@ impl<'a> TabViewer for PanelViewer<'a> {
                 }
 
                 ui.add_space(4.0);
-                if ui.button("+ Add Output").clicked() {
-                    self.outputs.push(Output::new("Custom RTMP"));
-                }
+                ui.horizontal(|ui| {
+                    if ui.button("+ Twitch").clicked() {
+                        self.outputs.push(Output::new(OutputService::Twitch));
+                    }
+                    if ui.button("+ YouTube").clicked() {
+                        self.outputs.push(Output::new(OutputService::YouTube));
+                    }
+                    if ui.button("+ Custom RTMP").clicked() {
+                        self.outputs.push(Output::new(OutputService::CustomRTMP));
+                    }
+                    if ui.button("+ Recording").clicked() {
+                        self.outputs.push(Output::new(OutputService::LocalRecording));
+                    }
+                });
             }
         }
     }
