@@ -1,10 +1,11 @@
 mod app;
+mod core;
 
-fn main() -> eframe::Result {
+fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1400.0, 900.0])
-            .with_title("OBS Next"),
+            .with_inner_size([1280.0, 720.0])
+            .with_min_inner_size([800.0, 600.0]),
         ..Default::default()
     };
 
