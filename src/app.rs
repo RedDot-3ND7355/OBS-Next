@@ -11,6 +11,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 pub enum Panel {
@@ -71,23 +72,30 @@ pub struct ObsNextApp {
     layout_name: String,
     available_layouts: Vec<String>,
     preview_texture: Option<egui::TextureHandle>,
-    last_texture_ts: u64,
+    last_texture_update: Instant,
 }
 
 impl ObsNextApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_theme(&cc.egui_ctx);
 
-        // Always start with a fresh, wider layout (ignore old narrow saved layout)
+        // Fraction is the share the *old* node keeps.
+        // split_left(0.72) => left panel gets ~28% (enough for scene names).
+        // Then split that left node vertically so Scenes is on top, Sources below.
         let mut dock_state = DockState::new(vec![Panel::Preview]);
-        dock_state.main_surface_mut().split_left(
+        let [preview_node, left_node] = dock_state.main_surface_mut().split_left(
             NodeIndex::root(),
-            0.25,
-            vec![Panel::Scenes, Panel::Sources],
+            0.72,
+            vec![Panel::Scenes],
+        );
+        dock_state.main_surface_mut().split_below(
+            left_node,
+            0.55,
+            vec![Panel::Sources],
         );
         dock_state.main_surface_mut().split_right(
-            NodeIndex::root(),
-            0.22,
+            preview_node,
+            0.78,
             vec![Panel::AudioMixer, Panel::Controls],
         );
 
@@ -129,7 +137,7 @@ impl ObsNextApp {
             layout_name: "default".into(),
             available_layouts: Vec::new(),
             preview_texture: None,
-            last_texture_ts: 0,
+            last_texture_update: Instant::now() - Duration::from_secs(1),
         };
         app.refresh_layouts();
         app
@@ -193,7 +201,8 @@ fn setup_theme(ctx: &Context) {
 impl eframe::App for ObsNextApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.compositor.tick();
-        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        // Slower repaint so the UI stays responsive
+        ctx.request_repaint_after(Duration::from_millis(50));
 
         egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
@@ -229,14 +238,19 @@ impl eframe::App for ObsNextApp {
                     ui.separator();
                     if ui.button("Reset to Default").clicked() {
                         let mut dock_state = DockState::new(vec![Panel::Preview]);
-                        dock_state.main_surface_mut().split_left(
+                        let [preview_node, left_node] = dock_state.main_surface_mut().split_left(
                             NodeIndex::root(),
-                            0.25,
-                            vec![Panel::Scenes, Panel::Sources],
+                            0.72,
+                            vec![Panel::Scenes],
+                        );
+                        dock_state.main_surface_mut().split_below(
+                            left_node,
+                            0.55,
+                            vec![Panel::Sources],
                         );
                         dock_state.main_surface_mut().split_right(
-                            NodeIndex::root(),
-                            0.22,
+                            preview_node,
+                            0.78,
                             vec![Panel::AudioMixer, Panel::Controls],
                         );
                         self.dock_state = Some(dock_state);
@@ -355,28 +369,40 @@ impl TabViewer for ObsNextApp {
                     ui.label(RichText::new(desc).small().weak());
                     ui.add_space(6.0);
 
-                    if let Some(scene) = self.compositor.current_scene() {
-                        if let Some(item) = scene.items.iter().find(|i| i.visible && i.source.active) {
-                            if let Some(info) = &item.source.last_frame {
-                                if info.timestamp_ms != self.last_texture_ts {
-                                    if let Some(pixels) = &item.source.latest_pixels {
-                                        if let Ok(buf) = pixels.lock() {
-                                            if !buf.is_empty() {
-                                                let w = info.width as usize;
-                                                let h = info.height as usize;
-                                                if w > 0 && h > 0 && buf.len() >= w * h * 4 {
-                                                    let mut rgba = Vec::with_capacity(w * h * 4);
-                                                    for chunk in buf.chunks_exact(4).take(w * h) {
-                                                        rgba.extend_from_slice(&[chunk[2], chunk[1], chunk[0], chunk[3]]);
+                    // Throttle texture uploads to ~8 fps so the UI stays responsive
+                    let now = Instant::now();
+                    if now.duration_since(self.last_texture_update) > Duration::from_millis(125) {
+                        if let Some(scene) = self.compositor.current_scene() {
+                            if let Some(item) = scene.items.iter().find(|i| i.visible && i.source.active) {
+                                if let Some(pixels) = &item.source.latest_pixels {
+                                    if let Ok(buf) = pixels.lock() {
+                                        if !buf.is_empty() {
+                                            let src_w = item.source.last_frame.as_ref().map(|f| f.width as usize).unwrap_or(0);
+                                            let src_h = item.source.last_frame.as_ref().map(|f| f.height as usize).unwrap_or(0);
+                                            if src_w > 0 && src_h > 0 && buf.len() >= src_w * src_h * 4 {
+                                                // Downsample to max 640 wide for the preview texture
+                                                let max_w = 640usize;
+                                                let scale = if src_w > max_w { src_w as f32 / max_w as f32 } else { 1.0 };
+                                                let dst_w = (src_w as f32 / scale) as usize;
+                                                let dst_h = (src_h as f32 / scale) as usize;
+                                                let mut rgba = Vec::with_capacity(dst_w * dst_h * 4);
+                                                for y in 0..dst_h {
+                                                    let sy = ((y as f32 * scale) as usize).min(src_h - 1);
+                                                    for x in 0..dst_w {
+                                                        let sx = ((x as f32 * scale) as usize).min(src_w - 1);
+                                                        let i = (sy * src_w + sx) * 4;
+                                                        if i + 3 < buf.len() {
+                                                            rgba.extend_from_slice(&[buf[i + 2], buf[i + 1], buf[i], buf[i + 3]]);
+                                                        }
                                                     }
-                                                    let color_image = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
-                                                    self.preview_texture = Some(ui.ctx().load_texture(
-                                                        "preview",
-                                                        color_image,
-                                                        egui::TextureOptions::LINEAR,
-                                                    ));
-                                                    self.last_texture_ts = info.timestamp_ms;
                                                 }
+                                                let color_image = egui::ColorImage::from_rgba_unmultiplied([dst_w, dst_h], &rgba);
+                                                self.preview_texture = Some(ui.ctx().load_texture(
+                                                    "preview",
+                                                    color_image,
+                                                    egui::TextureOptions::LINEAR,
+                                                ));
+                                                self.last_texture_update = now;
                                             }
                                         }
                                     }
