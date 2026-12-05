@@ -71,6 +71,7 @@ pub struct ObsNextApp {
     layout_name: String,
     available_layouts: Vec<String>,
     preview_texture: Option<egui::TextureHandle>,
+    last_texture_ts: u64,
 }
 
 impl ObsNextApp {
@@ -79,14 +80,15 @@ impl ObsNextApp {
 
         let dock_state = Self::load_layout("default").unwrap_or_else(|| {
             let mut dock_state = DockState::new(vec![Panel::Preview]);
+            // Wider side panels so Scenes/Sources and Controls have room
             dock_state.main_surface_mut().split_left(
                 NodeIndex::root(),
-                0.20,
+                0.18,
                 vec![Panel::Scenes, Panel::Sources],
             );
             dock_state.main_surface_mut().split_right(
                 NodeIndex::root(),
-                0.22,
+                0.20,
                 vec![Panel::AudioMixer, Panel::Controls],
             );
             dock_state
@@ -130,6 +132,7 @@ impl ObsNextApp {
             layout_name: "default".into(),
             available_layouts: Vec::new(),
             preview_texture: None,
+            last_texture_ts: 0,
         };
         app.refresh_layouts();
         app
@@ -182,7 +185,7 @@ fn setup_theme(ctx: &Context) {
     style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(45, 45, 45);
     style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(55, 55, 55);
     style.visuals.widgets.active.bg_fill = Color32::from_rgb(0, 180, 220);
-    style.visuals.selection.bg_fill = Color32::from_rgb(0, 212, 255).linear_multiply(0.3);
+    style.visuals.selection.bg_fill = Color32::from_rgb(0, 212, 255).linear_multiply(0.25);
     style.visuals.window_fill = Color32::from_rgb(22, 22, 22);
     style.visuals.panel_fill = Color32::from_rgb(28, 28, 28);
     style.visuals.extreme_bg_color = Color32::from_rgb(18, 18, 18);
@@ -193,6 +196,8 @@ fn setup_theme(ctx: &Context) {
 impl eframe::App for ObsNextApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.compositor.tick();
+        // Keep preview live without hammering the UI thread
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
 
         egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
@@ -230,12 +235,12 @@ impl eframe::App for ObsNextApp {
                         let mut dock_state = DockState::new(vec![Panel::Preview]);
                         dock_state.main_surface_mut().split_left(
                             NodeIndex::root(),
-                            0.20,
+                            0.18,
                             vec![Panel::Scenes, Panel::Sources],
                         );
                         dock_state.main_surface_mut().split_right(
                             NodeIndex::root(),
-                            0.22,
+                            0.20,
                             vec![Panel::AudioMixer, Panel::Controls],
                         );
                         self.dock_state = Some(dock_state);
@@ -343,37 +348,41 @@ impl TabViewer for ObsNextApp {
         match tab {
             Panel::Preview => {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(12.0);
+                    ui.add_space(8.0);
                     ui.label(
                         RichText::new("Program Preview")
-                            .size(24.0)
+                            .size(20.0)
                             .color(Color32::from_rgb(180, 180, 180)),
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(2.0);
                     let desc = self.compositor.preview_description();
-                    ui.label(RichText::new(desc).weak());
-                    ui.add_space(8.0);
+                    ui.label(RichText::new(desc).small().weak());
+                    ui.add_space(6.0);
 
+                    // Only re-upload texture when the frame timestamp changes
                     if let Some(scene) = self.compositor.current_scene() {
                         if let Some(item) = scene.items.iter().find(|i| i.visible && i.source.active) {
-                            if let Some(pixels) = &item.source.latest_pixels {
-                                if let Ok(buf) = pixels.lock() {
-                                    if !buf.is_empty() {
-                                        let w = item.source.last_frame.as_ref().map(|f| f.width as usize).unwrap_or(320);
-                                        let h = item.source.last_frame.as_ref().map(|f| f.height as usize).unwrap_or(180);
-                                        if buf.len() >= w * h * 4 {
-                                            let mut rgba = Vec::with_capacity(w * h * 4);
-                                            for chunk in buf.chunks_exact(4).take(w * h) {
-                                                rgba.extend_from_slice(&[chunk[2], chunk[1], chunk[0], chunk[3]]);
+                            if let Some(info) = &item.source.last_frame {
+                                if info.timestamp_ms != self.last_texture_ts {
+                                    if let Some(pixels) = &item.source.latest_pixels {
+                                        if let Ok(buf) = pixels.lock() {
+                                            if !buf.is_empty() {
+                                                let w = info.width as usize;
+                                                let h = info.height as usize;
+                                                if w > 0 && h > 0 && buf.len() >= w * h * 4 {
+                                                    let mut rgba = Vec::with_capacity(w * h * 4);
+                                                    for chunk in buf.chunks_exact(4).take(w * h) {
+                                                        rgba.extend_from_slice(&[chunk[2], chunk[1], chunk[0], chunk[3]]);
+                                                    }
+                                                    let color_image = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                                                    self.preview_texture = Some(ui.ctx().load_texture(
+                                                        "preview",
+                                                        color_image,
+                                                        egui::TextureOptions::LINEAR,
+                                                    ));
+                                                    self.last_texture_ts = info.timestamp_ms;
+                                                }
                                             }
-                                            let color_image = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
-                                            let texture = ui.ctx().load_texture(
-                                                "preview",
-                                                color_image,
-                                                egui::TextureOptions::LINEAR,
-                                            );
-                                            let size = egui::vec2(320.0, 320.0 * (h as f32 / w.max(1) as f32));
-                                            ui.image((texture.id(), size));
                                         }
                                     }
                                 }
@@ -381,8 +390,25 @@ impl TabViewer for ObsNextApp {
                         }
                     }
 
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("Tip: Drag panel tabs to undock them into floating windows.").small().weak());
+                    if let Some(tex) = &self.preview_texture {
+                        let avail = ui.available_size();
+                        let aspect = tex.size()[0] as f32 / tex.size()[1].max(1) as f32;
+                        let max_w = (avail.x - 16.0).max(160.0);
+                        let max_h = (avail.y - 40.0).max(90.0);
+                        let mut w = max_w;
+                        let mut h = w / aspect;
+                        if h > max_h {
+                            h = max_h;
+                            w = h * aspect;
+                        }
+                        ui.image((tex.id(), egui::vec2(w, h)));
+                    } else {
+                        ui.add_space(40.0);
+                        ui.label(RichText::new("No active capture").weak());
+                    }
+
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Drag panel tabs to undock them.").small().weak());
                 });
             }
             Panel::Scenes => {
@@ -394,7 +420,7 @@ impl TabViewer for ObsNextApp {
                 for (i, name) in names.iter().enumerate() {
                     let selected = current == Some(i);
                     let bg = if selected {
-                        Color32::from_rgb(0, 212, 255).linear_multiply(0.15)
+                        Color32::from_rgb(0, 212, 255).linear_multiply(0.18)
                     } else {
                         Color32::from_rgb(40, 40, 40)
                     };
@@ -412,9 +438,9 @@ impl TabViewer for ObsNextApp {
                     if response.response.clicked() {
                         self.compositor.set_program(i);
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(3.0);
                 }
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 if ui.button("+ Add Scene").clicked() {
                     self.compositor.add_scene(Scene::new("New Scene"));
                 }
@@ -447,11 +473,11 @@ impl TabViewer for ObsNextApp {
                                         });
                                     });
                                 });
-                            ui.add_space(4.0);
+                            ui.add_space(3.0);
                         }
                     }
                 }
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 if ui.button("+ Add Source").clicked() {}
             }
             Panel::AudioMixer => {
