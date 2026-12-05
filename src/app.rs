@@ -2,10 +2,10 @@ use crate::core::{
     capture::{CaptureKind, CaptureSource},
     composite::{Compositor, Scene},
     encode::EncoderMode,
-    output::{Output, OutputSink, OutputStatus},
+    output::{Output, OutputSink},
 };
 use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
-use egui::{Color32, Context, RichText, Rounding, Stroke, Ui};
+use egui::{Color32, Context, RichText, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -98,40 +98,20 @@ impl ObsNextApp {
         let mut display = CaptureSource::display("Display Capture", 0);
         let _ = display.start();
         gaming.add_item(display);
-        gaming.add_item(CaptureSource {
-            name: "Webcam".into(),
-            kind: CaptureKind::Camera { device_id: "default".into() },
-            active: false,
-        });
+        gaming.add_item(CaptureSource::camera("Webcam", "default"));
         compositor.add_scene(gaming);
 
         let mut chatting = Scene::new("Just Chatting");
-        chatting.add_item(CaptureSource {
-            name: "Webcam".into(),
-            kind: CaptureKind::Camera { device_id: "default".into() },
-            active: false,
-        });
-        chatting.add_item(CaptureSource {
-            name: "Browser Source".into(),
-            kind: CaptureKind::Browser { url: "about:blank".into() },
-            active: false,
-        });
+        chatting.add_item(CaptureSource::camera("Webcam", "default"));
+        chatting.add_item(CaptureSource::browser("Browser Source", "about:blank"));
         compositor.add_scene(chatting);
 
         let mut irl = Scene::new("IRL");
-        irl.add_item(CaptureSource {
-            name: "Camera".into(),
-            kind: CaptureKind::Camera { device_id: "default".into() },
-            active: false,
-        });
+        irl.add_item(CaptureSource::camera("Camera", "default"));
         compositor.add_scene(irl);
 
         let mut starting = Scene::new("Starting Soon");
-        starting.add_item(CaptureSource {
-            name: "Text Overlay".into(),
-            kind: CaptureKind::Image { path: "".into() },
-            active: false,
-        });
+        starting.add_item(CaptureSource::image("Text Overlay", ""));
         compositor.add_scene(starting);
 
         let mut app = Self {
@@ -205,8 +185,6 @@ fn setup_theme(ctx: &Context) {
     style.visuals.panel_fill = Color32::from_rgb(28, 28, 28);
     style.visuals.extreme_bg_color = Color32::from_rgb(18, 18, 18);
     style.visuals.faint_bg_color = Color32::from_rgb(35, 35, 35);
-    style.visuals.window_rounding = Rounding::same(8.0);
-    style.visuals.menu_rounding = Rounding::same(6.0);
     ctx.set_style(style);
 }
 
@@ -320,17 +298,12 @@ impl eframe::App for ObsNextApp {
                     ui.horizontal(|ui| {
                         if ui.button("Import").clicked() {
                             if let Some(summary) = &self.import_preview {
-                                // Basic import into compositor (names only for now)
                                 self.compositor.scenes.clear();
                                 for scene in &summary.scenes {
                                     let mut s = Scene::new(&scene.name);
                                     for src in &scene.sources {
                                         if !src.is_nested {
-                                            s.add_item(CaptureSource {
-                                                name: src.name.clone(),
-                                                kind: CaptureKind::Display { monitor: 0 },
-                                                active: false,
-                                            });
+                                            s.add_item(CaptureSource::display(&src.name, 0));
                                         }
                                     }
                                     self.compositor.add_scene(s);
@@ -346,9 +319,11 @@ impl eframe::App for ObsNextApp {
                 });
         }
 
-        DockArea::new(&mut self.dock_state)
-            .style(Style::from_egui(ctx.style().as_ref()))
-            .show_inside(ctx, self);
+        egui::CentralPanel::default().show(ctx, |ui| {
+            DockArea::new(&mut self.dock_state)
+                .style(Style::from_egui(ctx.style().as_ref()))
+                .show_inside(ui, self);
+        });
     }
 }
 
@@ -417,10 +392,10 @@ impl TabViewer for ObsNextApp {
                     } else {
                         Color32::from_rgb(40, 40, 40)
                     };
-                    let response = egui::Frame::none()
+                    let response = egui::Frame::new()
                         .fill(bg)
-                        .rounding(Rounding::same(6.0))
-                        .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
                         .show(ui, |ui| {
                             ui.label(if selected {
                                 RichText::new(&scene.name).color(Color32::from_rgb(0, 212, 255)).strong()
@@ -447,10 +422,10 @@ impl TabViewer for ObsNextApp {
                         ui.label(RichText::new("No sources in this scene").weak());
                     } else {
                         for item in &scene.items {
-                            egui::Frame::none()
+                            egui::Frame::new()
                                 .fill(Color32::from_rgb(40, 40, 40))
-                                .rounding(Rounding::same(6.0))
-                                .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                                .corner_radius(6)
+                                .inner_margin(egui::Margin::symmetric(8, 6))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.label(&item.source.name);
@@ -499,10 +474,10 @@ impl TabViewer for ObsNextApp {
                     } else {
                         Color32::from_rgb(120, 120, 120)
                     };
-                    egui::Frame::none()
+                    egui::Frame::new()
                         .fill(Color32::from_rgb(40, 40, 40))
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(8.0)
+                        .corner_radius(8)
+                        .inner_margin(8)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&output.name).strong());
@@ -530,10 +505,10 @@ impl TabViewer for ObsNextApp {
                 ui.add_space(8.0);
                 let mut to_remove = None;
                 for (i, output) in self.outputs.iter_mut().enumerate() {
-                    egui::Frame::none()
+                    egui::Frame::new()
                         .fill(Color32::from_rgb(40, 40, 40))
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(10.0)
+                        .corner_radius(8)
+                        .inner_margin(10)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&output.name).strong());
