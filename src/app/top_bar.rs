@@ -24,16 +24,38 @@ impl ObsNextApp {
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(BG)
-                    .inner_margin(Margin::symmetric(18, 0)),
+                    .fill(egui::Color32::TRANSPARENT)
+                    // No right margin: window controls sit flush with the edge.
+                    .inner_margin(Margin {
+                        left: 18,
+                        right: 0,
+                        top: 0,
+                        bottom: 0,
+                    }),
             )
             .show(ctx, |ui| {
                 let full = ui.max_rect();
                 ui.painter().hline(
-                    (full.left() - 18.0)..=(full.right() + 18.0),
+                    (full.left() - 18.0)..=full.right(),
                     full.bottom() - 0.5,
                     Stroke::new(1.0, BORDER),
                 );
+
+                // Title-bar drag / double-click-to-maximize. Registered before the
+                // widgets so buttons and tabs placed on top still get their clicks.
+                let drag = ui.interact(
+                    full.expand2(vec2(18.0, 0.0)),
+                    ui.id().with("title_bar_drag"),
+                    Sense::click_and_drag(),
+                );
+                let near_top_edge = ctx
+                    .input(|i| i.pointer.press_origin())
+                    .is_some_and(|p| p.y - ctx.screen_rect().top() < RESIZE_GRIP);
+                if drag.double_clicked() {
+                    toggle_maximized(ctx);
+                } else if drag.drag_started_by(egui::PointerButton::Primary) && !near_top_edge {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
 
                 ui.horizontal_centered(|ui| {
                     widgets::logo(ui, 28.0, BG);
@@ -55,6 +77,10 @@ impl ObsNextApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        window_controls(ui, ctx);
+                        ui.add_space(10.0);
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         self.main_menu(ui);
                         ui.add_space(10.0);
                         self.timers(ui);
@@ -291,4 +317,138 @@ fn sanitize_layout_name(raw: &str) -> String {
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Custom window chrome (the native title bar is disabled in main.rs)
+// ---------------------------------------------------------------------------
+
+/// Width of the invisible resize border around the undecorated window.
+const RESIZE_GRIP: f32 = 6.0;
+
+fn is_maximized(ctx: &Context) -> bool {
+    ctx.input(|i| i.viewport().maximized.unwrap_or(false))
+}
+
+fn toggle_maximized(ctx: &Context) {
+    let max = is_maximized(ctx);
+    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+}
+
+/// Minimize / maximize-restore / close, Windows-style (full height, 46px wide).
+fn window_controls(ui: &mut Ui, ctx: &Context) {
+    let h = ui.available_height();
+    let maximized = is_maximized(ctx);
+    // Right-to-left: close is added first so it ends up rightmost.
+    for (icon, tip, is_close) in [
+        (Icon::Close, "Close", true),
+        (
+            if maximized {
+                Icon::WinRestore
+            } else {
+                Icon::WinMaximize
+            },
+            if maximized { "Restore" } else { "Maximize" },
+            false,
+        ),
+        (Icon::WinMinimize, "Minimize", false),
+    ] {
+        let (rect, resp) = ui.allocate_exact_size(vec2(46.0, h), Sense::click());
+        let hovered = resp.hovered();
+        let p = ui.painter();
+        if hovered {
+            let corner = if is_close && !maximized {
+                egui::CornerRadius {
+                    nw: 0,
+                    ne: WINDOW_RADIUS as u8,
+                    sw: 0,
+                    se: 0,
+                }
+            } else {
+                egui::CornerRadius::ZERO
+            };
+            p.rect_filled(rect, corner, if is_close { REC } else { SURFACE_HI });
+        }
+        let color = if hovered && is_close {
+            Color32::WHITE
+        } else if hovered {
+            TEXT
+        } else {
+            TEXT_DIM
+        };
+        crate::ui::icons::paint(
+            p,
+            Rect::from_center_size(rect.center(), vec2(13.0, 13.0)),
+            icon,
+            color,
+        );
+        if resp.on_hover_text(tip).clicked() {
+            match icon {
+                Icon::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Icon::WinMinimize => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                _ => toggle_maximized(ctx),
+            }
+        }
+    }
+}
+
+impl ObsNextApp {
+    /// Rounded window background, painted under every panel (panels are
+    /// transparent). Square when maximized.
+    pub(super) fn paint_window_background(&mut self, ctx: &Context) {
+        let radius = if is_maximized(ctx) {
+            0.0
+        } else {
+            WINDOW_RADIUS
+        };
+        ctx.layer_painter(egui::LayerId::background())
+            .rect_filled(ctx.screen_rect(), radius, BG);
+    }
+
+    /// Edge resizing and a 1px outline, since the OS frame is gone.
+    pub(super) fn window_frame(&mut self, ctx: &Context) {
+        if is_maximized(ctx) {
+            return;
+        }
+        let screen = ctx.screen_rect();
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("window_outline"),
+        ))
+        .rect_stroke(
+            screen,
+            WINDOW_RADIUS,
+            Stroke::new(1.0, BORDER_HI),
+            egui::StrokeKind::Inside,
+        );
+
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+            return;
+        };
+        let g = RESIZE_GRIP;
+        let left = pos.x - screen.left() < g;
+        let right = screen.right() - pos.x < g;
+        let top = pos.y - screen.top() < g;
+        let bottom = screen.bottom() - pos.y < g;
+
+        use egui::viewport::ResizeDirection as Dir;
+        use egui::CursorIcon as Cur;
+        let edge = match (left, right, top, bottom) {
+            (true, _, true, _) => Some((Dir::NorthWest, Cur::ResizeNorthWest)),
+            (_, true, true, _) => Some((Dir::NorthEast, Cur::ResizeNorthEast)),
+            (true, _, _, true) => Some((Dir::SouthWest, Cur::ResizeSouthWest)),
+            (_, true, _, true) => Some((Dir::SouthEast, Cur::ResizeSouthEast)),
+            (true, _, _, _) => Some((Dir::West, Cur::ResizeWest)),
+            (_, true, _, _) => Some((Dir::East, Cur::ResizeEast)),
+            (_, _, true, _) => Some((Dir::North, Cur::ResizeNorth)),
+            (_, _, _, true) => Some((Dir::South, Cur::ResizeSouth)),
+            _ => None,
+        };
+        if let Some((dir, cursor)) = edge {
+            ctx.set_cursor_icon(cursor);
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+            }
+        }
+    }
 }

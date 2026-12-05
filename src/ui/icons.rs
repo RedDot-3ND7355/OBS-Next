@@ -49,6 +49,9 @@ pub enum Icon {
     Layout,
     User,
     Waveform,
+    WinMinimize,
+    WinMaximize,
+    WinRestore,
 }
 
 struct Pen<'a> {
@@ -366,6 +369,18 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::User => {
             pen.circle(8.0, 5.5, 3.0);
             pen.arc(8.0, 15.0, 6.0, PI * 1.1, PI * 1.9);
+        }
+        Icon::WinMinimize => pen.line(&[(3.0, 8.5), (13.0, 8.5)]),
+        Icon::WinMaximize => pen.rrect(3.0, 3.0, 13.0, 13.0, 1.0),
+        Icon::WinRestore => {
+            pen.rrect(3.0, 5.5, 10.5, 13.0, 1.0);
+            pen.line(&[
+                (5.5, 5.5),
+                (5.5, 3.0),
+                (13.0, 3.0),
+                (13.0, 10.5),
+                (10.5, 10.5),
+            ]);
         }
         Icon::Waveform => {
             for (i, h) in [3.0f32, 6.0, 9.5, 5.0, 7.5, 2.5].iter().enumerate() {

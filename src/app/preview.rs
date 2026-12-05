@@ -31,28 +31,30 @@ impl ObsNextApp {
         let Some(scene) = self.compositor.current_scene() else {
             return;
         };
-        let Some(item) = scene.items.iter().find(|i| i.visible && i.source.active) else {
+        // Program scene has no live capture: drop the stale frame so the canvas
+        // shows the placeholder instead of the previous scene's image.
+        let Some(item) = scene
+            .items
+            .iter()
+            .find(|i| i.visible && i.source.active && i.source.latest_pixels.is_some())
+        else {
+            self.preview_texture = None;
+            self.last_texture_seq = 0;
             return;
         };
         let Some(pixels) = &item.source.latest_pixels else {
+            self.preview_texture = None;
+            self.last_texture_seq = 0;
             return;
         };
-        let Ok(buf) = pixels.try_lock() else { return };
-        if buf.is_empty() {
+        let Ok(frame) = pixels.try_lock() else { return };
+        // Nothing new since the last upload: skip the conversion entirely.
+        if frame.seq == self.last_texture_seq {
             return;
         }
-        let src_w = item
-            .source
-            .last_frame
-            .as_ref()
-            .map(|f| f.width as usize)
-            .unwrap_or(0);
-        let src_h = item
-            .source
-            .last_frame
-            .as_ref()
-            .map(|f| f.height as usize)
-            .unwrap_or(0);
+        let src_w = frame.width as usize;
+        let src_h = frame.height as usize;
+        let buf = &frame.data;
         if src_w == 0 || src_h == 0 || buf.len() < src_w * src_h * 4 {
             return;
         }
@@ -62,22 +64,33 @@ impl ObsNextApp {
         } else {
             1.0
         };
-        let dst_w = (src_w as f32 / scale) as usize;
-        let dst_h = (src_h as f32 / scale) as usize;
+        let dst_w = ((src_w as f32 / scale) as usize).max(1);
+        let dst_h = ((src_h as f32 / scale) as usize).max(1);
         let mut rgba = Vec::with_capacity(dst_w * dst_h * 4);
         for y in 0..dst_h {
             let sy = ((y as f32 * scale) as usize).min(src_h - 1);
+            let row = sy * src_w;
             for x in 0..dst_w {
                 let sx = ((x as f32 * scale) as usize).min(src_w - 1);
-                let i = (sy * src_w + sx) * 4;
+                let i = (row + sx) * 4;
                 // BGRA → RGBA, force opaque.
                 rgba.extend_from_slice(&[buf[i + 2], buf[i + 1], buf[i], 255]);
             }
         }
+        let seq = frame.seq;
+        drop(frame);
+
         let image = egui::ColorImage::from_rgba_unmultiplied([dst_w, dst_h], &rgba);
-        self.preview_texture =
-            Some(ctx.load_texture("preview", image, egui::TextureOptions::LINEAR));
+        // Reuse the GPU texture instead of allocating a new one every update.
+        match &mut self.preview_texture {
+            Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
+            None => {
+                self.preview_texture =
+                    Some(ctx.load_texture("preview", image, egui::TextureOptions::LINEAR))
+            }
+        }
         self.last_texture_update = now;
+        self.last_texture_seq = seq;
     }
 
     pub(super) fn preview_panel(&mut self, ui: &mut Ui) {

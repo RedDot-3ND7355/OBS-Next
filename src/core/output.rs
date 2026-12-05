@@ -1,7 +1,9 @@
 use super::encode::{EncoderMode, EncoderSession};
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum OutputStatus {
+    #[default]
     Idle,
     Connecting,
     Live,
@@ -24,7 +26,7 @@ impl OutputStatus {
 }
 
 /// Where an output delivers to. Drives defaults and how the UI presents it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Service {
     Twitch,
     YouTube,
@@ -84,7 +86,7 @@ impl Service {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum OutputSink {
     Rtmp { server: String, key: String },
     File { path: String },
@@ -101,7 +103,7 @@ impl OutputSink {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Output {
     pub name: String,
     pub service: Service,
@@ -109,6 +111,8 @@ pub struct Output {
     pub enabled: bool,
     pub sink: OutputSink,
     pub encoder: EncoderSession,
+    /// Runtime state, never saved.
+    #[serde(skip)]
     pub status: OutputStatus,
 }
 

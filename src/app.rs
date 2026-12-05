@@ -13,6 +13,7 @@
 mod import;
 mod mixer;
 mod outputs;
+mod persist;
 mod preview;
 mod scenes;
 mod settings;
@@ -98,6 +99,8 @@ pub struct ObsNextApp {
     outputs: Vec<Output>,
     mixer: AudioMixer,
     profile_name: String,
+    /// Last profile name written to disk (to save edits once typing is done).
+    saved_profile_name: String,
     selected_source: Option<usize>,
     studio_mode: bool,
     preview_scene: Option<usize>,
@@ -126,6 +129,7 @@ pub struct ObsNextApp {
     clock: Instant,
     preview_texture: Option<egui::TextureHandle>,
     last_texture_update: Instant,
+    last_texture_seq: u64,
 }
 
 impl ObsNextApp {
@@ -194,6 +198,7 @@ impl ObsNextApp {
             outputs,
             mixer,
             profile_name: "Streaming".into(),
+            saved_profile_name: "Streaming".into(),
             selected_source: None,
             studio_mode: false,
             preview_scene: None,
@@ -215,8 +220,11 @@ impl ObsNextApp {
             clock: Instant::now(),
             preview_texture: None,
             last_texture_update: Instant::now() - Duration::from_secs(1),
+            last_texture_seq: 0,
         };
         app.refresh_layouts();
+        app.load_saved_settings();
+        app.saved_profile_name = app.profile_name.clone();
         app
     }
 
@@ -431,7 +439,7 @@ impl ObsNextApp {
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
-                        .fill(theme::BG)
+                        .fill(egui::Color32::TRANSPARENT)
                         .inner_margin(egui::Margin::same(8)),
                 )
                 .show(ctx, |ui| {
@@ -513,13 +521,21 @@ pub(crate) fn unique_name<'a>(
 }
 
 impl eframe::App for ObsNextApp {
+    /// Fully transparent clear: everything outside the rounded window
+    /// background stays see-through.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.paint_window_background(ctx);
         self.compositor.tick();
         self.refresh_preview_texture(ctx);
         // ~30 fps keeps meters and timers smooth.
         ctx.request_repaint_after(Duration::from_millis(33));
 
         self.top_bar(ctx);
+        self.window_frame(ctx);
         self.import_window(ctx);
         match self.view {
             View::Studio => self.studio_view(ctx),
@@ -527,6 +543,12 @@ impl eframe::App for ObsNextApp {
             View::Help => self.help_view(ctx),
         }
         self.show_toast(ctx);
+
+        // Profile name is edited in two places; save once the field loses focus.
+        if self.profile_name != self.saved_profile_name && ctx.memory(|m| m.focused().is_none()) {
+            self.saved_profile_name = self.profile_name.clone();
+            self.save_settings_quietly();
+        }
     }
 }
 

@@ -1,4 +1,6 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EncoderMode {
     /// One encoder instance feeds every output that shares it.
     Shared,
@@ -24,11 +26,13 @@ pub const ENCODER_CHOICES: [(EncoderMode, &str); 5] = [
     (EncoderMode::Independent, "QSV"),
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EncoderSession {
     pub bitrate: u32,
     pub mode: EncoderMode,
     pub codec: String,
+    /// Runtime state, never saved.
+    #[serde(skip)]
     pub active: bool,
 }
 

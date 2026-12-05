@@ -81,7 +81,7 @@ impl ObsNextApp {
             .resizable(false)
             .frame(
                 Frame::new()
-                    .fill(BG)
+                    .fill(egui::Color32::TRANSPARENT)
                     .inner_margin(Margin::symmetric(16, 22)),
             )
             .show(ctx, |ui| self.settings_sidebar(ui));
@@ -89,7 +89,7 @@ impl ObsNextApp {
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(BG)
+                    .fill(egui::Color32::TRANSPARENT)
                     // Small right margin: the scrollbar lives there, and the
                     // content gets its own right padding below so nothing hides under it.
                     .inner_margin(Margin {
@@ -766,7 +766,10 @@ impl ObsNextApp {
         self.outputs = next;
         self.outputs_draft = self.outputs.clone();
         self.draft_dirty = false;
-        self.notify("Output settings saved");
+        match self.persist_settings() {
+            Ok(()) => self.notify("Output settings saved"),
+            Err(e) => self.notify(format!("Applied, but couldn't write settings file: {e}")),
+        }
     }
 
     fn encoder_tip(&mut self, ui: &mut Ui) {
@@ -861,7 +864,7 @@ impl ObsNextApp {
         let mut back = false;
         let mut import = false;
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(32, 32)))
+            .frame(Frame::new().fill(egui::Color32::TRANSPARENT).inner_margin(Margin::symmetric(32, 32)))
             .show(ctx, |ui| {
                 let avail = ui.available_rect_before_wrap();
                 let w = avail.width().min(720.0);

@@ -20,6 +20,9 @@ pub const SURFACE_HI: Color32 = Color32::from_rgb(28, 38, 53);
 /// Deepest fill (video canvas, meter troughs, text inputs).
 pub const SUNKEN: Color32 = Color32::from_rgb(9, 13, 20);
 pub const BORDER: Color32 = Color32::from_rgb(33, 44, 60);
+/// Corner radius of the (undecorated) app window: dock panels are rounded 12px
+/// and inset 8px, so 20px keeps the corners concentric.
+pub const WINDOW_RADIUS: f32 = 20.0;
 pub const BORDER_HI: Color32 = Color32::from_rgb(50, 64, 86);
 
 // ---- Text -----------------------------------------------------------------

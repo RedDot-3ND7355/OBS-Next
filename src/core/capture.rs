@@ -31,13 +31,24 @@ pub struct FrameInfo {
     pub pixel_count: usize,
 }
 
+/// Latest captured image, shared between the capture thread and the UI.
+/// `data` is tightly packed BGRA (`width * height * 4` bytes, no row padding).
+#[derive(Debug, Default)]
+pub struct CapturedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+    /// Bumped on every new frame so readers can skip work when nothing changed.
+    pub seq: u64,
+}
+
 #[derive(Debug)]
 pub struct CaptureSource {
     pub name: String,
     pub kind: CaptureKind,
     pub active: bool,
     pub last_frame: Option<FrameInfo>,
-    pub latest_pixels: Option<Arc<Mutex<Vec<u8>>>>,
+    pub latest_pixels: Option<Arc<Mutex<CapturedFrame>>>,
     stop_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
@@ -93,7 +104,7 @@ impl CaptureSource {
             CaptureKind::Display { index } => {
                 #[cfg(windows)]
                 {
-                    let pixels = Arc::new(Mutex::new(Vec::new()));
+                    let pixels = Arc::new(Mutex::new(CapturedFrame::default()));
                     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     self.latest_pixels = Some(pixels.clone());
                     self.stop_flag = Some(stop.clone());
@@ -140,17 +151,16 @@ impl CaptureSource {
         if !self.active {
             return;
         }
-        if let Some(pixels) = &self.latest_pixels {
-            if let Ok(buf) = pixels.try_lock() {
-                if !buf.is_empty() {
-                    let pixel_count = buf.len() / 4;
-                    let width = 1920u32;
-                    let height = (pixel_count as u32) / width.max(1);
+        if let Some(shared) = &self.latest_pixels {
+            if let Ok(frame) = shared.try_lock() {
+                // Real dimensions come from the capture itself (any resolution,
+                // ultrawide, scaled 4K, portrait…), not an assumed 1920 width.
+                if frame.width > 0 && frame.height > 0 && !frame.data.is_empty() {
                     self.last_frame = Some(FrameInfo {
-                        width,
-                        height,
+                        width: frame.width,
+                        height: frame.height,
                         timestamp_ms: now_ms(),
-                        pixel_count,
+                        pixel_count: (frame.width as usize) * (frame.height as usize),
                     });
                 }
             }
@@ -168,7 +178,7 @@ fn now_ms() -> u64 {
 #[cfg(windows)]
 fn run_display_capture(
     index: u32,
-    pixels: Arc<Mutex<Vec<u8>>>,
+    pixels: Arc<Mutex<CapturedFrame>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
     use windows_capture::{
@@ -182,14 +192,20 @@ fn run_display_capture(
         },
     };
 
+    /// The preview refreshes at ~5 fps, so copying more often only burns CPU.
+    const MIN_COPY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
+
     struct Handler {
-        pixels: Arc<Mutex<Vec<u8>>>,
+        pixels: Arc<Mutex<CapturedFrame>>,
         stop: Arc<std::sync::atomic::AtomicBool>,
-        frame_count: u32,
+        last_copy: Option<std::time::Instant>,
     }
 
     impl GraphicsCaptureApiHandler for Handler {
-        type Flags = (Arc<Mutex<Vec<u8>>>, Arc<std::sync::atomic::AtomicBool>);
+        type Flags = (
+            Arc<Mutex<CapturedFrame>>,
+            Arc<std::sync::atomic::AtomicBool>,
+        );
         type Error = Box<dyn std::error::Error + Send + Sync>;
 
         fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
@@ -197,27 +213,60 @@ fn run_display_capture(
             Ok(Self {
                 pixels,
                 stop,
-                frame_count: 0,
+                last_copy: None,
             })
         }
 
         fn on_frame_arrived(
             &mut self,
             frame: &mut Frame,
-            _control: InternalCaptureControl,
+            control: InternalCaptureControl,
         ) -> Result<(), Self::Error> {
             if self.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                // Actually end the capture session (previously it kept running
+                // in the background after the source was removed).
+                control.stop();
                 return Ok(());
             }
-            self.frame_count = self.frame_count.wrapping_add(1);
-            if self.frame_count % 4 != 0 {
+            let now = std::time::Instant::now();
+            if self
+                .last_copy
+                .is_some_and(|t| now.duration_since(t) < MIN_COPY_INTERVAL)
+            {
                 return Ok(());
             }
-            if let Ok(mut buf) = frame.buffer() {
-                if let Ok(mut dest) = self.pixels.try_lock() {
-                    dest.clear();
-                    dest.extend_from_slice(buf.as_raw_buffer());
+
+            let Ok(mut buf) = frame.buffer() else {
+                return Ok(());
+            };
+            let width = buf.width() as usize;
+            let height = buf.height() as usize;
+            let pitch = buf.row_pitch() as usize;
+            let row = width * 4;
+            if width == 0 || height == 0 || pitch < row {
+                return Ok(());
+            }
+            let raw = buf.as_raw_buffer();
+            if raw.len() < pitch * (height - 1) + row {
+                return Ok(());
+            }
+
+            if let Ok(mut dest) = self.pixels.try_lock() {
+                dest.data.clear();
+                dest.data.reserve(row * height);
+                if pitch == row {
+                    dest.data.extend_from_slice(&raw[..row * height]);
+                } else {
+                    // GPU textures are often padded per row; strip it.
+                    for y in 0..height {
+                        let start = y * pitch;
+                        dest.data.extend_from_slice(&raw[start..start + row]);
+                    }
                 }
+                dest.width = width as u32;
+                dest.height = height as u32;
+                dest.seq = dest.seq.wrapping_add(1);
+                self.last_copy = Some(now);
             }
             Ok(())
         }
