@@ -127,7 +127,8 @@ impl CaptureSource {
             return;
         }
         if let Some(pixels) = &self.latest_pixels {
-            if let Ok(buf) = pixels.lock() {
+            // try_lock so we never block the UI thread
+            if let Ok(buf) = pixels.try_lock() {
                 if !buf.is_empty() {
                     let pixel_count = buf.len() / 4;
                     let width = 1920u32;
@@ -171,6 +172,7 @@ fn run_display_capture(
     struct Handler {
         pixels: Arc<Mutex<Vec<u8>>>,
         stop: Arc<std::sync::atomic::AtomicBool>,
+        frame_count: u32,
     }
 
     impl GraphicsCaptureApiHandler for Handler {
@@ -179,7 +181,7 @@ fn run_display_capture(
 
         fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
             let (pixels, stop) = ctx.flags;
-            Ok(Self { pixels, stop })
+            Ok(Self { pixels, stop, frame_count: 0 })
         }
 
         fn on_frame_arrived(
@@ -190,8 +192,13 @@ fn run_display_capture(
             if self.stop.load(std::sync::atomic::Ordering::Relaxed) {
                 return Ok(());
             }
-            if let Ok(mut buf) = frame.buffer() {
-                if let Ok(mut dest) = self.pixels.lock() {
+            // Only copy every 4th frame to keep the UI responsive
+            self.frame_count = self.frame_count.wrapping_add(1);
+            if self.frame_count % 4 != 0 {
+                return Ok(());
+            }
+            if let Ok(buf) = frame.buffer() {
+                if let Ok(mut dest) = self.pixels.try_lock() {
                     dest.clear();
                     dest.extend_from_slice(buf.as_raw_buffer());
                 }
