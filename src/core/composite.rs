@@ -58,15 +58,21 @@ impl Compositor {
     }
 
     pub fn tick(&mut self) {
+        let mut latest: Option<FrameInfo> = None;
+
         if let Some(scene) = self.current_scene_mut() {
             for item in &mut scene.items {
                 if item.visible && item.source.active {
                     item.source.poll_frame();
                     if let Some(info) = &item.source.last_frame {
-                        self.last_preview = Some(info.clone());
+                        latest = Some(info.clone());
                     }
                 }
             }
+        }
+
+        if latest.is_some() {
+            self.last_preview = latest;
         }
     }
 
