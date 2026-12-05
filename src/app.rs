@@ -60,7 +60,7 @@ struct ImportSummary {
 }
 
 pub struct ObsNextApp {
-    dock_state: DockState<Panel>,
+    dock_state: Option<DockState<Panel>>,
     compositor: Compositor,
     outputs: Vec<Output>,
     imported_scenes: Vec<ImportedScene>,
@@ -115,7 +115,7 @@ impl ObsNextApp {
         compositor.add_scene(starting);
 
         let mut app = Self {
-            dock_state,
+            dock_state: Some(dock_state),
             compositor,
             outputs: vec![
                 Output::rtmp("Twitch", "rtmp://live.twitch.tv/app", "", 6000, false),
@@ -166,8 +166,10 @@ impl ObsNextApp {
 
     fn save_layout(&self, name: &str) {
         let _ = fs::create_dir_all(Self::layouts_dir());
-        if let Ok(json) = serde_json::to_string_pretty(&self.dock_state) {
-            let _ = fs::write(Self::layout_path(name), json);
+        if let Some(state) = &self.dock_state {
+            if let Ok(json) = serde_json::to_string_pretty(state) {
+                let _ = fs::write(Self::layout_path(name), json);
+            }
         }
     }
 }
@@ -214,7 +216,7 @@ impl eframe::App for ObsNextApp {
                     for name in self.available_layouts.clone() {
                         if ui.button(&name).clicked() {
                             if let Some(loaded) = Self::load_layout(&name) {
-                                self.dock_state = loaded;
+                                self.dock_state = Some(loaded);
                                 self.layout_name = name;
                             }
                             ui.close_menu();
@@ -236,7 +238,7 @@ impl eframe::App for ObsNextApp {
                             0.22,
                             vec![Panel::AudioMixer, Panel::Controls],
                         );
-                        self.dock_state = dock_state;
+                        self.dock_state = Some(dock_state);
                         ui.close_menu();
                     }
                 });
@@ -319,14 +321,14 @@ impl eframe::App for ObsNextApp {
                 });
         }
 
-        // Borrow fix: extract dock_state temporarily
-        let mut dock_state = std::mem::take(&mut self.dock_state);
-        egui::CentralPanel::default().show(ctx, |ui| {
-            DockArea::new(&mut dock_state)
-                .style(Style::from_egui(ctx.style().as_ref()))
-                .show_inside(ui, self);
-        });
-        self.dock_state = dock_state;
+        if let Some(mut dock_state) = self.dock_state.take() {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                DockArea::new(&mut dock_state)
+                    .style(Style::from_egui(ctx.style().as_ref()))
+                    .show_inside(ui, self);
+            });
+            self.dock_state = Some(dock_state);
+        }
     }
 }
 
