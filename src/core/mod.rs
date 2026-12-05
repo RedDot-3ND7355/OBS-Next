@@ -1,8 +1,23 @@
 pub mod audio;
+pub mod audio_bus;
 pub mod capture;
 pub mod composite;
 pub mod encode;
+pub mod engine;
+pub mod ffmpeg;
+pub mod gpu;
+#[cfg(windows)]
+pub mod mf_encoder;
+#[cfg(not(windows))]
+#[path = "mf_encoder_stub.rs"]
+pub mod mf_encoder;
+pub mod native_filters;
+pub mod obs_config;
 pub mod output;
+pub mod plugin_host;
+pub mod plugin_runtime;
+pub mod transform;
+pub mod websocket;
 
 pub use audio::AudioMixer;
 pub use capture::CaptureSource;

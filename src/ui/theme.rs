@@ -172,6 +172,11 @@ fn install_fonts(ctx: &Context) {
 
 /// Dock styling: flat navy panels, slim tab bars, invisible separators that
 /// light up cyan on hover/drag.
+/// Docked panel geometry (shared with the card outline in `TabViewer::ui`).
+pub const DOCK_TAB_BAR_HEIGHT: f32 = 36.0;
+pub const DOCK_BODY_MARGIN: f32 = 10.0;
+pub const DOCK_RADIUS: f32 = 12.0;
+
 pub fn dock_style(ctx: &Context) -> egui_dock::Style {
     let mut s = egui_dock::Style::from_egui(ctx.style().as_ref());
     s.main_surface_border_stroke = Stroke::NONE;
@@ -182,12 +187,13 @@ pub fn dock_style(ctx: &Context) -> egui_dock::Style {
     s.separator.color_dragged = ACCENT;
 
     s.tab_bar.bg_fill = PANEL;
-    s.tab_bar.height = 36.0;
+    s.tab_bar.height = DOCK_TAB_BAR_HEIGHT;
     s.tab_bar.hline_color = BORDER;
 
     s.tab.tab_body.bg_fill = PANEL;
-    s.tab.tab_body.stroke = Stroke::new(1.0, BORDER);
-    s.tab.tab_body.inner_margin = Margin::same(10);
+    // The card outline is drawn around tab bar + body together.
+    s.tab.tab_body.stroke = Stroke::NONE;
+    s.tab.tab_body.inner_margin = Margin::same(DOCK_BODY_MARGIN as i8);
 
     s.tab.active.bg_fill = PANEL;
     s.tab.active.text_color = TEXT;
@@ -204,6 +210,11 @@ pub fn dock_style(ctx: &Context) -> egui_dock::Style {
     s.tab.focused_with_kb_focus = s.tab.focused.clone();
     s.tab.inactive_with_kb_focus = s.tab.inactive.clone();
     s.tab.hline_below_active_tab_name = true;
+
+    // Tab close ✕: quiet until hovered, soft rounded highlight.
+    s.buttons.close_tab_color = MUTED;
+    s.buttons.close_tab_active_color = TEXT;
+    s.buttons.close_tab_bg_fill = SURFACE_HI;
 
     // Rounded "card" panels: tab bar on top, body below.
     let r = 12u8;

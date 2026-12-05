@@ -2,13 +2,42 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum CaptureKind {
-    Display { index: u32 },
-    Window { title: String },
-    Camera { device_id: String },
-    Browser { url: String },
-    Image { path: String },
+    /// Native, zero-copy display capture (the one source OBS Next captures
+    /// itself; everything else runs through OBS's own sources).
+    Display {
+        index: u32,
+        #[serde(default)]
+        hide_cursor: bool,
+    },
+    // Window / Camera / Browser / Image: only read from older saved scenes;
+    // new ones are OBS sources (see `CaptureSource::window` etc.).
+    Window {
+        title: String,
+    },
+    Camera {
+        device_id: String,
+    },
+    Browser {
+        url: String,
+    },
+    Image {
+        path: String,
+    },
+    /// A source type OBS Next doesn't render natively (yet): kept with its
+    /// OBS settings so the plugin host can bring it to life.
+    Obs {
+        type_id: String,
+    },
+    /// Another scene, drawn inside this one (by scene name).
+    Scene {
+        name: String,
+    },
+    /// A group of items with a shared transform (in `Compositor::groups`).
+    Group {
+        name: String,
+    },
 }
 
 impl CaptureKind {
@@ -19,6 +48,9 @@ impl CaptureKind {
             CaptureKind::Camera { .. } => "Video Capture Device",
             CaptureKind::Browser { .. } => "Browser Source",
             CaptureKind::Image { .. } => "Image Source",
+            CaptureKind::Obs { .. } => "OBS Source",
+            CaptureKind::Scene { .. } => "Scene",
+            CaptureKind::Group { .. } => "Group",
         }
     }
 }
@@ -31,77 +63,279 @@ pub struct FrameInfo {
     pub pixel_count: usize,
 }
 
-/// Latest captured image, shared between the capture thread and the UI.
-/// `data` is tightly packed BGRA (`width * height * 4` bytes, no row padding).
+/// Set by the compositor when it can open D3D11 shared textures (wgpu on
+/// DX12). While on, display capture skips the CPU entirely (zero-copy).
+pub static GPU_INTEROP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// LUID of the compositor's GPU, so helpers (plugin host) render on the same
+/// adapter and their shared textures can be opened.
+pub static ADAPTER_LUID: Mutex<Option<(u32, i32)>> = Mutex::new(None);
+
+/// Ring of GPU textures shared between the capture's D3D11 device and the
+/// compositor's D3D12 device (NT handles). Capture writes one slot while the
+/// compositor reads the newest finished one.
+#[derive(Debug)]
+pub struct SharedTextures {
+    /// Changes whenever the ring is recreated (e.g. resolution change).
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    /// NT handles (as raw values), one per slot.
+    pub handles: Vec<isize>,
+}
+
+impl Drop for SharedTextures {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        for &h in &self.handles {
+            // The compositor holds its own references to the opened resources.
+            unsafe {
+                let _ =
+                    win61::Win32::Foundation::CloseHandle(win61::Win32::Foundation::HANDLE(h as _));
+            }
+        }
+    }
+}
+
+/// Latest captured image, shared between the capture thread and the compositor.
+/// Either CPU pixels (`data`: tightly packed BGRA, no row padding) or, with
+/// zero-copy, a slot in `shared` (then `data` is empty).
 #[derive(Debug, Default)]
 pub struct CapturedFrame {
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>,
+    /// Zero-copy: GPU texture ring and the slot holding the newest frame.
+    pub shared: Option<Arc<SharedTextures>>,
+    pub slot: usize,
     /// Bumped on every new frame so readers can skip work when nothing changed.
     pub seq: u64,
 }
 
+/// Where an imported source came from in OBS Studio: its type id and full
+/// settings, kept verbatim so nothing is lost on import and the plugin host
+/// can recreate it exactly.
+#[derive(Debug, Clone)]
+pub struct ObsOrigin {
+    pub type_id: String,
+    pub settings: serde_json::Value,
+    /// OBS filters on the source, in chain order.
+    pub filters: Vec<ObsFilter>,
+}
+
+/// An OBS filter (from an imported collection or added in OBS Next).
+#[derive(Debug, Clone)]
+pub struct ObsFilter {
+    /// Unique per filter instance.
+    pub id: u64,
+    pub type_id: String,
+    pub name: String,
+    pub settings: serde_json::Value,
+    pub enabled: bool,
+}
+
+impl ObsFilter {
+    pub fn new(
+        type_id: impl Into<String>,
+        name: impl Into<String>,
+        settings: serde_json::Value,
+        enabled: bool,
+    ) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            type_id: type_id.into(),
+            name: name.into(),
+            settings,
+            enabled,
+        }
+    }
+
+    fn spec(&self) -> super::plugin_runtime::FilterSpec {
+        super::plugin_runtime::FilterSpec {
+            id: self.id,
+            type_id: self.type_id.clone(),
+            name: self.name.clone(),
+            settings: self.settings.clone(),
+            enabled: self.enabled,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct CaptureSource {
+    /// Set for sources imported from OBS Studio.
+    pub obs_origin: Option<ObsOrigin>,
+    /// Unique per source instance; keys its GPU texture in the compositor.
+    pub id: u64,
     pub name: String,
     pub kind: CaptureKind,
     pub active: bool,
     pub last_frame: Option<FrameInfo>,
     pub latest_pixels: Option<Arc<Mutex<CapturedFrame>>>,
+    /// Plugin sources: currently on screen (Program/Preview and visible).
+    showing: bool,
     stop_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl CaptureSource {
     fn with_kind(name: String, kind: CaptureKind) -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
+            obs_origin: None,
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             name,
             kind,
             active: false,
             last_frame: None,
             latest_pixels: None,
+            showing: false,
             stop_flag: None,
         }
     }
 
+    /// A new, inactive source of `kind` (e.g. restored from saved scenes).
+    /// Old placeholder kinds become the matching OBS sources.
+    pub fn from_kind(name: impl Into<String>, kind: CaptureKind) -> Self {
+        let name = name.into();
+        match kind {
+            CaptureKind::Window { title } => Self::window(name, title),
+            CaptureKind::Camera { device_id } => Self::camera(name, device_id),
+            CaptureKind::Browser { url } => Self::browser(name, url),
+            CaptureKind::Image { path } => Self::image(name, path),
+            kind => Self::with_kind(name, kind),
+        }
+    }
+
     pub fn display(name: impl Into<String>, index: u32) -> Self {
-        Self::with_kind(name.into(), CaptureKind::Display { index })
+        Self::with_kind(
+            name.into(),
+            CaptureKind::Display {
+                index,
+                hide_cursor: false,
+            },
+        )
     }
 
+    /// An OBS source with initial settings (rendered by the plugin host).
+    pub fn obs_with(name: impl Into<String>, type_id: &str, settings: serde_json::Value) -> Self {
+        let mut s = Self::obs(name, type_id);
+        s.obs_origin = Some(ObsOrigin {
+            type_id: type_id.to_string(),
+            settings,
+            filters: Vec::new(),
+        });
+        s
+    }
+
+    /// Another scene shown inside this one.
+    pub fn scene(name: impl Into<String>, scene: impl Into<String>) -> Self {
+        Self::with_kind(name.into(), CaptureKind::Scene { name: scene.into() })
+    }
+
+    /// A group (its items live in `Compositor::groups`).
+    pub fn group(name: impl Into<String>) -> Self {
+        let name = name.into();
+        Self::with_kind(name.clone(), CaptureKind::Group { name })
+    }
+
+    /// Scene or group: drawn from other items, not from frames.
+    pub fn is_container(&self) -> bool {
+        matches!(
+            self.kind,
+            CaptureKind::Scene { .. } | CaptureKind::Group { .. }
+        )
+    }
+
+    /// OBS's Window Capture (pick the window in Properties).
     pub fn window(name: impl Into<String>, title: impl Into<String>) -> Self {
-        Self::with_kind(
-            name.into(),
-            CaptureKind::Window {
-                title: title.into(),
-            },
-        )
+        let title = title.into();
+        let settings = if title.is_empty() {
+            serde_json::json!({})
+        } else {
+            // OBS's "title:class:exe" with ':' escaped as "#3A".
+            serde_json::json!({ "window": format!("{}::", title.replace(':', "#3A")) })
+        };
+        Self::obs_with(name, "window_capture", settings)
     }
 
+    /// OBS's Video Capture Device (pick the camera in Properties).
     pub fn camera(name: impl Into<String>, device_id: impl Into<String>) -> Self {
-        Self::with_kind(
-            name.into(),
-            CaptureKind::Camera {
-                device_id: device_id.into(),
-            },
+        let device = device_id.into();
+        let settings = if device.is_empty() || device == "default" {
+            serde_json::json!({})
+        } else {
+            serde_json::json!({ "video_device_id": device })
+        };
+        Self::obs_with(name, "dshow_input", settings)
+    }
+
+    /// OBS's Browser source.
+    pub fn browser(name: impl Into<String>, url: impl Into<String>) -> Self {
+        let url = url.into();
+        let url = if url.is_empty() || url == "about:blank" {
+            "https://obsproject.com/browser-source".to_string()
+        } else {
+            url
+        };
+        Self::obs_with(
+            name,
+            "browser_source",
+            serde_json::json!({ "url": url, "width": 800, "height": 600 }),
         )
     }
 
-    pub fn browser(name: impl Into<String>, url: impl Into<String>) -> Self {
-        Self::with_kind(name.into(), CaptureKind::Browser { url: url.into() })
+    /// OBS's Image source.
+    pub fn image(name: impl Into<String>, path: impl Into<String>) -> Self {
+        let path = path.into();
+        let settings = if path.is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::json!({ "file": path })
+        };
+        Self::obs_with(name, "image_source", settings)
     }
 
-    pub fn image(name: impl Into<String>, path: impl Into<String>) -> Self {
-        Self::with_kind(name.into(), CaptureKind::Image { path: path.into() })
+    /// Display capture: change monitor / cursor (restarts the capture).
+    pub fn set_display(&mut self, index: u32, hide_cursor: bool) {
+        let CaptureKind::Display {
+            index: i,
+            hide_cursor: h,
+        } = &mut self.kind
+        else {
+            return;
+        };
+        if (*i, *h) == (index, hide_cursor) {
+            return;
+        }
+        *i = index;
+        *h = hide_cursor;
+        if self.active {
+            self.stop();
+            let _ = self.start();
+        }
     }
 
     /// New, inactive source with the same configuration.
     pub fn duplicate(&self, name: impl Into<String>) -> Self {
-        Self::with_kind(name.into(), self.kind.clone())
+        let mut s = Self::with_kind(name.into(), self.kind.clone());
+        s.obs_origin = self.obs_origin.clone();
+        s
+    }
+
+    /// A source of an OBS type we can't render natively yet.
+    pub fn obs(name: impl Into<String>, type_id: impl Into<String>) -> Self {
+        Self::with_kind(
+            name.into(),
+            CaptureKind::Obs {
+                type_id: type_id.into(),
+            },
+        )
     }
 
     pub fn start(&mut self) -> Result<(), String> {
         match &self.kind {
-            CaptureKind::Display { index } => {
+            CaptureKind::Display { index, hide_cursor } => {
                 #[cfg(windows)]
                 {
                     let pixels = Arc::new(Mutex::new(CapturedFrame::default()));
@@ -109,9 +343,9 @@ impl CaptureSource {
                     self.latest_pixels = Some(pixels.clone());
                     self.stop_flag = Some(stop.clone());
 
-                    let idx = *index;
+                    let (idx, hide) = (*index, *hide_cursor);
                     thread::spawn(move || {
-                        if let Err(e) = run_display_capture(idx, pixels, stop) {
+                        if let Err(e) = run_display_capture(idx, hide, pixels, stop) {
                             eprintln!("Capture thread error: {}", e);
                         }
                     });
@@ -131,6 +365,29 @@ impl CaptureSource {
                     Ok(())
                 }
             }
+            CaptureKind::Obs { type_id } => {
+                // Rendered live by the plugin host, shared zero-copy.
+                let settings = self
+                    .obs_origin
+                    .as_ref()
+                    .map(|o| o.settings.clone())
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let filters = self
+                    .obs_origin
+                    .as_ref()
+                    .map(|o| o.filters.iter().map(ObsFilter::spec).collect())
+                    .unwrap_or_default();
+                self.latest_pixels = Some(super::plugin_runtime::attach(
+                    self.id,
+                    type_id,
+                    &self.name,
+                    settings,
+                    self.showing,
+                    filters,
+                ));
+                self.active = true;
+                Ok(())
+            }
             _ => {
                 self.active = true;
                 Ok(())
@@ -138,7 +395,95 @@ impl CaptureSource {
         }
     }
 
+    /// Plugin sources render only while on screen; others ignore this.
+    pub fn set_showing(&mut self, on: bool) {
+        if self.showing == on {
+            return;
+        }
+        self.showing = on;
+        if self.active && matches!(self.kind, CaptureKind::Obs { .. }) {
+            super::plugin_runtime::set_showing(self.id, on);
+        }
+    }
+
+    /// Plugin source settings changed in the properties UI.
+    pub fn set_obs_settings(&mut self, settings: serde_json::Value) {
+        if let Some(o) = &mut self.obs_origin {
+            o.settings = settings.clone();
+        }
+        if self.active && self.is_plugin() {
+            super::plugin_runtime::update(self.id, settings);
+        }
+    }
+
+    pub fn add_filter(&mut self, filter: ObsFilter) {
+        if self.active && self.is_plugin() {
+            super::plugin_runtime::add_filter(self.id, filter.spec());
+        }
+        // Native sources keep their (GPU) filters here too.
+        if self.obs_origin.is_none() {
+            self.obs_origin = Some(ObsOrigin {
+                type_id: "monitor_capture".into(),
+                settings: serde_json::json!({}),
+                filters: Vec::new(),
+            });
+        }
+        if let Some(o) = &mut self.obs_origin {
+            o.filters.push(filter);
+        }
+    }
+
+    pub fn remove_filter(&mut self, filter: u64) {
+        if let Some(o) = &mut self.obs_origin {
+            o.filters.retain(|f| f.id != filter);
+        }
+        if self.active && self.is_plugin() {
+            super::plugin_runtime::remove_filter(self.id, filter);
+        }
+    }
+
+    pub fn set_filter_enabled(&mut self, filter: u64, enabled: bool) {
+        if let Some(f) = self.filter_mut(filter) {
+            f.enabled = enabled;
+        }
+        if self.active && self.is_plugin() {
+            super::plugin_runtime::set_filter_enabled(self.id, filter, enabled);
+        }
+    }
+
+    pub fn set_filter_settings(&mut self, filter: u64, settings: serde_json::Value) {
+        if let Some(f) = self.filter_mut(filter) {
+            f.settings = settings.clone();
+        }
+        if self.active && self.is_plugin() {
+            super::plugin_runtime::update_filter(self.id, filter, settings);
+        }
+    }
+
+    fn filter_mut(&mut self, filter: u64) -> Option<&mut ObsFilter> {
+        self.obs_origin
+            .as_mut()?
+            .filters
+            .iter_mut()
+            .find(|f| f.id == filter)
+    }
+
+    pub fn is_plugin(&self) -> bool {
+        matches!(self.kind, CaptureKind::Obs { .. })
+    }
+
+    /// Why this source isn't showing (plugin sources only).
+    pub fn error(&self) -> Option<String> {
+        match self.kind {
+            CaptureKind::Obs { .. } if self.active => super::plugin_runtime::source_error(self.id),
+            _ => None,
+        }
+    }
+
     pub fn stop(&mut self) {
+        if self.active && matches!(self.kind, CaptureKind::Obs { .. }) {
+            super::plugin_runtime::detach(self.id);
+        }
         self.active = false;
         if let Some(flag) = &self.stop_flag {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -155,7 +500,8 @@ impl CaptureSource {
             if let Ok(frame) = shared.try_lock() {
                 // Real dimensions come from the capture itself (any resolution,
                 // ultrawide, scaled 4K, portrait…), not an assumed 1920 width.
-                if frame.width > 0 && frame.height > 0 && !frame.data.is_empty() {
+                let has_image = !frame.data.is_empty() || frame.shared.is_some();
+                if frame.width > 0 && frame.height > 0 && has_image {
                     self.last_frame = Some(FrameInfo {
                         width: frame.width,
                         height: frame.height,
@@ -165,6 +511,57 @@ impl CaptureSource {
                 }
             }
         }
+    }
+}
+
+impl Drop for CaptureSource {
+    fn drop(&mut self) {
+        // Removing a source anywhere must also end its capture / plugin source.
+        if self.active {
+            self.stop();
+        }
+    }
+}
+
+/// Friendly names for OBS's built-in source types.
+pub fn obs_type_label(type_id: &str) -> Option<&'static str> {
+    Some(match type_id {
+        "window_capture" => "Window Capture",
+        "game_capture" => "Game Capture",
+        "dshow_input" => "Video Capture Device",
+        "browser_source" => "Browser Source",
+        "image_source" => "Image",
+        "ffmpeg_source" => "Media Source",
+        "vlc_source" => "VLC Video Source",
+        "slideshow" | "slideshow_v2" => "Image Slide Show",
+        "text_gdiplus" | "text_gdiplus_v2" | "text_gdiplus_v3" => "Text",
+        "text_ft2_source" | "text_ft2_source_v2" => "Text (FreeType 2)",
+        "color_source" | "color_source_v2" | "color_source_v3" => "Color Source",
+        "monitor_capture" => "Display Capture (OBS)",
+        _ => return None,
+    })
+}
+
+/// Display names of the connected monitors, by capture index.
+pub fn monitor_names() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        use windows_capture::monitor::Monitor;
+        Monitor::enumerate()
+            .map(|list| {
+                list.iter()
+                    .enumerate()
+                    .map(|(i, m)| match (m.width(), m.height()) {
+                        (Ok(w), Ok(h)) => format!("Display {} · {w}×{h}", i + 1),
+                        _ => format!("Display {}", i + 1),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    #[cfg(not(windows))]
+    {
+        vec!["Display 1".into()]
     }
 }
 
@@ -178,6 +575,7 @@ fn now_ms() -> u64 {
 #[cfg(windows)]
 fn run_display_capture(
     index: u32,
+    hide_cursor: bool,
     pixels: Arc<Mutex<CapturedFrame>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
@@ -192,13 +590,198 @@ fn run_display_capture(
         },
     };
 
-    /// The preview refreshes at ~5 fps, so copying more often only burns CPU.
-    const MIN_COPY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
+    use win61::core::{Interface, PCWSTR};
+    use win61::Win32::Graphics::Direct3D11::{
+        ID3D11Device, ID3D11DeviceContext, ID3D11Query, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
+        D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
+        D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_DEFAULT,
+    };
+    use win61::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_SAMPLE_DESC};
+    use win61::Win32::Graphics::Dxgi::IDXGIResource1;
+
+    /// CPU fallback: ~30 fps (each copy is a full frame through RAM).
+    const MIN_COPY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
+    /// Zero-copy: a GPU-to-GPU copy is cheap, so allow up to ~60 fps.
+    const MIN_GPU_INTERVAL: std::time::Duration = std::time::Duration::from_millis(15);
+    const SLOTS: usize = 3;
+    /// DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE
+    const SHARED_ACCESS: u32 = 0x8000_0001;
+
+    /// D3D11 side of zero-copy: copies each captured frame into a shareable
+    /// texture on the capture's own device, waits for the GPU, then publishes
+    /// the slot index.
+    struct GpuShare {
+        ctx: ID3D11DeviceContext,
+        query: ID3D11Query,
+        textures: Vec<ID3D11Texture2D>,
+        shared: Arc<SharedTextures>,
+        next: usize,
+    }
+
+    impl GpuShare {
+        fn new(src: &ID3D11Texture2D, width: u32, height: u32) -> Result<Self, String> {
+            static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let err = |e: win61::core::Error| e.to_string();
+            unsafe {
+                let device: ID3D11Device = src.GetDevice().map_err(err)?;
+                let ctx = device.GetImmediateContext().map_err(err)?;
+
+                let qdesc = D3D11_QUERY_DESC {
+                    Query: D3D11_QUERY_EVENT,
+                    MiscFlags: 0,
+                };
+                let mut query = None;
+                device.CreateQuery(&qdesc, Some(&mut query)).map_err(err)?;
+                let query = query.ok_or("CreateQuery returned nothing")?;
+
+                // TYPELESS so the compositor can view it as sRGB.
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: width,
+                    Height: height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_TYPELESS,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0
+                        | D3D11_RESOURCE_MISC_SHARED.0) as u32,
+                };
+
+                let mut textures = Vec::with_capacity(SLOTS);
+                let mut handles = Vec::with_capacity(SLOTS);
+                for _ in 0..SLOTS {
+                    let mut tex = None;
+                    device
+                        .CreateTexture2D(&desc, None, Some(&mut tex))
+                        .map_err(err)?;
+                    let tex = tex.ok_or("CreateTexture2D returned nothing")?;
+                    let res: IDXGIResource1 = tex.cast().map_err(err)?;
+                    let handle = res
+                        .CreateSharedHandle(None, SHARED_ACCESS, PCWSTR::null())
+                        .map_err(err)?;
+                    handles.push(handle.0 as isize);
+                    textures.push(tex);
+                }
+
+                Ok(Self {
+                    ctx,
+                    query,
+                    textures,
+                    shared: Arc::new(SharedTextures {
+                        generation: GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                        width,
+                        height,
+                        handles,
+                    }),
+                    next: 0,
+                })
+            }
+        }
+
+        /// GPU copy into the next slot; returns the slot once the copy is done.
+        fn copy(&mut self, src: &ID3D11Texture2D, width: u32, height: u32) -> usize {
+            let slot = self.next;
+            self.next = (self.next + 1) % SLOTS;
+            let region = D3D11_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: width,
+                bottom: height,
+                back: 1,
+            };
+            unsafe {
+                self.ctx.CopySubresourceRegion(
+                    &self.textures[slot],
+                    0,
+                    0,
+                    0,
+                    0,
+                    src,
+                    0,
+                    Some(&region),
+                );
+                self.ctx.End(&self.query);
+                self.ctx.Flush();
+                // Wait (briefly) until the copy has actually executed, so the
+                // compositor never samples a half-written texture.
+                let t0 = std::time::Instant::now();
+                loop {
+                    let mut done: i32 = 0;
+                    let ok = self
+                        .ctx
+                        .GetData(
+                            &self.query,
+                            Some(&mut done as *mut i32 as *mut std::ffi::c_void),
+                            4,
+                            0,
+                        )
+                        .is_ok();
+                    if (ok && done != 0) || t0.elapsed() > std::time::Duration::from_millis(50) {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+            slot
+        }
+    }
 
     struct Handler {
         pixels: Arc<Mutex<CapturedFrame>>,
         stop: Arc<std::sync::atomic::AtomicBool>,
         last_copy: Option<std::time::Instant>,
+        gpu: Option<GpuShare>,
+        /// Zero-copy failed once on this capture: stay on the CPU path.
+        gpu_failed: bool,
+    }
+
+    impl Handler {
+        /// Zero-copy path. Returns false if it couldn't be used.
+        fn publish_gpu(&mut self, frame: &Frame) -> bool {
+            if self.gpu_failed || !GPU_INTEROP.load(std::sync::atomic::Ordering::Relaxed) {
+                return false;
+            }
+            let (w, h) = (frame.width(), frame.height());
+            if w == 0 || h == 0 {
+                return false;
+            }
+            let src: &ID3D11Texture2D = unsafe { frame.as_raw_texture() };
+            let stale = self
+                .gpu
+                .as_ref()
+                .map(|g| g.shared.width != w || g.shared.height != h)
+                .unwrap_or(true);
+            if stale {
+                match GpuShare::new(src, w, h) {
+                    Ok(g) => self.gpu = Some(g),
+                    Err(e) => {
+                        eprintln!("zero-copy capture unavailable, using CPU path: {e}");
+                        self.gpu_failed = true;
+                        return false;
+                    }
+                }
+            }
+            let Some(g) = self.gpu.as_mut() else {
+                return false;
+            };
+            let slot = g.copy(src, w, h);
+            if let Ok(mut dest) = self.pixels.lock() {
+                dest.data.clear();
+                dest.width = w;
+                dest.height = h;
+                dest.shared = Some(g.shared.clone());
+                dest.slot = slot;
+                dest.seq = dest.seq.wrapping_add(1);
+            }
+            true
+        }
     }
 
     impl GraphicsCaptureApiHandler for Handler {
@@ -214,6 +797,8 @@ fn run_display_capture(
                 pixels,
                 stop,
                 last_copy: None,
+                gpu: None,
+                gpu_failed: false,
             })
         }
 
@@ -229,10 +814,21 @@ fn run_display_capture(
                 return Ok(());
             }
             let now = std::time::Instant::now();
+            let zero_copy =
+                !self.gpu_failed && GPU_INTEROP.load(std::sync::atomic::Ordering::Relaxed);
+            let interval = if zero_copy {
+                MIN_GPU_INTERVAL
+            } else {
+                MIN_COPY_INTERVAL
+            };
             if self
                 .last_copy
-                .is_some_and(|t| now.duration_since(t) < MIN_COPY_INTERVAL)
+                .is_some_and(|t| now.duration_since(t) < interval)
             {
+                return Ok(());
+            }
+            if zero_copy && self.publish_gpu(frame) {
+                self.last_copy = Some(now);
                 return Ok(());
             }
 
@@ -265,6 +861,7 @@ fn run_display_capture(
                 }
                 dest.width = width as u32;
                 dest.height = height as u32;
+                dest.shared = None;
                 dest.seq = dest.seq.wrapping_add(1);
                 self.last_copy = Some(now);
             }
@@ -280,7 +877,11 @@ fn run_display_capture(
 
     let settings = Settings::new(
         monitor,
-        CursorCaptureSettings::Default,
+        if hide_cursor {
+            CursorCaptureSettings::WithoutCursor
+        } else {
+            CursorCaptureSettings::WithCursor
+        },
         DrawBorderSettings::Default,
         SecondaryWindowSettings::Default,
         MinimumUpdateIntervalSettings::Default,

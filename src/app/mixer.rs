@@ -1,11 +1,9 @@
-//! Audio mixer: vertical channel strips with segmented meters, a draggable
-//! fader, dB readout and mute.
-//!
-//! The audio core does not produce levels yet, so meters show a simulated
-//! signal shaped by each channel's fader and mute state.
+//! Audio mixer: vertical channel strips with real, post-fader level meters
+//! (fed by `core::audio` from WASAPI input / loopback devices), a draggable
+//! fader, peak hold, dB readout, device picker and mute.
 
 use super::*;
-use crate::core::audio::db_to_lin;
+use crate::core::audio::{db_to_lin, list_devices, AudioDevice, MeterStatus};
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::*;
 use egui::{
@@ -21,9 +19,11 @@ enum StripAction {
 
 impl ObsNextApp {
     pub(super) fn mixer_panel(&mut self, ui: &mut Ui) {
-        let t = self.clock.elapsed().as_secs_f32();
+        let dt = ui.input(|i| i.stable_dt).min(0.1);
         let n = self.mixer.sources.len();
-        let mut add: Option<&'static str> = None;
+        let mut add: Option<AudioDevice> = None;
+        let mut refresh_devices = false;
+        let devices = self.audio_devices.clone();
 
         ui.horizontal(|ui| {
             ui.label(
@@ -36,10 +36,32 @@ impl ObsNextApp {
                 let id = ui.make_persistent_id("mixer_add");
                 widgets::popup_menu(ui, &resp, id, PopupCloseBehavior::CloseOnClick, |ui| {
                     widgets::menu_label(ui, "ADD CHANNEL");
-                    for name in ["Mic/Aux", "Music", "Browser Audio", "Discord"] {
-                        if widgets::menu_item(ui, Some(Icon::Waveform), name).clicked() {
-                            add = Some(name);
+                    for (dev, icon) in [
+                        (AudioDevice::DefaultInput, Icon::Mic),
+                        (AudioDevice::DefaultOutput, Icon::Speaker),
+                    ] {
+                        if widgets::menu_item(ui, Some(icon), &dev.label()).clicked() {
+                            add = Some(dev);
                         }
+                    }
+                    if !devices.is_empty() {
+                        widgets::menu_separator(ui);
+                        widgets::menu_label(ui, "DEVICES");
+                        for dev in &devices {
+                            let icon = if dev.is_output() {
+                                Icon::Speaker
+                            } else {
+                                Icon::Mic
+                            };
+                            if widgets::menu_item(ui, Some(icon), &dev.label()).clicked() {
+                                add = Some(dev.clone());
+                            }
+                        }
+                    }
+                    widgets::menu_separator(ui);
+                    if widgets::menu_item(ui, Some(Icon::Refresh), "Refresh device list").clicked()
+                    {
+                        refresh_devices = true;
                     }
                 });
             });
@@ -49,6 +71,7 @@ impl ObsNextApp {
         let area = ui.available_rect_before_wrap();
         ui.allocate_rect(area, Sense::hover());
         let mut action = None;
+        let mut changed = false;
         if n == 0 {
             ui.painter().text(
                 area.center(),
@@ -64,39 +87,57 @@ impl ObsNextApp {
                     pos2(area.left() + i as f32 * strip_w, area.top()),
                     vec2(strip_w, area.height()),
                 );
-                channel_strip(ui, strip, i, src, t, &mut action);
+                let levels = src.update_meter(dt);
+                channel_strip(
+                    ui,
+                    strip,
+                    i,
+                    src,
+                    levels,
+                    &devices,
+                    &mut action,
+                    &mut changed,
+                );
             }
         }
 
-        if let Some(name) = add {
-            let name = unique_name(name, self.mixer.sources.iter().map(|s| s.name.as_str()));
-            self.mixer.sources.push(AudioSource::new(name, 0.0));
+        if refresh_devices {
+            self.audio_devices = list_devices();
+            self.notify(format!("Found {} audio devices", self.audio_devices.len()));
+        }
+        if let Some(device) = add {
+            let base = match &device {
+                AudioDevice::DefaultInput => "Mic/Aux".to_string(),
+                AudioDevice::DefaultOutput => "Desktop Audio".to_string(),
+                other => other.label(),
+            };
+            let name = unique_name(&base, self.mixer.sources.iter().map(|s| s.name.as_str()));
+            self.mixer.sources.push(AudioSource::new(name, device, 0.0));
+            changed = true;
         }
         if let Some(StripAction::Remove(i)) = action {
             if i < self.mixer.sources.len() {
                 let removed = self.mixer.sources.remove(i);
                 self.notify(format!("Removed \"{}\"", removed.name));
+                changed = true;
             }
+        }
+        if changed {
+            self.mixer_dirty = true;
         }
     }
 }
 
-/// Simulated level in dBFS for a channel (until the audio core reports real peaks).
-fn simulated_level(i: usize, t: f32, offset: f32) -> f32 {
-    let s = i as f32 * 1.37 + 0.5 + offset;
-    let wobble = 0.55 * (t * 2.3 + s).sin()
-        + 0.30 * (t * 6.1 + s * 2.1).sin()
-        + 0.15 * (t * 15.7 + s * 3.3).sin();
-    -24.0 + 14.0 * wobble
-}
-
+#[allow(clippy::too_many_arguments)]
 fn channel_strip(
     ui: &Ui,
     r: Rect,
     i: usize,
     src: &mut AudioSource,
-    t: f32,
+    levels: [f32; 2],
+    devices: &[AudioDevice],
     action: &mut Option<StripAction>,
+    changed: &mut bool,
 ) {
     let painter = ui.painter().clone();
     let inner = r.shrink2(vec2(8.0, 0.0));
@@ -107,13 +148,32 @@ fn channel_strip(
     // Header: name + settings.
     let name = widgets::elided(ui, &src.name, font_sb(13.0), TEXT, inner.width());
     painter.galley(inner.left_top(), name, TEXT);
-    painter.text(
-        pos2(inner.left(), inner.top() + 34.0),
-        Align2::LEFT_CENTER,
-        "dB",
-        font(12.0),
-        MUTED,
+    // Device line (replaces the static "dB" caption): live dot + device name.
+    let status = src.meter_status();
+    let (dot, dev_color, tip) = match &status {
+        MeterStatus::Running => (LIVE, TEXT_DIM, src.device.label()),
+        MeterStatus::Starting => (WARN, MUTED, "Connecting…".to_string()),
+        MeterStatus::Idle => (
+            BORDER_HI,
+            MUTED,
+            "Pick a device in the channel options".to_string(),
+        ),
+        MeterStatus::Error(e) => (REC, REC, e.clone()),
+    };
+    let dev_y = inner.top() + 34.0;
+    painter.circle_filled(pos2(inner.left() + 3.5, dev_y), 3.5, dot);
+    let dev_text = match &status {
+        MeterStatus::Error(_) => "Device error".to_string(),
+        _ => src.device.label(),
+    };
+    let dev_galley = widgets::elided(ui, &dev_text, font(11.5), dev_color, inner.width() - 44.0);
+    let dev_rect = Rect::from_min_size(
+        pos2(inner.left() + 11.0, dev_y - dev_galley.size().y / 2.0),
+        dev_galley.size(),
     );
+    painter.galley(dev_rect.min, dev_galley, dev_color);
+    ui.interact(dev_rect, ui.id().with(("mix_dev", i)), Sense::hover())
+        .on_hover_text(tip);
     let gear_rect = Rect::from_center_size(
         pos2(inner.right() - 12.0, inner.top() + 34.0),
         vec2(26.0, 26.0),
@@ -130,9 +190,30 @@ fn channel_strip(
     widgets::popup_menu(ui, &gear, menu_id, PopupCloseBehavior::CloseOnClick, |ui| {
         if widgets::menu_check(ui, src.muted, "Mute").clicked() {
             src.muted = !src.muted;
+            *changed = true;
         }
         if widgets::menu_item(ui, Some(Icon::Refresh), "Reset to 0 dB").clicked() {
             src.volume = 1.0;
+            *changed = true;
+        }
+        widgets::menu_separator(ui);
+        widgets::menu_label(ui, "DEVICE");
+        let mut pick = None;
+        for dev in [AudioDevice::DefaultInput, AudioDevice::DefaultOutput]
+            .into_iter()
+            .chain(devices.iter().cloned())
+            .chain(std::iter::once(AudioDevice::None))
+        {
+            if widgets::menu_check(ui, src.device == dev, &dev.label()).clicked() {
+                pick = Some(dev);
+            }
+        }
+        if let Some(dev) = pick {
+            src.set_device(dev);
+            *changed = true;
+        }
+        if widgets::menu_item(ui, Some(Icon::Refresh), "Reconnect").clicked() {
+            src.restart_meter();
         }
         widgets::menu_separator(ui);
         if widgets::menu_item_colored(ui, Some(Icon::Trash), "Remove channel", REC).clicked() {
@@ -154,15 +235,10 @@ fn channel_strip(
         let group_w = bars_w + 8.0 + scale_w;
         let gx = inner.center().x - group_w / 2.0;
 
-        for (k, offset) in [0.0f32, 0.9].iter().enumerate() {
+        for (k, level) in levels.iter().copied().enumerate() {
             let x0 = gx + k as f32 * (bar_w + 3.0);
             let bar = Rect::from_min_max(pos2(x0, meter_top), pos2(x0 + bar_w, meter_bot));
             painter.rect_filled(bar, 2.0, SUNKEN);
-            let level = if src.muted {
-                f32::NEG_INFINITY
-            } else {
-                simulated_level(i, t, *offset) + gain_db
-            };
             for (lo, hi, color) in [(MIN_DB, -20.0, LIVE), (-20.0, -9.0, WARN), (-9.0, 0.0, REC)] {
                 let zone =
                     Rect::from_min_max(pos2(bar.left(), y_for(hi)), pos2(bar.right(), y_for(lo)));
@@ -181,6 +257,19 @@ fn channel_strip(
                 painter.hline(bar.x_range(), y, Stroke::new(1.0, PANEL));
                 y += 4.0;
             }
+        }
+
+        // Peak hold tick across both bars.
+        if src.hold_db > MIN_DB {
+            let y = y_for(src.hold_db);
+            let color = if src.hold_db > -9.0 {
+                REC
+            } else if src.hold_db > -20.0 {
+                WARN
+            } else {
+                LIVE
+            };
+            painter.hline(gx..=gx + bars_w, y, Stroke::new(2.0, color));
         }
 
         // Scale.
@@ -211,7 +300,9 @@ fn channel_strip(
             .on_hover_cursor(CursorIcon::ResizeVertical);
         if resp.double_clicked() {
             src.volume = 1.0;
+            *changed = true;
         } else if resp.dragged() || resp.clicked() {
+            *changed |= resp.clicked();
             if let Some(pos) = resp.interact_pointer_pos() {
                 let frac = ((meter_bot - pos.y) / span).clamp(0.0, 1.0);
                 src.volume = if frac <= 0.0 {
@@ -220,6 +311,9 @@ fn channel_strip(
                     db_to_lin(MIN_DB + frac * -MIN_DB)
                 };
             }
+        }
+        if resp.drag_stopped() {
+            *changed = true;
         }
         let knob_y = y_for(src.volume_db());
         let knob =
@@ -290,5 +384,6 @@ fn channel_strip(
         .clicked()
     {
         src.muted = !src.muted;
+        *changed = true;
     }
 }

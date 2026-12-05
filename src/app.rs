@@ -10,27 +10,36 @@
 //! - `settings.rs` — Settings view (Output page per mockup) and Help view
 //! - `import.rs`   — OBS scene-collection import
 
+mod canvas_edit;
+mod floating;
 mod import;
+mod library;
 mod mixer;
 mod outputs;
 mod persist;
 mod preview;
+mod properties;
+mod remote;
 mod scenes;
 mod settings;
 mod sources;
 mod top_bar;
 
+use crate::core::plugin_host::PluginHost;
 use crate::core::{
-    audio::{AudioMixer, AudioSource},
+    audio::{list_devices, AudioDevice, AudioMixer, AudioSource},
     capture::CaptureSource,
     composite::{adjust_after_remove, adjust_after_swap, Compositor, Scene},
     encode::EncoderMode,
+    engine::Engine,
+    ffmpeg::SessionKind,
+    gpu::{Canvas, PlanItem, RenderPlan},
     output::{Output, OutputSink, OutputStatus, Service},
 };
 use crate::ui::{theme, widgets};
 use egui::Context;
 use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
-use import::{ImportSummary, ImportedScene};
+use import::ImportState;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -75,6 +84,37 @@ pub(crate) enum View {
     Help,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+pub(crate) enum TransitionKind {
+    Cut,
+    #[default]
+    Fade,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub(crate) struct TransitionSettings {
+    pub kind: TransitionKind,
+    pub duration_ms: u32,
+}
+
+impl Default for TransitionSettings {
+    fn default() -> Self {
+        Self {
+            kind: TransitionKind::Fade,
+            duration_ms: 300,
+        }
+    }
+}
+
+impl TransitionSettings {
+    pub fn duration(&self) -> Duration {
+        match self.kind {
+            TransitionKind::Cut => Duration::ZERO,
+            TransitionKind::Fade => Duration::from_millis(self.duration_ms as u64),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SettingsPage {
     General,
@@ -98,11 +138,31 @@ pub struct ObsNextApp {
     compositor: Compositor,
     outputs: Vec<Output>,
     mixer: AudioMixer,
+    /// Inputs + loopback outputs found on this machine (refreshable from the mixer).
+    audio_devices: Vec<AudioDevice>,
+    /// Mixer changed since last save (saved once the mouse is released).
+    mixer_dirty: bool,
     profile_name: String,
+    /// Active scene collection (collections/<name>.json).
+    collection_name: String,
+    lib_edit: library::LibEdit,
     /// Last profile name written to disk (to save edits once typing is done).
     saved_profile_name: String,
     selected_source: Option<usize>,
     studio_mode: bool,
+    /// Scene transition used when Program changes (persisted).
+    transition: TransitionSettings,
+    /// Program scene last frame (by name: indexes shift when scenes move).
+    last_program: Option<String>,
+    /// Transition in progress: outgoing scene + start time.
+    transition_from: Option<(String, Instant)>,
+    /// scenes.json as last written, and when we last checked for changes.
+    scenes_saved: String,
+    scenes_checked: Instant,
+    /// Move/resize in progress on the edit canvas.
+    canvas_drag: Option<canvas_edit::Drag>,
+    /// Source whose Edit Transform window is open.
+    transform_edit: Option<u64>,
     preview_scene: Option<usize>,
     virtual_cam: bool,
     stream_started: Option<Instant>,
@@ -117,24 +177,45 @@ pub struct ObsNextApp {
     show_encoder_help: bool,
 
     // --- Import ---
-    imported_scenes: Vec<ImportedScene>,
     show_import_dialog: bool,
-    import_path: String,
-    import_preview: Option<ImportSummary>,
-    import_error: Option<String>,
+    import: ImportState,
+
+    /// Panels popped out into their own OS windows.
+    floating: Vec<floating::FloatingPanel>,
+    /// Floating window being drawn right now (None: the main window).
+    rendering_float: Option<u64>,
+    /// Pop out / dock back requested from a tab's menu.
+    tab_action: Option<(Panel, floating::TabAction)>,
+    /// Canvas right-click menu: where it's open (screen position).
+    canvas_menu_at: Option<egui::Pos2>,
+    next_float_id: u64,
+    workspace_saved: String,
+    /// Open Properties window (plugin sources).
+    props_window: Option<properties::PropsWindow>,
+
+    // --- Remote control (obs-websocket v5) ---
+    remote: remote::Remote,
+
+    // --- Plugins ---
+    plugin_host: PluginHost,
+    /// OBS install to load libobs + plugins from (None = auto-detect).
+    obs_dir_override: Option<PathBuf>,
 
     // --- Misc UI ---
     rename_buf: String,
     toast: Option<(String, Instant)>,
     clock: Instant,
-    preview_texture: Option<egui::TextureHandle>,
-    last_texture_update: Instant,
-    last_texture_seq: u64,
+    /// wgpu compositor (Program + Preview canvases). `None` only if the
+    /// renderer couldn't provide a wgpu device.
+    /// Render thread: GPU compositor + encoders. `None` only if the renderer
+    /// couldn't provide a wgpu device.
+    engine: Option<Engine>,
 }
 
 impl ObsNextApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::setup(&cc.egui_ctx);
+        top_bar::round_window_corners(cc);
 
         let mut compositor = Compositor::default();
 
@@ -181,9 +262,8 @@ impl ObsNextApp {
 
         let mixer = AudioMixer {
             sources: vec![
-                AudioSource::new("Desktop Audio", -8.5),
-                AudioSource::new("Microphone", -3.0),
-                AudioSource::new("Game Audio", -12.0),
+                AudioSource::new("Desktop Audio", AudioDevice::DefaultOutput, 0.0),
+                AudioSource::new("Microphone", AudioDevice::DefaultInput, 0.0),
             ],
         };
 
@@ -197,10 +277,21 @@ impl ObsNextApp {
             outputs_draft: outputs.clone(),
             outputs,
             mixer,
+            audio_devices: list_devices(),
+            mixer_dirty: false,
             profile_name: "Streaming".into(),
+            collection_name: "Default".into(),
+            lib_edit: library::LibEdit::default(),
             saved_profile_name: "Streaming".into(),
             selected_source: None,
             studio_mode: false,
+            transition: TransitionSettings::default(),
+            last_program: None,
+            transition_from: None,
+            scenes_saved: String::new(),
+            scenes_checked: Instant::now(),
+            canvas_drag: None,
+            transform_edit: None,
             preview_scene: None,
             virtual_cam: false,
             stream_started: None,
@@ -210,20 +301,32 @@ impl ObsNextApp {
             expanded_output: None,
             reveal_key: None,
             show_encoder_help: false,
-            imported_scenes: Vec::new(),
             show_import_dialog: false,
-            import_path: String::new(),
-            import_preview: None,
-            import_error: None,
+            import: ImportState::default(),
+            props_window: None,
+            floating: Vec::new(),
+            rendering_float: None,
+            tab_action: None,
+            canvas_menu_at: None,
+            next_float_id: 0,
+            workspace_saved: String::new(),
+            remote: remote::Remote::default(),
+            plugin_host: PluginHost::default(),
+            obs_dir_override: None,
             rename_buf: String::new(),
             toast: None,
             clock: Instant::now(),
-            preview_texture: None,
-            last_texture_update: Instant::now() - Duration::from_secs(1),
-            last_texture_seq: 0,
+            engine: cc
+                .wgpu_render_state
+                .as_ref()
+                .map(|rs| Engine::new(rs, cc.egui_ctx.clone())),
         };
         app.refresh_layouts();
         app.load_saved_settings();
+        app.load_profile();
+        app.load_scenes();
+        app.load_workspace();
+        crate::core::plugin_runtime::set_obs_dir(app.obs_dir());
         app.saved_profile_name = app.profile_name.clone();
         app
     }
@@ -283,6 +386,7 @@ impl ObsNextApp {
         match Self::load_layout(name) {
             Some(state) => {
                 self.dock_state = Some(state);
+                self.floating.clear();
                 self.notify(format!("Layout \"{name}\" loaded"));
             }
             None => self.notify(format!("Couldn't read layout \"{name}\"")),
@@ -293,9 +397,13 @@ impl ObsNextApp {
         self.dock_state
             .as_ref()
             .is_some_and(|d| d.find_tab(panel).is_some())
+            || self.floating_has(panel)
     }
 
     fn toggle_panel(&mut self, panel: Panel) {
+        if self.floating_remove(&panel) {
+            return;
+        }
         if let Some(dock) = self.dock_state.as_mut() {
             if let Some(location) = dock.find_tab(&panel) {
                 dock.remove_tab(location);
@@ -306,6 +414,271 @@ impl ObsNextApp {
     }
 
     // ---- Shared actions -------------------------------------------------
+
+    /// Tell the render thread what to draw (and which audio to encode).
+    /// Cheap: just clones a few `Arc`s.
+    fn publish_plan(&self) {
+        let Some(engine) = &self.engine else { return };
+        let time = self.clock.elapsed().as_secs_f32();
+        let items = |idx: Option<usize>| -> Vec<PlanItem> {
+            let mut out = Vec::new();
+            if let Some(scene) = idx.and_then(|i| self.compositor.scenes.get(i)) {
+                let mut visiting = vec![format!("scene:{}", scene.name)];
+                self.plan_scene(scene, &mut Vec::new(), &mut visiting, time, &mut out);
+            }
+            out
+        };
+        let transition = self.transition_from.as_ref().and_then(|(name, start)| {
+            let idx = self
+                .compositor
+                .scenes
+                .iter()
+                .position(|s| &s.name == name)?;
+            Some(crate::core::gpu::TransitionPlan {
+                from: items(Some(idx)),
+                start: *start,
+                duration: self.transition.duration(),
+            })
+        });
+        engine.set_plan(RenderPlan {
+            program: items(self.compositor.program_scene),
+            preview: self.studio_mode.then(|| items(self.preview_scene)),
+            transition,
+        });
+        engine.set_audio_feeds(self.mixer.feeds());
+    }
+
+    fn canvas_texture(&self, canvas: Canvas) -> Option<egui::TextureId> {
+        self.engine.as_ref().and_then(|e| e.output(canvas))
+    }
+
+    fn dropped_frames(&self) -> u64 {
+        self.engine
+            .as_ref()
+            .map(|e| e.encoders().dropped_frames())
+            .unwrap_or(0)
+    }
+
+    /// OBS install used for plugins: the user's choice, else auto-detected.
+    fn obs_dir(&self) -> Option<PathBuf> {
+        self.obs_dir_override
+            .as_deref()
+            .and_then(crate::core::plugin_host::resolve_obs_dir)
+            .or_else(crate::core::plugin_host::find_obs_install)
+    }
+
+    /// Visible items of a scene, bottom to top, expanding nested scenes and
+    /// groups (with their transforms composed). `visiting` stops loops.
+    fn plan_scene(
+        &self,
+        scene: &Scene,
+        parents: &mut Vec<(crate::core::transform::Transform, (u32, u32))>,
+        visiting: &mut Vec<String>,
+        time: f32,
+        out: &mut Vec<PlanItem>,
+    ) {
+        use crate::core::capture::CaptureKind;
+        for it in scene.items.iter().filter(|it| it.visible) {
+            let inner = match &it.source.kind {
+                CaptureKind::Scene { name } => self
+                    .compositor
+                    .scenes
+                    .iter()
+                    .find(|s| &s.name == name)
+                    .map(|s| (format!("scene:{name}"), s)),
+                CaptureKind::Group { name } => self
+                    .compositor
+                    .groups
+                    .iter()
+                    .find(|g| &g.name == name)
+                    .map(|g| (format!("group:{name}"), g)),
+                _ => None,
+            };
+            if it.source.is_container() {
+                let Some((key, inner)) = inner else { continue };
+                if visiting.contains(&key) || visiting.len() > 8 {
+                    continue; // a scene can't contain itself
+                }
+                let size = inner.canvas();
+                let t = it
+                    .transform
+                    .unwrap_or_else(|| crate::core::transform::fit_transform(size.0, size.1));
+                parents.insert(0, (t, size));
+                visiting.push(key);
+                self.plan_scene(inner, parents, visiting, time, out);
+                visiting.pop();
+                parents.remove(0);
+                continue;
+            }
+            if let Some(frame) = &it.source.latest_pixels {
+                out.push(PlanItem {
+                    id: it.source.id,
+                    frame: frame.clone(),
+                    transform: it.transform,
+                    keep_alpha: it.source.is_plugin(),
+                    // Native sources: GPU filters in the compositor.
+                    fx: match (&it.source.obs_origin, it.source.is_plugin()) {
+                        (Some(o), false) => crate::core::native_filters::params(&o.filters, time),
+                        _ => Default::default(),
+                    },
+                    parents: parents.clone(),
+                });
+            }
+        }
+    }
+
+    /// Scenes and groups shown on screen right now (Program, Preview in
+    /// Studio Mode, a fading-out scene, and everything nested in them).
+    fn on_air_containers(&self) -> std::collections::HashSet<String> {
+        use crate::core::capture::CaptureKind;
+        let mut on_air = std::collections::HashSet::new();
+        let mut stack: Vec<String> = Vec::new();
+        let program = self.compositor.program_scene;
+        let preview = if self.studio_mode {
+            self.preview_scene
+        } else {
+            None
+        };
+        for i in [program, preview].into_iter().flatten() {
+            if let Some(s) = self.compositor.scenes.get(i) {
+                stack.push(format!("scene:{}", s.name));
+            }
+        }
+        if let Some((name, _)) = &self.transition_from {
+            stack.push(format!("scene:{name}"));
+        }
+        while let Some(key) = stack.pop() {
+            if !on_air.insert(key.clone()) {
+                continue;
+            }
+            let container = if let Some(n) = key.strip_prefix("scene:") {
+                self.compositor.scenes.iter().find(|s| s.name == n)
+            } else {
+                let n = key.trim_start_matches("group:");
+                self.compositor.groups.iter().find(|g| g.name == n)
+            };
+            for it in container
+                .into_iter()
+                .flat_map(|c| c.items.iter())
+                .filter(|it| it.visible)
+            {
+                match &it.source.kind {
+                    CaptureKind::Scene { name } => stack.push(format!("scene:{name}")),
+                    CaptureKind::Group { name } => stack.push(format!("group:{name}")),
+                    _ => {}
+                }
+            }
+        }
+        on_air
+    }
+
+    /// Start a fade when the Program scene changes (from anywhere: the scene
+    /// list, Studio Mode, hotkeys or a remote client); end it when done.
+    fn track_transition(&mut self) {
+        let current = self
+            .compositor
+            .program_scene
+            .and_then(|i| self.compositor.scenes.get(i))
+            .map(|s| s.name.clone());
+        if current != self.last_program {
+            let previous = std::mem::replace(&mut self.last_program, current.clone());
+            if let (Some(prev), Some(_)) = (previous, &current) {
+                if self.transition.kind == TransitionKind::Fade && self.transition.duration_ms > 0 {
+                    self.transition_from = Some((prev, Instant::now()));
+                }
+            }
+        }
+        if self.transition_from.as_ref().is_some_and(|(name, start)| {
+            start.elapsed() >= self.transition.duration() || Some(name) == current.as_ref()
+        }) {
+            self.transition_from = None;
+        }
+    }
+
+    /// Plugin sources live in the helper; only those on screen (Program, or
+    /// Preview in Studio Mode, and not hidden) render, saving GPU time.
+    fn sync_plugin_sources(&mut self) {
+        let on_air = self.on_air_containers();
+        let compositor = &mut self.compositor;
+        let containers = compositor
+            .scenes
+            .iter_mut()
+            .map(|s| (format!("scene:{}", s.name), s))
+            .chain(
+                compositor
+                    .groups
+                    .iter_mut()
+                    .map(|g| (format!("group:{}", g.name), g)),
+            );
+        for (key, scene) in containers {
+            let live = on_air.contains(&key);
+            for item in &mut scene.items {
+                if !item.source.is_plugin() {
+                    continue;
+                }
+                item.source.set_showing(live && item.visible);
+                if !item.source.active {
+                    let _ = item.source.start();
+                }
+            }
+        }
+    }
+
+    /// Plugin sources that play audio (media, browser with "Control audio
+    /// via OBS"…) get their own mixer channel; it goes when the source does.
+    fn sync_plugin_audio(&mut self) {
+        use crate::core::audio::AudioDevice;
+        let with_audio = crate::core::plugin_runtime::sources_with_audio();
+        let mut wanted: Vec<String> = Vec::new();
+        for scene in self
+            .compositor
+            .scenes
+            .iter()
+            .chain(self.compositor.groups.iter())
+        {
+            for it in &scene.items {
+                if it.source.is_plugin()
+                    && with_audio.contains(&it.source.id)
+                    && !wanted.contains(&it.source.name)
+                {
+                    wanted.push(it.source.name.clone());
+                }
+            }
+        }
+        let before = self.mixer.sources.len();
+        self.mixer
+            .sources
+            .retain(|a| !matches!(&a.device, AudioDevice::Plugin(n) if !wanted.contains(n)));
+        let mut changed = before != self.mixer.sources.len();
+        for name in wanted {
+            let exists = self
+                .mixer
+                .sources
+                .iter()
+                .any(|a| matches!(&a.device, AudioDevice::Plugin(n) if *n == name));
+            if !exists {
+                let device = AudioDevice::Plugin(name.clone());
+                self.mixer.sources.push(AudioSource::new(name, device, 0.0));
+                changed = true;
+            }
+        }
+        if changed {
+            self.mixer_dirty = true;
+        }
+    }
+
+    /// Load libobs + plugins in the helper process and report back.
+    fn scan_plugins(&mut self, ctx: &Context) {
+        match self.obs_dir() {
+            Some(dir) => {
+                let ctx = ctx.clone();
+                self.plugin_host.scan(dir, move || ctx.request_repaint());
+            }
+            None => {
+                self.notify("OBS Studio wasn't found — choose its folder in Settings → Plugins")
+            }
+        }
+    }
 
     fn notify(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
@@ -331,56 +704,119 @@ impl ObsNextApp {
 
     fn toggle_streaming(&mut self) {
         if self.stream_started.take().is_some() {
+            if let Some(e) = &self.engine {
+                e.encoders().stop(SessionKind::Stream);
+            }
             for o in self.outputs.iter_mut().filter(|o| o.service.is_stream()) {
                 o.stop();
             }
             self.notify("Stream ended");
             return;
         }
-        let mut started = 0;
-        for o in self
-            .outputs
-            .iter_mut()
-            .filter(|o| o.enabled && o.service.is_stream())
-        {
-            if o.start().is_ok() {
-                started += 1;
-            }
-        }
-        if started == 0 {
-            self.notify("No stream outputs enabled — turn one on in Settings → Output");
-        } else {
-            self.stream_started = Some(Instant::now());
-            self.notify(format!(
-                "Live on {started} output{}",
-                if started == 1 { "" } else { "s" }
-            ));
-        }
+        self.start_encoding(SessionKind::Stream);
     }
 
     fn toggle_recording(&mut self) {
         if self.record_started.take().is_some() {
+            if let Some(e) = &self.engine {
+                e.encoders().stop(SessionKind::Record);
+            }
             for o in self.outputs.iter_mut().filter(|o| !o.service.is_stream()) {
                 o.stop();
             }
             self.notify("Recording saved");
             return;
         }
-        let mut started = 0;
-        for o in self
+        self.start_encoding(SessionKind::Record);
+    }
+
+    /// Spawn FFmpeg sessions for every enabled output of `kind` and report.
+    fn start_encoding(&mut self, kind: SessionKind) {
+        let wants_stream = kind == SessionKind::Stream;
+        let targets: Vec<&Output> = self
             .outputs
-            .iter_mut()
-            .filter(|o| o.enabled && !o.service.is_stream())
-        {
-            if o.start().is_ok() {
-                started += 1;
+            .iter()
+            .filter(|o| o.enabled && o.service.is_stream() == wants_stream)
+            .collect();
+        if targets.is_empty() {
+            self.notify(if wants_stream {
+                "No stream outputs enabled — turn one on in Settings → Output"
+            } else {
+                "No recording output enabled — add one in Settings → Output"
+            });
+            return;
+        }
+
+        let Some(engine) = &self.engine else {
+            self.notify("GPU engine unavailable — can't encode");
+            return;
+        };
+        let results = engine.encoders().start(kind, &targets);
+        let mut ok = 0;
+        let mut first_error = None;
+        for (name, result) in results {
+            let Some(o) = self.outputs.iter_mut().find(|o| o.name == name) else {
+                continue;
+            };
+            match result {
+                Ok(()) => {
+                    let _ = o.start();
+                    ok += 1;
+                }
+                Err(e) => {
+                    o.status = OutputStatus::Error(e.clone());
+                    first_error.get_or_insert(e);
+                }
             }
         }
-        if started == 0 {
-            self.notify("No recording output enabled — add one in Settings → Output");
-        } else {
-            self.record_started = Some(Instant::now());
-            self.notify("Recording started");
+
+        if ok > 0 {
+            let now = Some(Instant::now());
+            if wants_stream {
+                self.stream_started = now;
+            } else {
+                self.record_started = now;
+            }
+        }
+        let msg = match (ok, first_error) {
+            (0, Some(e)) => e,
+            (0, None) => "Nothing started".to_string(),
+            (n, None) if wants_stream => {
+                format!("Live on {n} output{}", if n == 1 { "" } else { "s" })
+            }
+            (_, None) => "Recording started".to_string(),
+            (n, Some(e)) => format!("{n} started · {e}"),
+        };
+        self.notify(msg);
+    }
+
+    /// Report encoder sessions that ended by themselves (bad key, dropped
+    /// connection, FFmpeg crash…). Encoding itself runs on the render thread.
+    fn handle_ended_sessions(&mut self) {
+        let Some(engine) = &self.engine else { return };
+        let ended = engine.take_ended();
+        for ended in ended {
+            for name in &ended.outputs {
+                if let Some(o) = self.outputs.iter_mut().find(|o| &o.name == name) {
+                    o.stop();
+                    o.status = OutputStatus::Error(ended.message.clone());
+                }
+            }
+            let still_running = self
+                .engine
+                .as_ref()
+                .is_some_and(|e| e.encoders().is_running(ended.kind));
+            if !still_running {
+                match ended.kind {
+                    SessionKind::Stream => self.stream_started = None,
+                    SessionKind::Record => self.record_started = None,
+                }
+            }
+            self.notify(format!(
+                "{} stopped: {}",
+                ended.outputs.join(", "),
+                ended.message
+            ));
         }
     }
 
@@ -443,10 +879,19 @@ impl ObsNextApp {
                         .inner_margin(egui::Margin::same(8)),
                 )
                 .show(ctx, |ui| {
+                    // Unbounded: a torn-off tab can be dragged past the window's
+                    // edges and becomes its own OS window where it's dropped.
                     DockArea::new(&mut dock)
                         .style(theme::dock_style(ctx))
+                        // The collapse ▼ and close-all ✕ next to the tabs
+                        // add clutter (and close panels by accident).
+                        .show_leaf_collapse_buttons(false)
+                        .show_leaf_close_all_buttons(false)
+                        .window_bounds(egui::Rect::EVERYTHING)
                         .show_inside(ui, self);
                 });
+            // Tabs torn off the main window become their own OS windows.
+            self.adopt_torn_off(&mut dock, ctx);
             self.dock_state = Some(dock);
         }
     }
@@ -530,19 +975,41 @@ impl eframe::App for ObsNextApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.paint_window_background(ctx);
         self.compositor.tick();
-        self.refresh_preview_texture(ctx);
+        self.track_transition();
+        self.sync_plugin_sources();
+        self.sync_plugin_audio();
+        self.remote_tick(ctx);
+        self.autosave_scenes(false);
+        self.publish_plan();
+        self.handle_ended_sessions();
         // ~30 fps keeps meters and timers smooth.
         ctx.request_repaint_after(Duration::from_millis(33));
 
         self.top_bar(ctx);
         self.window_frame(ctx);
         self.import_window(ctx);
+        self.properties_window(ctx);
+        self.transform_window(ctx);
         match self.view {
             View::Studio => self.studio_view(ctx),
             View::Settings => self.settings_view(ctx),
             View::Help => self.help_view(ctx),
         }
         self.show_toast(ctx);
+        self.floating_windows(ctx);
+
+        // Closing: save everything now (autosave runs every couple of seconds).
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.autosave_scenes(true);
+            self.autosave_workspace();
+            self.save_settings_quietly();
+        }
+
+        // Mixer: save after the change is finished (not on every drag frame).
+        if self.mixer_dirty && !ctx.input(|i| i.pointer.any_down()) {
+            self.mixer_dirty = false;
+            self.save_settings_quietly();
+        }
 
         // Profile name is edited in two places; save once the field loses focus.
         if self.profile_name != self.saved_profile_name && ctx.memory(|m| m.focused().is_none()) {
@@ -560,6 +1027,19 @@ impl TabViewer for ObsNextApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
+        // One rounded border around the whole card (tab bar + body), like
+        // the other panels; egui_dock only outlines the body.
+        let body = ui.max_rect().expand(theme::DOCK_BODY_MARGIN);
+        let card = egui::Rect::from_min_max(
+            egui::pos2(body.left(), body.top() - theme::DOCK_TAB_BAR_HEIGHT),
+            body.max,
+        );
+        ui.ctx().layer_painter(ui.layer_id()).rect_stroke(
+            card,
+            theme::DOCK_RADIUS,
+            egui::Stroke::new(1.0, theme::BORDER),
+            egui::StrokeKind::Inside,
+        );
         match tab {
             Panel::Preview => self.preview_panel(ui),
             Panel::Scenes => self.scenes_panel(ui),
@@ -577,5 +1057,24 @@ impl TabViewer for ObsNextApp {
     /// Panels manage their own scrolling so footers stay pinned.
     fn scroll_bars(&self, _tab: &Self::Tab) -> [bool; 2] {
         [false, false]
+    }
+
+    /// Right-click on a tab.
+    fn context_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        tab: &mut Self::Tab,
+        _surface: egui_dock::SurfaceIndex,
+        _node: NodeIndex,
+    ) {
+        let at = floating::pointer_on_desktop(ui.ctx());
+        if ui.button("Pop out to its own window").clicked() {
+            self.tab_action = Some((tab.clone(), floating::TabAction::PopOut(at)));
+            ui.close_menu();
+        }
+        if self.rendering_float.is_some() && ui.button("Dock to main window").clicked() {
+            self.tab_action = Some((tab.clone(), floating::TabAction::DockMain));
+            ui.close_menu();
+        }
     }
 }

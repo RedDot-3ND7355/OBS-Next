@@ -186,6 +186,8 @@ impl ObsNextApp {
 
         let id = ui.make_persistent_id("profile_popup");
         let mut open_settings = false;
+        let mut close_menu = false;
+        let mut import = false;
         widgets::popup_menu(
             ui,
             &resp,
@@ -193,15 +195,21 @@ impl ObsNextApp {
             PopupCloseBehavior::CloseOnClickOutside,
             |ui| {
                 widgets::menu_label(ui, "PROFILE");
-                ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.profile_name)
-                            .desired_width(widgets::MENU_WIDTH - 20.0),
-                    );
-                });
+                if self.library_ui(ui, super::library::LibKind::Profile) {
+                    close_menu = true;
+                }
                 ui.add_space(4.0);
                 widgets::menu_separator(ui);
+                widgets::menu_label(ui, "SCENE COLLECTION");
+                if self.library_ui(ui, super::library::LibKind::Collection) {
+                    close_menu = true;
+                }
+                ui.add_space(4.0);
+                widgets::menu_separator(ui);
+                if widgets::menu_item(ui, Some(Icon::Folder), "Import from OBS Studio…").clicked()
+                {
+                    import = true;
+                }
                 if widgets::menu_item(ui, Some(Icon::Gear), "Output settings").clicked() {
                     open_settings = true;
                 }
@@ -210,6 +218,13 @@ impl ObsNextApp {
         if open_settings {
             widgets::close_popup(ui);
             self.open_settings(SettingsPage::Output);
+        }
+        if close_menu {
+            widgets::close_popup(ui);
+        }
+        if import {
+            widgets::close_popup(ui);
+            self.show_import_dialog = true;
         }
     }
 
@@ -297,6 +312,7 @@ impl ObsNextApp {
                 widgets::close_popup(ui);
                 self.view = View::Studio;
                 self.dock_state = Some(Self::default_dock());
+                self.floating.clear();
                 self.notify("Layout reset");
             }
         }
@@ -357,7 +373,9 @@ fn window_controls(ui: &mut Ui, ctx: &Context) {
         let hovered = resp.hovered();
         let p = ui.painter();
         if hovered {
-            let corner = if is_close && !maximized {
+            // With native corners Windows clips the window itself, so a square
+            // highlight follows its exact curve; a painted radius wouldn't match.
+            let corner = if is_close && !maximized && !native_corners() {
                 egui::CornerRadius {
                     nw: 0,
                     ne: WINDOW_RADIUS as u8,
@@ -392,11 +410,99 @@ fn window_controls(ui: &mut Ui, ctx: &Context) {
     }
 }
 
+/// Set when Windows rounds (and outlines) the window itself.
+static NATIVE_CORNERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn native_corners() -> bool {
+    NATIVE_CORNERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Rounded window corners from the OS (Windows 11).
+///
+/// The DX12 renderer can't present a transparent window, so painted rounded
+/// corners would show square dark edges. Windows 11 instead clips the window
+/// to smooth, anti-aliased rounded corners (with its shadow) and draws the
+/// 1px outline along the curve. On Windows 10 this simply does nothing.
+pub(crate) fn round_window_corners(cc: &eframe::CreationContext<'_>) {
+    #[cfg(windows)]
+    {
+        use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+        let Ok(handle) = cc.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(h) = handle.as_raw() else {
+            return;
+        };
+        if round_hwnd(h.hwnd.get()) {
+            NATIVE_CORNERS.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = cc;
+}
+
+/// Pop-out windows: find our window by its (unique) title and round it.
+pub(crate) fn round_window_titled(title: &str) -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn FindWindowW(class: *const u16, title: *const u16) -> isize;
+        }
+        let wide: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+        let hwnd = unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) };
+        hwnd != 0 && round_hwnd(hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+        false
+    }
+}
+
+/// Windows 11: rounded, anti-aliased corners (with shadow) and a 1px
+/// border in our color along the curve. Returns false on Windows 10.
+#[cfg(windows)]
+fn round_hwnd(hwnd: isize) -> bool {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            attr: u32,
+            value: *const std::ffi::c_void,
+            size: u32,
+        ) -> i32;
+    }
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_ROUND: u32 = 2;
+    // COLORREF is 0x00BBGGRR.
+    let border: u32 =
+        (BORDER_HI.b() as u32) << 16 | (BORDER_HI.g() as u32) << 8 | BORDER_HI.r() as u32;
+    unsafe {
+        let ok = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &DWMWCP_ROUND as *const u32 as *const _,
+            4,
+        ) >= 0;
+        if ok {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &border as *const u32 as *const _,
+                4,
+            );
+        }
+        ok
+    }
+}
+
 impl ObsNextApp {
     /// Rounded window background, painted under every panel (panels are
-    /// transparent). Square when maximized.
+    /// transparent). Square when maximized, or when the OS rounds the window.
     pub(super) fn paint_window_background(&mut self, ctx: &Context) {
-        let radius = if is_maximized(ctx) {
+        let radius = if is_maximized(ctx) || native_corners() {
             0.0
         } else {
             WINDOW_RADIUS
@@ -411,16 +517,19 @@ impl ObsNextApp {
             return;
         }
         let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
-            egui::Id::new("window_outline"),
-        ))
-        .rect_stroke(
-            screen,
-            WINDOW_RADIUS,
-            Stroke::new(1.0, BORDER_HI),
-            egui::StrokeKind::Inside,
-        );
+        // With native corners, Windows draws the outline along its curve.
+        if !native_corners() {
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("window_outline"),
+            ))
+            .rect_stroke(
+                screen,
+                WINDOW_RADIUS,
+                Stroke::new(1.0, BORDER_HI),
+                egui::StrokeKind::Inside,
+            );
+        }
 
         let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
             return;

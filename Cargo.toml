@@ -2,17 +2,55 @@
 name = "obs-next"
 version = "0.1.0"
 edition = "2021"
+# Two binaries (app + plugin host): `cargo run` starts the app.
+default-run = "obs-next"
 authors = ["RedDot-3ND7355"]
 description = "OBS Next — modern reimagining of OBS Studio"
 license = "GPL-2.0-or-later"
 
 [dependencies]
-eframe = "0.31"
+# wgpu renderer: UI and the GPU compositor share one device.
+eframe = { version = "0.31", features = ["wgpu"] }
+# Same wgpu as eframe (24.x); listed directly to enable the DX12 backend on Windows.
+wgpu = "24"
 egui = "0.31"
 egui_dock = { version = "0.16", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 rfd = "0.15"
+# Plugin host: loads libobs (from the user's OBS install) at runtime.
+libloading = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 windows-capture = "1.5"
+# Audio device capture (mic input + WASAPI loopback) for the mixer meters.
+cpal = "0.15"
+# Zero-copy capture: the D3D11 side uses the same `windows` version as
+# windows-capture (0.61); the D3D12 side the same as wgpu-hal (0.58). The
+# renames let both coexist; each unifies with the copy already in the build.
+win61 = { package = "windows", version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+win58 = { package = "windows", version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D12",
+] }
+# Hardware H.264 encoding via Media Foundation (+ D3D11 video processor).
+# Self-contained: it only exchanges raw shared-texture handles with the rest.
+win62 = { package = "windows", version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+] }

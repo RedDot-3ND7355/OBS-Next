@@ -6,12 +6,17 @@ pub struct SceneItem {
     pub visible: bool,
     /// Locked items can't be removed or reordered from the UI.
     pub locked: bool,
+    /// Position/scale/crop on the canvas; `None` = fit to the canvas.
+    pub transform: Option<super::transform::Transform>,
 }
 
 #[derive(Debug)]
 pub struct Scene {
     pub name: String,
     pub items: Vec<SceneItem>,
+    /// Groups: their own canvas size (items are placed in it). Scenes use
+    /// the main canvas.
+    pub size: Option<[f32; 2]>,
 }
 
 impl Scene {
@@ -19,14 +24,29 @@ impl Scene {
         Self {
             name: name.into(),
             items: Vec::new(),
+            size: None,
+        }
+    }
+
+    /// Canvas size this scene's items are laid out in.
+    pub fn canvas(&self) -> (u32, u32) {
+        match self.size {
+            Some([w, h]) => (w.max(1.0) as u32, h.max(1.0) as u32),
+            None => (super::gpu::CANVAS_W, super::gpu::CANVAS_H),
         }
     }
 
     pub fn add_item(&mut self, source: CaptureSource) {
+        // Plugin sources (text, overlays…) start at their native size, like
+        // in OBS; captures and cameras fill the canvas.
+        let transform = source
+            .is_plugin()
+            .then(super::transform::Transform::default);
         self.items.push(SceneItem {
             source,
             visible: true,
             locked: false,
+            transform,
         });
     }
 
@@ -38,6 +58,7 @@ impl Scene {
                 source: item.source.duplicate(item.source.name.clone()),
                 visible: item.visible,
                 locked: item.locked,
+                transform: item.transform,
             });
         }
         s
@@ -60,6 +81,8 @@ impl Scene {
 #[derive(Debug, Default)]
 pub struct Compositor {
     pub scenes: Vec<Scene>,
+    /// Groups (hidden scenes referenced by `CaptureKind::Group`).
+    pub groups: Vec<Scene>,
     pub program_scene: Option<usize>,
     pub last_preview: Option<FrameInfo>,
 }
@@ -99,10 +122,11 @@ impl Compositor {
     }
 
     pub fn clear(&mut self) {
-        for scene in &mut self.scenes {
+        for scene in self.scenes.iter_mut().chain(self.groups.iter_mut()) {
             scene.stop_all();
         }
         self.scenes.clear();
+        self.groups.clear();
         self.program_scene = None;
         self.last_preview = None;
     }
@@ -110,6 +134,37 @@ impl Compositor {
     pub fn set_program(&mut self, index: usize) {
         if index < self.scenes.len() {
             self.program_scene = Some(index);
+        }
+    }
+
+    /// Size of a scene/group source (what its transform scales).
+    pub fn container_size(&self, kind: &super::capture::CaptureKind) -> Option<(u32, u32)> {
+        use super::capture::CaptureKind;
+        match kind {
+            CaptureKind::Scene { .. } => Some((super::gpu::CANVAS_W, super::gpu::CANVAS_H)),
+            CaptureKind::Group { name } => self
+                .groups
+                .iter()
+                .find(|g| &g.name == name)
+                .map(|g| g.canvas()),
+            _ => None,
+        }
+    }
+
+    /// A scene was renamed: keep nested-scene sources pointing at it.
+    pub fn rename_scene_refs(&mut self, old: &str, new: &str) {
+        use super::capture::CaptureKind;
+        for item in self
+            .scenes
+            .iter_mut()
+            .chain(self.groups.iter_mut())
+            .flat_map(|s| s.items.iter_mut())
+        {
+            if let CaptureKind::Scene { name } = &mut item.source.kind {
+                if name == old {
+                    *name = new.to_string();
+                }
+            }
         }
     }
 
@@ -123,6 +178,25 @@ impl Compositor {
 
     pub fn tick(&mut self) {
         let mut latest: Option<FrameInfo> = None;
+
+        // Every active source learns its real size (needed to place and
+        // edit items in any scene, e.g. Preview in Studio Mode).
+        let program = self.program_scene;
+        for (i, scene) in self.scenes.iter_mut().enumerate() {
+            if Some(i) == program {
+                continue;
+            }
+            for item in &mut scene.items {
+                if item.source.active {
+                    item.source.poll_frame();
+                }
+            }
+        }
+        for item in self.groups.iter_mut().flat_map(|g| g.items.iter_mut()) {
+            if item.source.active {
+                item.source.poll_frame();
+            }
+        }
 
         if let Some(scene) = self.current_scene_mut() {
             for item in &mut scene.items {

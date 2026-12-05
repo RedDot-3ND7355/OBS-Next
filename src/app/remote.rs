@@ -1,0 +1,918 @@
+//! Remote control: obs-websocket v5 requests and events, mapped onto OBS
+//! Next's scenes, sources, mixer and outputs. Runs on the UI thread, which
+//! owns that state; the server threads only move messages.
+
+use super::*;
+use crate::core::audio::{db_to_lin, lin_to_db};
+use crate::core::capture::CaptureKind;
+use crate::core::websocket::{self, status, sub, Pending, Reply, Server, ServerConfig};
+use serde_json::{json, Value};
+
+/// Remote control settings (persisted).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RemoteSettings {
+    pub enabled: bool,
+    pub port: u16,
+    /// Empty = no authentication (not recommended).
+    pub password: String,
+}
+
+impl Default for RemoteSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: websocket::DEFAULT_PORT,
+            password: websocket::random_token().chars().take(16).collect(),
+        }
+    }
+}
+
+/// Server state owned by the app.
+#[derive(Default)]
+pub(crate) struct Remote {
+    pub settings: RemoteSettings,
+    server: Option<Server>,
+    pub error: Option<String>,
+    last: Option<Snapshot>,
+    /// Settings the server was (re)started with, to restart on change.
+    running_with: Option<RemoteSettings>,
+    pub show_password: bool,
+}
+
+impl Remote {
+    pub fn listening_port(&self) -> Option<u16> {
+        self.server.as_ref().map(|s| s.port())
+    }
+    pub fn clients(&self) -> usize {
+        self.server.as_ref().map(|s| s.client_count()).unwrap_or(0)
+    }
+}
+
+/// What remote clients get events about; compared every frame.
+#[derive(Clone, PartialEq)]
+struct Snapshot {
+    scenes: Vec<String>,
+    program: Option<String>,
+    preview: Option<String>,
+    studio: bool,
+    streaming: bool,
+    recording: bool,
+    audio: Vec<(String, bool, f32)>,
+    /// (scene, item id, enabled, locked)
+    items: Vec<(String, u64, bool, bool)>,
+}
+
+const REQUESTS: &[&str] = &[
+    "GetVersion",
+    "GetStats",
+    "BroadcastCustomEvent",
+    "GetHotkeyList",
+    "GetProfileList",
+    "GetSceneCollectionList",
+    "SetCurrentProfile",
+    "SetCurrentSceneCollection",
+    "GetSceneList",
+    "GetCurrentProgramScene",
+    "SetCurrentProgramScene",
+    "GetCurrentPreviewScene",
+    "SetCurrentPreviewScene",
+    "GetStudioModeEnabled",
+    "SetStudioModeEnabled",
+    "TriggerStudioModeTransition",
+    "GetSceneItemList",
+    "GetSceneItemId",
+    "GetSceneItemEnabled",
+    "SetSceneItemEnabled",
+    "GetSceneItemLocked",
+    "SetSceneItemLocked",
+    "GetInputList",
+    "GetInputMute",
+    "SetInputMute",
+    "ToggleInputMute",
+    "GetInputVolume",
+    "SetInputVolume",
+    "GetSourceActive",
+    "GetStreamStatus",
+    "StartStream",
+    "StopStream",
+    "ToggleStream",
+    "GetRecordStatus",
+    "StartRecord",
+    "StopRecord",
+    "ToggleRecord",
+];
+
+fn input_kind(kind: &CaptureKind) -> String {
+    match kind {
+        CaptureKind::Display { .. } => "monitor_capture".into(),
+        CaptureKind::Window { .. } => "window_capture".into(),
+        CaptureKind::Camera { .. } => "dshow_input".into(),
+        CaptureKind::Browser { .. } => "browser_source".into(),
+        CaptureKind::Image { .. } => "image_source".into(),
+        CaptureKind::Obs { type_id } => type_id.clone(),
+        CaptureKind::Scene { .. } => "scene".into(),
+        CaptureKind::Group { .. } => "group".into(),
+    }
+}
+
+fn timecode(d: Duration) -> String {
+    let ms = d.as_millis() as u64;
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        ms / 3_600_000,
+        ms / 60_000 % 60,
+        ms / 1000 % 60,
+        ms % 1000
+    )
+}
+
+/// Scenes are identified by name; this stands in for OBS's scene UUIDs.
+fn scene_uuid(name: &str) -> String {
+    format!("obsnext-scene-{name}")
+}
+
+fn str_field<'a>(d: &'a Value, key: &str) -> Option<&'a str> {
+    d.get(key).and_then(|v| v.as_str())
+}
+
+impl ObsNextApp {
+    /// Start/stop the server as settings change, answer requests, send events.
+    pub(super) fn remote_tick(&mut self, ctx: &Context) {
+        let want = self
+            .remote
+            .settings
+            .enabled
+            .then(|| self.remote.settings.clone());
+        // Don't restart on every keystroke while the port/password is edited.
+        let editing = ctx.memory(|m| m.focused().is_some());
+        let restart = want != self.remote.running_with
+            && !(editing && want.is_some() && self.remote.running_with.is_some());
+        if restart {
+            self.remote.server = None; // stop (and disconnect) first
+            self.remote.last = None;
+            self.remote.error = None;
+            if let Some(s) = &want {
+                let ctx = ctx.clone();
+                let config = ServerConfig {
+                    port: s.port,
+                    password: s.password.clone(),
+                };
+                match Server::start(config, move || ctx.request_repaint()) {
+                    Ok(server) => self.remote.server = Some(server),
+                    Err(e) => self.remote.error = Some(e),
+                }
+            }
+            self.remote.running_with = want;
+        }
+        let Some(server) = &self.remote.server else {
+            return;
+        };
+        let requests = server.take_requests();
+        for pending in requests {
+            let reply = self.handle_remote(&pending.request_type, &pending.data);
+            if pending.request_type == "BroadcastCustomEvent" && reply.code == status::SUCCESS {
+                if let Some(server) = &self.remote.server {
+                    let data = pending
+                        .data
+                        .get("eventData")
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    server.emit(sub::GENERAL, "CustomEvent", data);
+                }
+            }
+            pending.answer(reply);
+        }
+        self.remote_events();
+    }
+
+    fn remote_snapshot(&self) -> Snapshot {
+        let name = |i: Option<usize>| {
+            i.and_then(|i| self.compositor.scenes.get(i))
+                .map(|s| s.name.clone())
+        };
+        Snapshot {
+            scenes: self
+                .compositor
+                .scenes
+                .iter()
+                .map(|s| s.name.clone())
+                .collect(),
+            program: name(self.compositor.program_scene),
+            preview: if self.studio_mode {
+                name(self.preview_scene)
+            } else {
+                None
+            },
+            studio: self.studio_mode,
+            streaming: self.is_streaming(),
+            recording: self.record_started.is_some(),
+            audio: self
+                .mixer
+                .sources
+                .iter()
+                .map(|a| {
+                    (
+                        a.name.clone(),
+                        a.muted,
+                        (a.volume * 1000.0).round() / 1000.0,
+                    )
+                })
+                .collect(),
+            items: self
+                .compositor
+                .scenes
+                .iter()
+                .flat_map(|s| {
+                    s.items
+                        .iter()
+                        .map(|it| (s.name.clone(), it.source.id, it.visible, it.locked))
+                })
+                .collect(),
+        }
+    }
+
+    /// Compare with the last frame and tell clients what changed (whatever
+    /// changed it: the UI, a hotkey or another remote client).
+    fn remote_events(&mut self) {
+        let Some(server) = &self.remote.server else {
+            return;
+        };
+        let now = self.remote_snapshot();
+        let Some(prev) = self.remote.last.replace(now.clone()) else {
+            return;
+        };
+        if prev == now || server.client_count() == 0 {
+            return;
+        }
+        if prev.scenes != now.scenes {
+            server.emit(
+                sub::SCENES,
+                "SceneListChanged",
+                json!({ "scenes": self.scene_list_json() }),
+            );
+        }
+        if prev.program != now.program {
+            if let Some(name) = &now.program {
+                server.emit(
+                    sub::SCENES,
+                    "CurrentProgramSceneChanged",
+                    json!({ "sceneName": name, "sceneUuid": scene_uuid(name) }),
+                );
+            }
+        }
+        if prev.preview != now.preview {
+            if let Some(name) = &now.preview {
+                server.emit(
+                    sub::SCENES,
+                    "CurrentPreviewSceneChanged",
+                    json!({ "sceneName": name, "sceneUuid": scene_uuid(name) }),
+                );
+            }
+        }
+        if prev.studio != now.studio {
+            server.emit(
+                sub::UI,
+                "StudioModeStateChanged",
+                json!({ "studioModeEnabled": now.studio }),
+            );
+        }
+        let output_state = |on: bool| {
+            if on {
+                "OBS_WEBSOCKET_OUTPUT_STARTED"
+            } else {
+                "OBS_WEBSOCKET_OUTPUT_STOPPED"
+            }
+        };
+        if prev.streaming != now.streaming {
+            server.emit(
+                sub::OUTPUTS,
+                "StreamStateChanged",
+                json!({ "outputActive": now.streaming, "outputState": output_state(now.streaming) }),
+            );
+        }
+        if prev.recording != now.recording {
+            let mut data = json!({ "outputActive": now.recording, "outputState": output_state(now.recording) });
+            if !now.recording {
+                data["outputPath"] = json!(self.recording_folder());
+            }
+            server.emit(sub::OUTPUTS, "RecordStateChanged", data);
+        }
+        for (name, muted, volume) in &now.audio {
+            let Some((_, pm, pv)) = prev.audio.iter().find(|(n, ..)| n == name) else {
+                continue;
+            };
+            if pm != muted {
+                server.emit(
+                    sub::INPUTS,
+                    "InputMuteStateChanged",
+                    json!({ "inputName": name, "inputMuted": muted }),
+                );
+            }
+            if pv != volume {
+                server.emit(
+                    sub::INPUTS,
+                    "InputVolumeChanged",
+                    json!({ "inputName": name, "inputVolumeMul": volume, "inputVolumeDb": lin_to_db(*volume) }),
+                );
+            }
+        }
+        for (scene, id, enabled, locked) in &now.items {
+            let Some((_, _, pe, pl)) = prev.items.iter().find(|(s, i, ..)| s == scene && i == id)
+            else {
+                continue;
+            };
+            if pe != enabled {
+                server.emit(
+                    sub::SCENE_ITEMS,
+                    "SceneItemEnableStateChanged",
+                    json!({ "sceneName": scene, "sceneUuid": scene_uuid(scene), "sceneItemId": id, "sceneItemEnabled": enabled }),
+                );
+            }
+            if pl != locked {
+                server.emit(
+                    sub::SCENE_ITEMS,
+                    "SceneItemLockStateChanged",
+                    json!({ "sceneName": scene, "sceneUuid": scene_uuid(scene), "sceneItemId": id, "sceneItemLocked": locked }),
+                );
+            }
+        }
+    }
+
+    /// obs-websocket order: last scene first, `sceneIndex` counted from the bottom.
+    fn scene_list_json(&self) -> Vec<Value> {
+        let n = self.compositor.scenes.len();
+        self.compositor
+            .scenes
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(i, s)| json!({ "sceneName": s.name, "sceneUuid": scene_uuid(&s.name), "sceneIndex": n - 1 - i }))
+            .collect()
+    }
+
+    fn recording_folder(&self) -> String {
+        self.outputs
+            .iter()
+            .find_map(|o| match &o.sink {
+                OutputSink::File { path } if !o.service.is_stream() => Some(path.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    fn find_scene(&self, d: &Value) -> Result<usize, Reply> {
+        let name = str_field(d, "sceneName");
+        let uuid = str_field(d, "sceneUuid");
+        if name.is_none() && uuid.is_none() {
+            return Err(Reply::err(
+                status::MISSING_REQUEST_FIELD,
+                "Missing sceneName or sceneUuid",
+            ));
+        }
+        self.compositor
+            .scenes
+            .iter()
+            .position(|s| {
+                Some(s.name.as_str()) == name || uuid == Some(scene_uuid(&s.name).as_str())
+            })
+            .ok_or_else(|| Reply::err(status::RESOURCE_NOT_FOUND, "No scene with that name"))
+    }
+
+    fn find_item(&self, d: &Value) -> Result<(usize, usize), Reply> {
+        let scene = self.find_scene(d)?;
+        let id = d
+            .get("sceneItemId")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| Reply::err(status::MISSING_REQUEST_FIELD, "Missing sceneItemId"))?;
+        self.compositor.scenes[scene]
+            .items
+            .iter()
+            .position(|it| it.source.id == id)
+            .map(|i| (scene, i))
+            .ok_or_else(|| Reply::err(status::RESOURCE_NOT_FOUND, "No scene item with that id"))
+    }
+
+    fn find_audio(&self, d: &Value) -> Result<usize, Reply> {
+        let name = str_field(d, "inputName")
+            .ok_or_else(|| Reply::err(status::MISSING_REQUEST_FIELD, "Missing inputName"))?;
+        if let Some(i) = self.mixer.sources.iter().position(|a| a.name == name) {
+            return Ok(i);
+        }
+        let is_input = self
+            .compositor
+            .scenes
+            .iter()
+            .any(|s| s.items.iter().any(|it| it.source.name == name));
+        Err(if is_input {
+            Reply::err(status::INVALID_RESOURCE_STATE, "That input has no audio")
+        } else {
+            Reply::err(status::RESOURCE_NOT_FOUND, "No input with that name")
+        })
+    }
+
+    pub(super) fn handle_remote(&mut self, request: &str, d: &Value) -> Reply {
+        let flag = |key: &str| -> Result<bool, Reply> {
+            match d.get(key) {
+                Some(Value::Bool(b)) => Ok(*b),
+                Some(_) => Err(Reply::err(
+                    status::INVALID_REQUEST_FIELD_TYPE,
+                    format!("{key} must be a boolean"),
+                )),
+                None => Err(Reply::err(
+                    status::MISSING_REQUEST_FIELD,
+                    format!("Missing {key}"),
+                )),
+            }
+        };
+        macro_rules! tryr {
+            ($e:expr) => {
+                match $e {
+                    Ok(v) => v,
+                    Err(r) => return r,
+                }
+            };
+        }
+        let stream_time = self.stream_started.map(|t| t.elapsed()).unwrap_or_default();
+        let record_time = self.record_started.map(|t| t.elapsed()).unwrap_or_default();
+        let fps = crate::core::ffmpeg::FPS as u64;
+
+        match request {
+            // ---- General ----
+            "GetVersion" => Reply::ok(json!({
+                "obsVersion": format!("OBS Next {}", env!("CARGO_PKG_VERSION")),
+                "obsWebSocketVersion": websocket::PROTOCOL_VERSION,
+                "rpcVersion": 1,
+                "availableRequests": REQUESTS,
+                "supportedImageFormats": [],
+                "platform": std::env::consts::OS,
+                "platformDescription": "OBS Next",
+            })),
+            "GetStats" => {
+                let total = (stream_time.max(record_time).as_secs_f64() * fps as f64) as u64;
+                Reply::ok(json!({
+                    "cpuUsage": 0.0,
+                    "memoryUsage": 0.0,
+                    "availableDiskSpace": 0.0,
+                    "activeFps": fps,
+                    "averageFrameRenderTime": 0.0,
+                    "renderSkippedFrames": 0,
+                    "renderTotalFrames": total,
+                    "outputSkippedFrames": self.dropped_frames(),
+                    "outputTotalFrames": total,
+                    "webSocketSessionIncomingMessages": 0,
+                    "webSocketSessionOutgoingMessages": 0,
+                }))
+            }
+            "BroadcastCustomEvent" => match d.get("eventData") {
+                Some(Value::Object(_)) => Reply::done(),
+                _ => Reply::err(status::MISSING_REQUEST_FIELD, "Missing eventData object"),
+            },
+            "GetHotkeyList" => Reply::ok(json!({ "hotkeys": [] })),
+            "GetProfileList" => Reply::ok(json!({
+                "currentProfileName": self.profile_name,
+                "profiles": super::library::list(super::library::LibKind::Profile),
+            })),
+            "GetSceneCollectionList" => Reply::ok(json!({
+                "currentSceneCollectionName": self.collection_name,
+                "sceneCollections": super::library::list(super::library::LibKind::Collection),
+            })),
+            "SetCurrentProfile" => match str_field(d, "profileName") {
+                Some(name)
+                    if super::library::list(super::library::LibKind::Profile)
+                        .iter()
+                        .any(|n| n == name) =>
+                {
+                    let name = name.to_string();
+                    self.switch_profile(&name);
+                    Reply::done()
+                }
+                Some(_) => Reply::err(status::RESOURCE_NOT_FOUND, "No profile with that name"),
+                None => Reply::err(status::MISSING_REQUEST_FIELD, "Missing profileName"),
+            },
+            "SetCurrentSceneCollection" => match str_field(d, "sceneCollectionName") {
+                Some(name)
+                    if super::library::list(super::library::LibKind::Collection)
+                        .iter()
+                        .any(|n| n == name) =>
+                {
+                    let name = name.to_string();
+                    self.switch_collection(&name);
+                    Reply::done()
+                }
+                Some(_) => Reply::err(
+                    status::RESOURCE_NOT_FOUND,
+                    "No scene collection with that name",
+                ),
+                None => Reply::err(status::MISSING_REQUEST_FIELD, "Missing sceneCollectionName"),
+            },
+
+            // ---- Scenes ----
+            "GetSceneList" => {
+                let name = |i: Option<usize>| {
+                    i.and_then(|i| self.compositor.scenes.get(i))
+                        .map(|s| json!(s.name))
+                        .unwrap_or(Value::Null)
+                };
+                let preview = if self.studio_mode {
+                    name(self.preview_scene)
+                } else {
+                    Value::Null
+                };
+                Reply::ok(json!({
+                    "currentProgramSceneName": name(self.compositor.program_scene),
+                    "currentProgramSceneUuid": name(self.compositor.program_scene).as_str().map(scene_uuid),
+                    "currentPreviewSceneName": preview.clone(),
+                    "currentPreviewSceneUuid": preview.as_str().map(scene_uuid),
+                    "scenes": self.scene_list_json(),
+                }))
+            }
+            "GetCurrentProgramScene" => match self
+                .compositor
+                .program_scene
+                .and_then(|i| self.compositor.scenes.get(i))
+            {
+                Some(s) => Reply::ok(json!({
+                    "sceneName": s.name, "sceneUuid": scene_uuid(&s.name),
+                    "currentProgramSceneName": s.name, "currentProgramSceneUuid": scene_uuid(&s.name),
+                })),
+                None => Reply::err(status::RESOURCE_NOT_FOUND, "No program scene"),
+            },
+            "SetCurrentProgramScene" => {
+                let i = tryr!(self.find_scene(d));
+                self.compositor.set_program(i);
+                if !self.studio_mode {
+                    self.preview_scene = Some(i);
+                }
+                self.selected_source = None;
+                Reply::done()
+            }
+            "GetCurrentPreviewScene" | "SetCurrentPreviewScene" | "TriggerStudioModeTransition"
+                if !self.studio_mode =>
+            {
+                Reply::err(status::STUDIO_MODE_NOT_ACTIVE, "Studio mode is off")
+            }
+            "GetCurrentPreviewScene" => match self
+                .preview_scene
+                .and_then(|i| self.compositor.scenes.get(i))
+            {
+                Some(s) => Reply::ok(json!({
+                    "sceneName": s.name, "sceneUuid": scene_uuid(&s.name),
+                    "currentPreviewSceneName": s.name, "currentPreviewSceneUuid": scene_uuid(&s.name),
+                })),
+                None => Reply::err(status::RESOURCE_NOT_FOUND, "No preview scene"),
+            },
+            "SetCurrentPreviewScene" => {
+                let i = tryr!(self.find_scene(d));
+                self.preview_scene = Some(i);
+                self.selected_source = None;
+                Reply::done()
+            }
+            "TriggerStudioModeTransition" => {
+                self.transition();
+                Reply::done()
+            }
+            "GetStudioModeEnabled" => Reply::ok(json!({ "studioModeEnabled": self.studio_mode })),
+            "SetStudioModeEnabled" => {
+                let on = tryr!(flag("studioModeEnabled"));
+                self.set_studio_mode(on);
+                Reply::done()
+            }
+
+            // ---- Scene items ----
+            "GetSceneItemList" => {
+                let s = tryr!(self.find_scene(d));
+                let items: Vec<Value> = self.compositor.scenes[s]
+                    .items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, it)| {
+                        json!({
+                            "sceneItemId": it.source.id,
+                            "sceneItemIndex": i,
+                            "sourceName": it.source.name,
+                            "sourceUuid": format!("obsnext-source-{}", it.source.id),
+                            "sourceType": "OBS_SOURCE_TYPE_INPUT",
+                            "inputKind": input_kind(&it.source.kind),
+                            "isGroup": null,
+                            "sceneItemEnabled": it.visible,
+                            "sceneItemLocked": it.locked,
+                            "sceneItemBlendMode": "OBS_BLEND_NORMAL",
+                        })
+                    })
+                    .collect();
+                Reply::ok(json!({ "sceneItems": items }))
+            }
+            "GetSceneItemId" => {
+                let s = tryr!(self.find_scene(d));
+                let name = tryr!(str_field(d, "sourceName").ok_or_else(|| Reply::err(
+                    status::MISSING_REQUEST_FIELD,
+                    "Missing sourceName"
+                )));
+                let offset = d.get("searchOffset").and_then(|v| v.as_i64()).unwrap_or(0);
+                let mut matches = self.compositor.scenes[s]
+                    .items
+                    .iter()
+                    .filter(|it| it.source.name == name);
+                let found = if offset < 0 {
+                    matches.last()
+                } else {
+                    matches.nth(offset as usize)
+                };
+                match found {
+                    Some(it) => Reply::ok(json!({ "sceneItemId": it.source.id })),
+                    None => Reply::err(
+                        status::RESOURCE_NOT_FOUND,
+                        "No source with that name in the scene",
+                    ),
+                }
+            }
+            "GetSceneItemEnabled" => {
+                let (s, i) = tryr!(self.find_item(d));
+                Reply::ok(json!({ "sceneItemEnabled": self.compositor.scenes[s].items[i].visible }))
+            }
+            "SetSceneItemEnabled" => {
+                let (s, i) = tryr!(self.find_item(d));
+                let on = tryr!(flag("sceneItemEnabled"));
+                self.compositor.scenes[s].items[i].visible = on;
+                Reply::done()
+            }
+            "GetSceneItemLocked" => {
+                let (s, i) = tryr!(self.find_item(d));
+                Reply::ok(json!({ "sceneItemLocked": self.compositor.scenes[s].items[i].locked }))
+            }
+            "SetSceneItemLocked" => {
+                let (s, i) = tryr!(self.find_item(d));
+                let on = tryr!(flag("sceneItemLocked"));
+                self.compositor.scenes[s].items[i].locked = on;
+                Reply::done()
+            }
+
+            // ---- Inputs ----
+            "GetInputList" => {
+                let filter = str_field(d, "inputKind");
+                let mut inputs: Vec<Value> = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                for a in &self.mixer.sources {
+                    let kind = if a.device.is_output() {
+                        "wasapi_output_capture"
+                    } else {
+                        "wasapi_input_capture"
+                    };
+                    if seen.insert(a.name.clone()) && filter.map_or(true, |f| f == kind) {
+                        inputs.push(json!({ "inputName": a.name, "inputKind": kind, "unversionedInputKind": kind }));
+                    }
+                }
+                for s in &self.compositor.scenes {
+                    for it in &s.items {
+                        let kind = input_kind(&it.source.kind);
+                        if seen.insert(it.source.name.clone()) && filter.map_or(true, |f| f == kind)
+                        {
+                            inputs.push(json!({
+                                "inputName": it.source.name,
+                                "inputUuid": format!("obsnext-source-{}", it.source.id),
+                                "inputKind": kind,
+                                "unversionedInputKind": kind,
+                            }));
+                        }
+                    }
+                }
+                Reply::ok(json!({ "inputs": inputs }))
+            }
+            "GetInputMute" => {
+                let a = tryr!(self.find_audio(d));
+                Reply::ok(json!({ "inputMuted": self.mixer.sources[a].muted }))
+            }
+            "SetInputMute" => {
+                let a = tryr!(self.find_audio(d));
+                let on = tryr!(flag("inputMuted"));
+                self.mixer.sources[a].muted = on;
+                self.mixer.sources[a].sync_gain();
+                self.mixer_dirty = true;
+                Reply::done()
+            }
+            "ToggleInputMute" => {
+                let a = tryr!(self.find_audio(d));
+                let src = &mut self.mixer.sources[a];
+                src.muted = !src.muted;
+                src.sync_gain();
+                let muted = src.muted;
+                self.mixer_dirty = true;
+                Reply::ok(json!({ "inputMuted": muted }))
+            }
+            "GetInputVolume" => {
+                let a = tryr!(self.find_audio(d));
+                let v = self.mixer.sources[a].volume;
+                Reply::ok(json!({ "inputVolumeMul": v, "inputVolumeDb": lin_to_db(v) }))
+            }
+            "SetInputVolume" => {
+                let a = tryr!(self.find_audio(d));
+                let v = match (
+                    d.get("inputVolumeMul").and_then(|v| v.as_f64()),
+                    d.get("inputVolumeDb").and_then(|v| v.as_f64()),
+                ) {
+                    (Some(mul), _) => mul as f32,
+                    (None, Some(db)) => db_to_lin(db as f32),
+                    _ => {
+                        return Reply::err(
+                            status::MISSING_REQUEST_FIELD,
+                            "Missing inputVolumeMul or inputVolumeDb",
+                        )
+                    }
+                };
+                // OBS Next's faders top out at 0 dB.
+                self.mixer.sources[a].volume = v.clamp(0.0, 1.0);
+                self.mixer.sources[a].sync_gain();
+                self.mixer_dirty = true;
+                Reply::done()
+            }
+            "GetSourceActive" => {
+                let name = tryr!(str_field(d, "sourceName").ok_or_else(|| Reply::err(
+                    status::MISSING_REQUEST_FIELD,
+                    "Missing sourceName"
+                )));
+                let on_air = |idx: Option<usize>| {
+                    idx.and_then(|i| self.compositor.scenes.get(i))
+                        .map(|s| {
+                            s.items
+                                .iter()
+                                .any(|it| it.visible && it.source.name == name)
+                        })
+                        .unwrap_or(false)
+                };
+                let active = on_air(self.compositor.program_scene);
+                let showing = active || (self.studio_mode && on_air(self.preview_scene));
+                Reply::ok(json!({ "videoActive": active, "videoShowing": showing }))
+            }
+
+            // ---- Outputs ----
+            "GetStreamStatus" => Reply::ok(json!({
+                "outputActive": self.is_streaming(),
+                "outputReconnecting": false,
+                "outputTimecode": timecode(stream_time),
+                "outputDuration": stream_time.as_millis() as u64,
+                "outputCongestion": 0.0,
+                "outputBytes": 0,
+                "outputSkippedFrames": self.dropped_frames(),
+                "outputTotalFrames": (stream_time.as_secs_f64() * fps as f64) as u64,
+            })),
+            "StartStream" if self.is_streaming() => {
+                Reply::err(status::OUTPUT_RUNNING, "Already streaming")
+            }
+            "StopStream" if !self.is_streaming() => {
+                Reply::err(status::OUTPUT_NOT_RUNNING, "Not streaming")
+            }
+            "StartStream" | "StopStream" => {
+                self.toggle_streaming();
+                Reply::done()
+            }
+            "ToggleStream" => {
+                self.toggle_streaming();
+                Reply::ok(json!({ "outputActive": self.is_streaming() }))
+            }
+            "GetRecordStatus" => Reply::ok(json!({
+                "outputActive": self.record_started.is_some(),
+                "outputPaused": false,
+                "outputTimecode": timecode(record_time),
+                "outputDuration": record_time.as_millis() as u64,
+                "outputBytes": 0,
+            })),
+            "StartRecord" if self.record_started.is_some() => {
+                Reply::err(status::OUTPUT_RUNNING, "Already recording")
+            }
+            "StopRecord" if self.record_started.is_none() => {
+                Reply::err(status::OUTPUT_NOT_RUNNING, "Not recording")
+            }
+            "StartRecord" => {
+                self.toggle_recording();
+                Reply::done()
+            }
+            "StopRecord" => {
+                self.toggle_recording();
+                Reply::ok(json!({ "outputPath": self.recording_folder() }))
+            }
+            "ToggleRecord" => {
+                self.toggle_recording();
+                Reply::ok(json!({ "outputActive": self.record_started.is_some() }))
+            }
+
+            other => Reply::err(
+                status::UNKNOWN_REQUEST_TYPE,
+                format!("{other} isn't supported by OBS Next yet"),
+            ),
+        }
+    }
+
+    // ---- Settings → Advanced: Remote control ----------------------------------
+
+    pub(super) fn remote_settings_card(&mut self, ui: &mut egui::Ui) {
+        use crate::ui::theme::*;
+        use egui::RichText;
+        let mut changed = false;
+        let r = &mut self.remote;
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Enable WebSocket server").color(TEXT));
+                ui.label(
+                    RichText::new("obs-websocket v5 compatible: Stream Deck, Touch Portal, Streamer.bot, Companion…")
+                        .font(font(12.5))
+                        .color(MUTED),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::toggle_switch(ui, &mut r.settings.enabled).clicked() {
+                    changed = true;
+                }
+            });
+        });
+        ui.add_space(12.0);
+        egui::Grid::new("remote_grid")
+            .num_columns(2)
+            .spacing(egui::vec2(18.0, 12.0))
+            .min_col_width(140.0)
+            .show(ui, |ui| {
+                ui.label(RichText::new("Port").color(TEXT_DIM));
+                let mut port = r.settings.port;
+                if ui
+                    .add(egui::DragValue::new(&mut port).range(1024..=65535))
+                    .changed()
+                {
+                    r.settings.port = port;
+                }
+                ui.end_row();
+
+                ui.label(RichText::new("Password").color(TEXT_DIM));
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut r.settings.password)
+                            .password(!r.show_password)
+                            .desired_width(220.0),
+                    );
+                    if ui
+                        .small_button(if r.show_password { "Hide" } else { "Show" })
+                        .clicked()
+                    {
+                        r.show_password = !r.show_password;
+                    }
+                    if ui.small_button("Generate").clicked() {
+                        r.settings.password = websocket::random_token().chars().take(16).collect();
+                        changed = true;
+                    }
+                    if ui.small_button("Copy").clicked() {
+                        ui.ctx().copy_text(r.settings.password.clone());
+                    }
+                });
+                ui.end_row();
+
+                ui.label(RichText::new("Status").color(TEXT_DIM));
+                let (dot, text) = if let Some(e) = &r.error {
+                    (REC, e.clone())
+                } else if let Some(port) = r.listening_port() {
+                    let n = r.clients();
+                    let ip = local_ip().unwrap_or_else(|| "this PC's IP".into());
+                    (
+                        LIVE,
+                        format!(
+                            "Listening on {ip}:{port} · {n} client{}",
+                            if n == 1 { "" } else { "s" }
+                        ),
+                    )
+                } else {
+                    (MUTED, "Off".to_string())
+                };
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 4.0, dot);
+                    ui.label(RichText::new(text).color(TEXT));
+                });
+                ui.end_row();
+            });
+        if r.settings.password.is_empty() && r.settings.enabled {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("No password: anyone on your network can control OBS Next.")
+                    .color(WARN),
+            );
+        }
+        // Port/password edits apply (restart the server) once the field is left.
+        let editing = ui.ctx().memory(|m| m.focused().is_some());
+        if changed
+            || (!editing
+                && self
+                    .remote
+                    .running_with
+                    .as_ref()
+                    .is_some_and(|w| *w != self.remote.settings))
+        {
+            self.save_settings_quietly();
+        }
+    }
+}
+
+/// This PC's LAN address, for connecting from a phone or another PC.
+/// (A UDP "connect" picks the outgoing interface; nothing is sent.)
+fn local_ip() -> Option<String> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("8.8.8.8:80").ok()?;
+    Some(s.local_addr().ok()?.ip().to_string())
+}

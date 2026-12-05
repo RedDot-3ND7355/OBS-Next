@@ -129,10 +129,17 @@ impl ObsNextApp {
             );
 
             let thumb = Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(thumb_w, thumb_h));
-            match (&self.preview_texture, is_program) {
-                (Some(tex), true) => {
+            let live = if is_program {
+                self.canvas_texture(Canvas::Program)
+            } else if is_preview {
+                self.canvas_texture(Canvas::Preview)
+            } else {
+                None
+            };
+            match live {
+                Some(tex) => {
                     p.image(
-                        tex.id(),
+                        tex,
                         thumb,
                         Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                         Color32::WHITE,
@@ -291,7 +298,9 @@ impl ObsNextApp {
                 }
             }
             SceneAction::Rename(i, new_name) if i < len => {
-                self.compositor.scenes[i].name = new_name;
+                let old = std::mem::replace(&mut self.compositor.scenes[i].name, new_name.clone());
+                // Scenes shown inside other scenes follow the rename.
+                self.compositor.rename_scene_refs(&old, &new_name);
             }
             _ => {}
         }

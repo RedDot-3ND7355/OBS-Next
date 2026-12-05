@@ -1,0 +1,156 @@
+//! Real-time audio mix for encoding.
+//!
+//! A mixer thread produces 48 kHz stereo f32 in 10 ms blocks **on its own
+//! clock**: every channel's device samples are resampled to 48 kHz, scaled by
+//! its fader/mute, and summed. Missing input (e.g. WASAPI loopback sends
+//! nothing while the PC is silent) becomes silence, so audio never runs short
+//! of video and A/V stays in sync. Each FFmpeg session subscribes to the
+//! blocks.
+
+use super::audio::ChannelFeed;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+pub const SAMPLE_RATE: u32 = 48_000;
+/// 10 ms.
+const BLOCK_FRAMES: usize = 480;
+
+pub type AudioBlock = Arc<Vec<f32>>;
+
+#[derive(Default)]
+pub struct AudioBus {
+    /// Channels to mix (published by the UI whenever the mixer changes).
+    feeds: Mutex<Vec<Arc<ChannelFeed>>>,
+    subscribers: Mutex<Vec<SyncSender<AudioBlock>>>,
+    /// Bumped on every start/stop so an old mixer thread can never keep
+    /// running alongside a new one. 0 = stopped.
+    generation: AtomicU64,
+    running_gen: AtomicU64,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl AudioBus {
+    pub fn set_feeds(&self, feeds: Vec<Arc<ChannelFeed>>) {
+        *lock(&self.feeds) = feeds;
+    }
+
+    pub fn subscribe(&self, tx: SyncSender<AudioBlock>) {
+        lock(&self.subscribers).push(tx);
+    }
+
+    /// Start the mixer thread (no-op if already running).
+    pub fn start(self: &Arc<Self>) {
+        if self.running_gen.load(Ordering::SeqCst) != 0 {
+            return;
+        }
+        let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.running_gen.store(gen, Ordering::SeqCst);
+        let bus = self.clone();
+        std::thread::Builder::new()
+            .name("audio-mix".into())
+            .spawn(move || bus.run(gen))
+            .ok();
+    }
+
+    pub fn stop(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.running_gen.store(0, Ordering::SeqCst);
+    }
+
+    fn run(&self, gen: u64) {
+        let start = Instant::now();
+        let mut produced: u64 = 0;
+        let mut states: HashMap<usize, Resampler> = HashMap::new();
+
+        while self.running_gen.load(Ordering::SeqCst) == gen {
+            let feeds = lock(&self.feeds).clone();
+            for f in &feeds {
+                f.capture.store(true, Ordering::Relaxed);
+            }
+            // Drop state of channels that were removed.
+            states.retain(|k, _| feeds.iter().any(|f| Arc::as_ptr(f) as usize == *k));
+
+            let due = (start.elapsed().as_secs_f64() * SAMPLE_RATE as f64) as u64;
+            // If we fell far behind (system hiccup), skip ahead instead of bursting.
+            if due > produced + SAMPLE_RATE as u64 / 2 {
+                produced = due - BLOCK_FRAMES as u64;
+            }
+            while produced + BLOCK_FRAMES as u64 <= due {
+                let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
+                for f in &feeds {
+                    let st = states.entry(Arc::as_ptr(f) as usize).or_default();
+                    st.mix_into(f, &mut block);
+                }
+                for s in block.iter_mut() {
+                    *s = s.clamp(-1.0, 1.0);
+                }
+                let block = Arc::new(block);
+                lock(&self.subscribers).retain(|tx| match tx.try_send(block.clone()) {
+                    Ok(()) | Err(TrySendError::Full(_)) => true,
+                    Err(TrySendError::Disconnected(_)) => false,
+                });
+                produced += BLOCK_FRAMES as u64;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+
+        // Stop buffering, unless a newer mixer already took over.
+        if self.running_gen.load(Ordering::SeqCst) == 0 {
+            for f in lock(&self.feeds).iter() {
+                f.capture.store(false, Ordering::Relaxed);
+                lock(&f.ring).clear();
+            }
+        }
+    }
+}
+
+/// Linear-interpolating resampler from a channel's device rate to 48 kHz.
+#[derive(Default)]
+struct Resampler {
+    pos: f64,
+    prev: (f32, f32),
+    cur: (f32, f32),
+}
+
+impl Resampler {
+    fn mix_into(&mut self, feed: &ChannelFeed, out: &mut [f32]) {
+        let rate = feed.rate.load(Ordering::Relaxed);
+        if rate == 0 {
+            return;
+        }
+        let gain = f32::from_bits(feed.gain.load(Ordering::Relaxed));
+        let step = rate as f64 / SAMPLE_RATE as f64;
+        let mut ring = lock(&feed.ring);
+
+        // Device clocks drift: keep latency bounded (≤ 200 ms → trim to 60 ms).
+        let have = ring.len() / 2;
+        if have > rate as usize / 5 {
+            let keep = rate as usize * 6 / 100;
+            let drop = (have - keep) * 2;
+            ring.drain(..drop);
+        }
+
+        for frame in out.chunks_mut(2) {
+            self.pos += step;
+            while self.pos >= 1.0 {
+                self.prev = self.cur;
+                self.cur = match (ring.pop_front(), ring.pop_front()) {
+                    (Some(l), Some(r)) => (l, r),
+                    _ => (0.0, 0.0), // underrun → silence
+                };
+                self.pos -= 1.0;
+            }
+            let t = self.pos as f32;
+            let l = self.prev.0 + (self.cur.0 - self.prev.0) * t;
+            let r = self.prev.1 + (self.cur.1 - self.prev.1) * t;
+            frame[0] += l * gain;
+            frame[1] += r * gain;
+        }
+    }
+}

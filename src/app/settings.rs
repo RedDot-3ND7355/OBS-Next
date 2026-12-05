@@ -52,8 +52,9 @@ impl SettingsPage {
             SettingsPage::Stream => "Accounts and stream keys for your destinations.",
             SettingsPage::Output => "Configure where and how your stream is encoded and delivered.",
             SettingsPage::Audio => "Devices, sample rate and monitoring.",
-            SettingsPage::Video => "Canvas and output resolution, frame rate and scaling.",
-            SettingsPage::Advanced => "Process priority, color format and network tuning.",
+            SettingsPage::Video => "Scene transitions and canvas.",
+            SettingsPage::Advanced => "Remote control (WebSocket) and other advanced options.",
+
             SettingsPage::Plugins => "Manage native plugins and compatibility.",
         }
     }
@@ -224,6 +225,7 @@ impl ObsNextApp {
                     ),
                     ("Encoders", format!("{shared} shared · {independent} ind.")),
                     ("Recording", rec),
+                    ("Dropped frames", self.dropped_frames().to_string()),
                 ] {
                     kv_row(ui, k, &v);
                 }
@@ -298,6 +300,11 @@ impl ObsNextApp {
         match page {
             SettingsPage::Output => self.output_settings(ui),
             SettingsPage::General => self.general_settings(ui),
+            SettingsPage::Plugins => self.plugins_settings(ui),
+            SettingsPage::Video => self.video_settings(ui),
+            SettingsPage::Advanced => {
+                settings_card(ui, "Remote control", |ui| self.remote_settings_card(ui));
+            }
             other => placeholder_page(ui, other),
         }
     }
@@ -823,38 +830,273 @@ impl ObsNextApp {
     // ---- Other pages ----------------------------------------------------
 
     fn general_settings(&mut self, ui: &mut Ui) {
+        use super::library::LibKind;
         let mut import = false;
-        settings_card(ui, "Profile", |ui| {
-            egui::Grid::new("general_grid")
+        ui.columns(2, |cols| {
+            settings_card(&mut cols[0], "Profile", |ui| {
+                ui.label(
+                    RichText::new("Outputs: services, stream keys, encoders and recording folder.")
+                        .color(TEXT_DIM),
+                );
+                ui.add_space(8.0);
+                self.library_ui(ui, LibKind::Profile);
+            });
+            settings_card(&mut cols[1], "Scene collection", |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Scenes, sources, layouts, filters and mixer · {} scenes now.",
+                        self.compositor.scenes.len()
+                    ))
+                    .color(TEXT_DIM),
+                );
+                ui.add_space(8.0);
+                self.library_ui(ui, LibKind::Collection);
+            });
+        });
+        ui.add_space(16.0);
+        settings_card(ui, "Move from OBS Studio", |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Bring scene collections and profiles over. They're added as new ones; nothing is overwritten.")
+                        .color(TEXT_DIM),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::action_button(ui, Some(Icon::Folder), None, "Import from OBS…", Tone::Secondary, 34.0)
+                        .clicked()
+                    {
+                        import = true;
+                    }
+                });
+            });
+        });
+        if import {
+            self.show_import_dialog = true;
+        }
+    }
+
+    // ---- Video page -----------------------------------------------------
+
+    fn video_settings(&mut self, ui: &mut Ui) {
+        let mut changed = false;
+        settings_card(ui, "Scene transition", |ui| {
+            ui.label(
+                RichText::new("Used whenever Program changes: scene list, Studio Mode, hotkeys or remote control.")
+                    .color(TEXT_DIM),
+            );
+            ui.add_space(10.0);
+            egui::Grid::new("transition_grid")
                 .num_columns(2)
                 .spacing(vec2(18.0, 12.0))
                 .min_col_width(140.0)
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Profile name").color(TEXT_DIM));
-                    ui.add(egui::TextEdit::singleline(&mut self.profile_name).desired_width(320.0));
-                    ui.end_row();
-                    ui.label(RichText::new("Scene collection").color(TEXT_DIM));
+                    ui.label(RichText::new("Transition").color(TEXT_DIM));
                     ui.horizontal(|ui| {
-                        ui.label(format!("{} scenes", self.compositor.scenes.len()));
-                        ui.add_space(8.0);
-                        if widgets::action_button(
-                            ui,
-                            Some(Icon::Folder),
-                            None,
-                            "Import from OBS…",
-                            Tone::Secondary,
-                            34.0,
-                        )
-                        .clicked()
+                        for (kind, label) in
+                            [(TransitionKind::Fade, "Fade"), (TransitionKind::Cut, "Cut")]
                         {
-                            import = true;
+                            if ui
+                                .selectable_label(self.transition.kind == kind, label)
+                                .clicked()
+                            {
+                                self.transition.kind = kind;
+                                changed = true;
+                            }
                         }
                     });
                     ui.end_row();
+                    if self.transition.kind == TransitionKind::Fade {
+                        ui.label(RichText::new("Duration").color(TEXT_DIM));
+                        let r = ui.add(
+                            egui::Slider::new(&mut self.transition.duration_ms, 50..=2000)
+                                .suffix(" ms"),
+                        );
+                        if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                            changed = true;
+                        }
+                        ui.end_row();
+                    }
                 });
         });
-        if import {
-            self.show_import_dialog = true;
+        ui.add_space(16.0);
+        settings_card(ui, "Canvas", |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{}×{} at {} fps. Imported scenes are rescaled from their OBS canvas.",
+                    crate::core::gpu::CANVAS_W,
+                    crate::core::gpu::CANVAS_H,
+                    crate::core::ffmpeg::FPS
+                ))
+                .color(TEXT_DIM),
+            );
+        });
+        if changed {
+            self.save_settings_quietly();
+        }
+    }
+
+    // ---- Plugins page ---------------------------------------------------
+
+    fn plugins_settings(&mut self, ui: &mut Ui) {
+        use crate::core::plugin_host::ScanState;
+        let state = self.plugin_host.state();
+        let detected = self.obs_dir();
+        let scanning = matches!(state, ScanState::Scanning);
+        let (mut rescan, mut pick, mut auto) = (false, false, false);
+
+        // First visit: scan automatically if OBS Studio is installed.
+        if matches!(state, ScanState::Idle) && detected.is_some() {
+            rescan = true;
+        }
+
+        settings_card(ui, "OBS Studio install", |ui| {
+            ui.label(
+                RichText::new(
+                    "Your OBS plugins run in a separate helper process using libobs from your OBS Studio install — \
+                     if a plugin crashes, OBS Next and your stream keep going.",
+                )
+                .color(TEXT_DIM),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                widgets::icon(
+                    ui,
+                    Icon::Folder,
+                    18.0,
+                    if detected.is_some() { ACCENT } else { MUTED },
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(match &detected {
+                        Some(d) => d.display().to_string(),
+                        None => "OBS Studio not found".to_string(),
+                    })
+                    .color(if detected.is_some() { TEXT } else { WARN }),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let tone = if scanning {
+                        Tone::Secondary
+                    } else {
+                        Tone::Primary
+                    };
+                    let label = if scanning {
+                        "Scanning…"
+                    } else {
+                        "Rescan plugins"
+                    };
+                    if widgets::action_button(ui, Some(Icon::Refresh), None, label, tone, 36.0)
+                        .clicked()
+                        && !scanning
+                    {
+                        rescan = true;
+                    }
+                    if widgets::action_button(
+                        ui,
+                        Some(Icon::Folder),
+                        None,
+                        "Choose folder…",
+                        Tone::Secondary,
+                        36.0,
+                    )
+                    .clicked()
+                    {
+                        pick = true;
+                    }
+                    if self.obs_dir_override.is_some()
+                        && widgets::action_button(
+                            ui,
+                            None,
+                            None,
+                            "Auto-detect",
+                            Tone::Secondary,
+                            36.0,
+                        )
+                        .clicked()
+                    {
+                        auto = true;
+                    }
+                });
+            });
+        });
+        ui.add_space(16.0);
+
+        // Live plugin sources (helper running OBS sources for your scenes).
+        {
+            use crate::core::plugin_runtime::{status, RuntimeStatus};
+            let (dot, text) = match status() {
+                RuntimeStatus::Off => (
+                    MUTED,
+                    "Idle — starts when a scene uses a plugin source".to_string(),
+                ),
+                RuntimeStatus::Starting => (WARN, "Starting libobs and your plugins…".to_string()),
+                RuntimeStatus::Running { obs_version } => (
+                    LIVE,
+                    format!("Running plugin sources (libobs {obs_version})"),
+                ),
+                RuntimeStatus::Failed(e) => (REC, e),
+            };
+            settings_card(ui, "Live plugin sources", |ui| {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 4.0, dot);
+                    ui.add(egui::Label::new(RichText::new(text).color(TEXT)).wrap());
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Only sources on screen are rendered. A crashing plugin restarts on its own; \
+                         your stream keeps going.",
+                    )
+                    .font(font(12.5))
+                    .color(MUTED),
+                );
+            });
+            ui.add_space(16.0);
+        }
+
+        match &state {
+            ScanState::Idle => settings_card(ui, "Plugins", |ui| {
+                ui.label(RichText::new("Not scanned yet.").color(TEXT_DIM));
+            }),
+            ScanState::Scanning => settings_card(ui, "Plugins", |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Loading libobs and your plugins…").color(TEXT_DIM));
+                });
+            }),
+            ScanState::Failed(e) => settings_card(ui, "Plugins", |ui| {
+                ui.label(RichText::new("The plugin host couldn't finish:").color(TEXT_DIM));
+                ui.add(egui::Label::new(RichText::new(e.as_str()).color(REC)).wrap());
+            }),
+            ScanState::Done(report) => plugin_report_ui(ui, report),
+        }
+
+        if pick {
+            if let Some(dir) = rfd::FileDialog::new()
+                .set_title("Choose your OBS Studio folder")
+                .pick_folder()
+            {
+                match crate::core::plugin_host::resolve_obs_dir(&dir) {
+                    Some(_) => {
+                        self.obs_dir_override = Some(dir);
+                        self.save_settings_quietly();
+                        crate::core::plugin_runtime::set_obs_dir(self.obs_dir());
+                        rescan = true;
+                    }
+                    None => {
+                        self.notify("That folder doesn't contain OBS Studio (obs.dll not found)")
+                    }
+                }
+            }
+        }
+        if auto {
+            self.obs_dir_override = None;
+            self.save_settings_quietly();
+            crate::core::plugin_runtime::set_obs_dir(self.obs_dir());
+            rescan = true;
+        }
+        if rescan {
+            let ctx = ui.ctx().clone();
+            self.scan_plugins(&ctx);
         }
     }
 
@@ -1024,5 +1266,164 @@ fn placeholder_page(ui: &mut Ui, page: SettingsPage) {
                 );
             });
         });
+    });
+}
+
+fn plugin_report_ui(ui: &mut Ui, r: &crate::plugin_protocol::HostReport) {
+    let yours: Vec<_> = r.modules.iter().filter(|m| m.third_party).collect();
+    let builtin: Vec<_> = r.modules.iter().filter(|m| !m.third_party).collect();
+    let visible =
+        |list: &[crate::plugin_protocol::TypeInfo]| -> Vec<crate::plugin_protocol::TypeInfo> {
+            list.iter().filter(|t| !t.deprecated).cloned().collect()
+        };
+    let (inputs, filters, transitions) = (
+        visible(&r.inputs),
+        visible(&r.filters),
+        visible(&r.transitions),
+    );
+
+    ui.horizontal_wrapped(|ui| {
+        widgets::pill(
+            ui,
+            &format!("libobs {}", r.obs_version),
+            ACCENT,
+            ACCENT.linear_multiply(0.14),
+            None,
+        );
+        widgets::pill(
+            ui,
+            &format!("{} plugins you installed", yours.len()),
+            LIVE,
+            LIVE.linear_multiply(0.14),
+            None,
+        );
+        widgets::pill(
+            ui,
+            &format!("{} built-in modules", builtin.len()),
+            TEXT_DIM,
+            SURFACE_HI,
+            None,
+        );
+        widgets::pill(
+            ui,
+            &format!(
+                "{} sources · {} filters · {} transitions",
+                inputs.len(),
+                filters.len(),
+                transitions.len()
+            ),
+            TEXT_DIM,
+            SURFACE_HI,
+            None,
+        );
+        if !r.failed.is_empty() {
+            widgets::pill(
+                ui,
+                &format!("{} failed to load", r.failed.len()),
+                REC,
+                REC.linear_multiply(0.14),
+                None,
+            );
+        }
+    });
+    ui.add_space(14.0);
+
+    settings_card(ui, "Your plugins", |ui| {
+        if yours.is_empty() {
+            ui.label(
+                RichText::new(
+                    "No third-party plugins found (ProgramData or AppData \\obs-studio\\plugins).",
+                )
+                .color(MUTED),
+            );
+        }
+        for m in &yours {
+            ui.horizontal(|ui| {
+                widgets::icon(ui, Icon::Layers, 18.0, ACCENT);
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&m.name).font(font_sb(14.0)).color(TEXT));
+                    let sub = if m.description.is_empty() {
+                        m.file.clone()
+                    } else {
+                        m.description.clone()
+                    };
+                    ui.add(egui::Label::new(RichText::new(sub).color(MUTED)).wrap());
+                });
+            });
+            ui.add_space(6.0);
+        }
+    });
+
+    if !r.failed.is_empty() {
+        ui.add_space(12.0);
+        settings_card(ui, "Couldn't load", |ui| {
+            ui.label(
+                RichText::new("These were built for a different OBS version or are missing files:")
+                    .color(TEXT_DIM),
+            );
+            for f in &r.failed {
+                ui.label(RichText::new(f).color(REC));
+            }
+        });
+    }
+
+    ui.add_space(12.0);
+    settings_card(ui, "What your plugins provide", |ui| {
+        for (title, list) in [
+            ("Sources", &inputs),
+            ("Filters", &filters),
+            ("Transitions", &transitions),
+        ] {
+            egui::CollapsingHeader::new(
+                RichText::new(format!("{title} ({})", list.len())).color(TEXT),
+            )
+            .id_salt(("plugin_types", title))
+            .default_open(title == "Sources")
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    for t in list.iter() {
+                        let (fg, bg) = if t.video {
+                            (TEXT_DIM, SURFACE_HI)
+                        } else {
+                            (LIVE, LIVE.linear_multiply(0.12))
+                        };
+                        widgets::pill(ui, &t.name, fg, bg, None).on_hover_text(t.id.as_str());
+                    }
+                });
+            });
+        }
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Plugin sources from your OBS scenes render live in OBS Next.")
+                .font(font(12.5))
+                .color(MUTED),
+        );
+    });
+
+    if !r.disabled.is_empty() {
+        ui.add_space(12.0);
+        settings_card(ui, "Handled by OBS Next", |ui| {
+            for m in &r.disabled {
+                let why = if m == "obs-websocket" {
+                    "replaced by the built-in WebSocket server (Settings → Advanced)"
+                } else {
+                    "adds to OBS Studio's own window, not needed here"
+                };
+                ui.label(RichText::new(format!("{m} — {why}")).color(TEXT_DIM));
+            }
+        });
+    }
+
+    ui.add_space(12.0);
+    egui::CollapsingHeader::new(
+        RichText::new(format!("Built-in OBS modules ({})", builtin.len())).color(TEXT_DIM),
+    )
+    .id_salt("builtin_modules")
+    .show(ui, |ui| {
+        for m in &builtin {
+            ui.label(RichText::new(format!("{} — {}", m.name, m.file)).color(MUTED));
+        }
     });
 }

@@ -58,7 +58,25 @@ enum SourceAction {
     MoveUp(usize),
     MoveDown(usize),
     Add(NewSource),
+    /// OBS source type from a plugin: (type id, display name).
+    AddPlugin(String, String),
+    /// Another scene, shown inside this one.
+    AddScene(String),
+    /// Open the Properties window (plugin sources).
+    Properties(usize),
 }
+
+/// OBS source types OBS Next already renders natively (or audio-only ones,
+/// which belong in the mixer): not offered again under plugins.
+const NATIVE_OBS_TYPES: [&str; 7] = [
+    "monitor_capture",
+    "window_capture",
+    "game_capture",
+    "dshow_input",
+    "browser_source",
+    "image_source",
+    "scene",
+];
 
 fn kind_style(kind: &CaptureKind) -> (Icon, Color32) {
     match kind {
@@ -67,11 +85,28 @@ fn kind_style(kind: &CaptureKind) -> (Icon, Color32) {
         CaptureKind::Camera { .. } => (Icon::Camera, LIVE),
         CaptureKind::Browser { .. } => (Icon::Globe, BLUE),
         CaptureKind::Image { .. } => (Icon::Image, SLATE),
+        CaptureKind::Obs { type_id } => match type_id.as_str() {
+            "window_capture" => (Icon::Window, TEAL),
+            "game_capture" | "monitor_capture" => (Icon::Monitor, VIOLET),
+            "dshow_input" => (Icon::Camera, LIVE),
+            "browser_source" => (Icon::Globe, BLUE),
+            "image_source" | "slideshow" | "slideshow_v2" => (Icon::Image, SLATE),
+            _ => (Icon::Layers, WARN),
+        },
+        CaptureKind::Scene { .. } => (Icon::Layout, ACCENT),
+        CaptureKind::Group { .. } => (Icon::Folder, ACCENT),
     }
 }
 
 /// Popup listing source types; sets `action` when one is picked.
-fn add_source_menu(ui: &Ui, resp: &Response, id: Id, action: &mut Option<SourceAction>) {
+fn add_source_menu(
+    ui: &Ui,
+    resp: &Response,
+    id: Id,
+    plugins: &[(String, String)],
+    scenes: &[String],
+    action: &mut Option<SourceAction>,
+) {
     widgets::popup_menu(ui, resp, id, PopupCloseBehavior::CloseOnClick, |ui| {
         widgets::menu_label(ui, "ADD SOURCE");
         for kind in NewSource::ALL {
@@ -79,12 +114,64 @@ fn add_source_menu(ui: &Ui, resp: &Response, id: Id, action: &mut Option<SourceA
                 *action = Some(SourceAction::Add(kind));
             }
         }
+        if !scenes.is_empty() {
+            ui.add_space(4.0);
+            widgets::menu_label(ui, "SCENES");
+            for name in scenes {
+                if widgets::menu_item(ui, Some(Icon::Layout), name).clicked() {
+                    *action = Some(SourceAction::AddScene(name.clone()));
+                }
+            }
+        }
+        if !plugins.is_empty() {
+            ui.add_space(4.0);
+            widgets::menu_label(ui, "FROM OBS & PLUGINS");
+            egui::ScrollArea::vertical()
+                .id_salt("plugin_source_types")
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    for (type_id, name) in plugins {
+                        if widgets::menu_item(ui, Some(Icon::Layers), name).clicked() {
+                            *action = Some(SourceAction::AddPlugin(type_id.clone(), name.clone()));
+                        }
+                    }
+                });
+        }
     });
 }
 
 impl ObsNextApp {
+    /// Video source types from the last plugin scan, for Add Source.
+    fn plugin_source_types(&self) -> Vec<(String, String)> {
+        let crate::core::plugin_host::ScanState::Done(report) = self.plugin_host.state() else {
+            return Vec::new();
+        };
+        let mut types: Vec<(String, String)> = report
+            .inputs
+            .iter()
+            .filter(|t| t.video && !t.deprecated && !NATIVE_OBS_TYPES.contains(&t.id.as_str()))
+            .map(|t| (t.id.clone(), t.name.clone()))
+            .collect();
+        types.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        types
+    }
+
     pub(super) fn sources_panel(&mut self, ui: &mut Ui) {
         let mut action = None;
+        let plugin_types = self.plugin_source_types();
+        // Other scenes can be added as sources (not this one).
+        let other_scenes: Vec<String> = self
+            .edit_scene_index()
+            .map(|me| {
+                self.compositor
+                    .scenes
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != me)
+                    .map(|(_, s)| s.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let Some(scene_idx) = self.edit_scene_index() else {
             ui.label(RichText::new("No scene selected").color(MUTED));
             return;
@@ -107,6 +194,8 @@ impl ObsNextApp {
                     ui,
                     &add,
                     ui.make_persistent_id("src_add_header"),
+                    &plugin_types,
+                    &other_scenes,
                     &mut action,
                 );
             });
@@ -157,6 +246,8 @@ impl ObsNextApp {
                 ui,
                 &add,
                 ui.make_persistent_id("src_add_footer"),
+                &plugin_types,
+                &other_scenes,
                 &mut action,
             );
             if widgets::icon_button(ui, Icon::Duplicate, "Duplicate source").clicked() {
@@ -204,17 +295,46 @@ impl ObsNextApp {
     ) {
         let item = &self.compositor.scenes[scene_idx].items[j];
         let name = item.source.name.clone();
-        let kind_label = item.source.kind.label();
+        let kind_label = match &item.source.kind {
+            // OBS source rendered live by the plugin host.
+            CaptureKind::Obs { type_id } => {
+                let label = crate::core::capture::obs_type_label(type_id)
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("Plugin · {type_id}"));
+                match item.source.error() {
+                    Some(_) => format!("{label} · unavailable (hover for why)"),
+                    None => label,
+                }
+            }
+            CaptureKind::Scene { name } => format!("Scene · {name}"),
+            CaptureKind::Group { name } => {
+                let n = self
+                    .compositor
+                    .groups
+                    .iter()
+                    .find(|g| &g.name == name)
+                    .map(|g| g.items.len())
+                    .unwrap_or(0);
+                format!("Group · {n} sources")
+            }
+            kind => kind.label().to_string(),
+        };
         let (kind_icon, tint) = kind_style(&item.source.kind);
         let visible = item.visible;
         let locked = item.locked;
         let active = item.source.active;
+        // Every source has Properties & filters now (plugin or native).
+        let is_plugin = true;
         let selected = self.selected_source == Some(j);
         let last = self.compositor.scenes[scene_idx].items.len() - 1;
 
         let w = ui.available_width();
         let (rect, resp) = ui.allocate_exact_size(vec2(w, 52.0), Sense::click());
         let row_hovered = ui.rect_contains_pointer(rect);
+        let resp = match self.compositor.scenes[scene_idx].items[j].source.error() {
+            Some(e) => resp.on_hover_text(e),
+            None => resp,
+        };
 
         if ui.is_rect_visible(rect) {
             let p = ui.painter();
@@ -272,7 +392,7 @@ impl ObsNextApp {
                 if visible { TEXT } else { MUTED },
                 tw,
             );
-            let sub = widgets::elided(ui, kind_label, font(12.0), MUTED, tw);
+            let sub = widgets::elided(ui, &kind_label, font(12.0), MUTED, tw);
             let p = ui.painter();
             p.galley(pos2(tx, rect.center().y - 18.0), title, TEXT);
             p.galley(pos2(tx, rect.center().y + 2.0), sub, MUTED);
@@ -324,40 +444,18 @@ impl ObsNextApp {
 
         let menu_id = ui.make_persistent_id(("src_more_popup", scene_idx, j));
         widgets::popup_menu(ui, &more, menu_id, PopupCloseBehavior::CloseOnClick, |ui| {
-            if widgets::menu_item(
-                ui,
-                Some(if visible { Icon::EyeOff } else { Icon::Eye }),
-                if visible { "Hide" } else { "Show" },
-            )
-            .clicked()
-            {
-                *action = Some(SourceAction::ToggleVisible(j));
-            }
-            if widgets::menu_item(
-                ui,
-                Some(if locked { Icon::Unlock } else { Icon::Lock }),
-                if locked { "Unlock" } else { "Lock" },
-            )
-            .clicked()
-            {
-                *action = Some(SourceAction::ToggleLock(j));
-            }
-            if widgets::menu_item(ui, Some(Icon::Duplicate), "Duplicate").clicked() {
-                *action = Some(SourceAction::Duplicate(j));
-            }
-            if j > 0 && widgets::menu_item(ui, Some(Icon::ArrowUp), "Move up").clicked() {
-                *action = Some(SourceAction::MoveUp(j));
-            }
-            if j < last && widgets::menu_item(ui, Some(Icon::ArrowDown), "Move down").clicked() {
-                *action = Some(SourceAction::MoveDown(j));
-            }
-            widgets::menu_separator(ui);
-            if widgets::menu_item_colored(ui, Some(Icon::Trash), "Remove", REC).clicked() {
-                *action = Some(SourceAction::Delete(j));
+            row_menu(ui, j, visible, locked, is_plugin, last, action);
+        });
+        // Right-click the row: same menu.
+        resp.context_menu(|ui| {
+            if row_menu(ui, j, visible, locked, is_plugin, last, action) {
+                ui.close_menu();
             }
         });
 
-        if resp.clicked() {
+        if is_plugin && resp.double_clicked() {
+            *action = Some(SourceAction::Properties(j));
+        } else if resp.clicked() {
             *action = Some(SourceAction::Select(j));
         }
     }
@@ -391,12 +489,14 @@ impl ObsNextApp {
                 let name = unique_name(&base, scene.items.iter().map(|it| it.source.name.as_str()));
                 let copy = scene.items[j].source.duplicate(name);
                 let visible = scene.items[j].visible;
+                let transform = scene.items[j].transform;
                 scene.items.insert(
                     j + 1,
                     crate::core::composite::SceneItem {
                         source: copy,
                         visible,
                         locked: false,
+                        transform,
                     },
                 );
                 self.selected_source = Some(j + 1);
@@ -429,9 +529,39 @@ impl ObsNextApp {
                     NewSource::Browser => CaptureSource::browser(name, "about:blank"),
                     NewSource::Image => CaptureSource::image(name, ""),
                 };
+                let id = source.id;
                 if matches!(kind, NewSource::Display) {
                     let _ = source.start();
+                } else {
+                    // Pick the window / camera / URL / file right away.
+                    self.props_window = Some(super::properties::PropsWindow::new(id));
                 }
+                scene.add_item(source);
+                self.selected_source = Some(scene.items.len() - 1);
+            }
+            SourceAction::Properties(j) if j < len => {
+                self.selected_source = Some(j);
+                self.props_window = Some(super::properties::PropsWindow::new(
+                    scene.items[j].source.id,
+                ));
+            }
+            SourceAction::AddScene(name) => {
+                let label =
+                    unique_name(&name, scene.items.iter().map(|it| it.source.name.as_str()));
+                scene.add_item(CaptureSource::scene(label, name));
+                self.selected_source = Some(scene.items.len() - 1);
+            }
+            SourceAction::AddPlugin(type_id, label) => {
+                let name =
+                    unique_name(&label, scene.items.iter().map(|it| it.source.name.as_str()));
+                let mut source = CaptureSource::obs(name, type_id.clone());
+                source.obs_origin = Some(crate::core::capture::ObsOrigin {
+                    type_id,
+                    settings: serde_json::json!({}),
+                    filters: Vec::new(),
+                });
+                // Started (and shown) by `sync_plugin_sources`.
+                self.props_window = Some(super::properties::PropsWindow::new(source.id));
                 scene.add_item(source);
                 self.selected_source = Some(scene.items.len() - 1);
             }
@@ -441,4 +571,54 @@ impl ObsNextApp {
             self.notify(m);
         }
     }
+}
+
+/// Hide/Lock/Properties/Duplicate/Move/Remove for one source row.
+/// Returns true if something was picked.
+fn row_menu(
+    ui: &mut Ui,
+    j: usize,
+    visible: bool,
+    locked: bool,
+    is_plugin: bool,
+    last: usize,
+    action: &mut Option<SourceAction>,
+) -> bool {
+    let before = action.is_some();
+    if widgets::menu_item(
+        ui,
+        Some(if visible { Icon::EyeOff } else { Icon::Eye }),
+        if visible { "Hide" } else { "Show" },
+    )
+    .clicked()
+    {
+        *action = Some(SourceAction::ToggleVisible(j));
+    }
+    if widgets::menu_item(
+        ui,
+        Some(if locked { Icon::Unlock } else { Icon::Lock }),
+        if locked { "Unlock" } else { "Lock" },
+    )
+    .clicked()
+    {
+        *action = Some(SourceAction::ToggleLock(j));
+    }
+    if is_plugin && widgets::menu_item(ui, Some(Icon::Sliders), "Properties & filters…").clicked()
+    {
+        *action = Some(SourceAction::Properties(j));
+    }
+    if widgets::menu_item(ui, Some(Icon::Duplicate), "Duplicate").clicked() {
+        *action = Some(SourceAction::Duplicate(j));
+    }
+    if j > 0 && widgets::menu_item(ui, Some(Icon::ArrowUp), "Move up").clicked() {
+        *action = Some(SourceAction::MoveUp(j));
+    }
+    if j < last && widgets::menu_item(ui, Some(Icon::ArrowDown), "Move down").clicked() {
+        *action = Some(SourceAction::MoveDown(j));
+    }
+    widgets::menu_separator(ui);
+    if widgets::menu_item_colored(ui, Some(Icon::Trash), "Remove", REC).clicked() {
+        *action = Some(SourceAction::Delete(j));
+    }
+    action.is_some() && !before
 }

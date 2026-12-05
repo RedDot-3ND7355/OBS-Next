@@ -22,77 +22,6 @@ enum BarAction {
 }
 
 impl ObsNextApp {
-    /// Pull the newest captured frame into an egui texture (~5 fps, downscaled).
-    pub(super) fn refresh_preview_texture(&mut self, ctx: &Context) {
-        let now = Instant::now();
-        if now.duration_since(self.last_texture_update) < Duration::from_millis(200) {
-            return;
-        }
-        let Some(scene) = self.compositor.current_scene() else {
-            return;
-        };
-        // Program scene has no live capture: drop the stale frame so the canvas
-        // shows the placeholder instead of the previous scene's image.
-        let Some(item) = scene
-            .items
-            .iter()
-            .find(|i| i.visible && i.source.active && i.source.latest_pixels.is_some())
-        else {
-            self.preview_texture = None;
-            self.last_texture_seq = 0;
-            return;
-        };
-        let Some(pixels) = &item.source.latest_pixels else {
-            self.preview_texture = None;
-            self.last_texture_seq = 0;
-            return;
-        };
-        let Ok(frame) = pixels.try_lock() else { return };
-        // Nothing new since the last upload: skip the conversion entirely.
-        if frame.seq == self.last_texture_seq {
-            return;
-        }
-        let src_w = frame.width as usize;
-        let src_h = frame.height as usize;
-        let buf = &frame.data;
-        if src_w == 0 || src_h == 0 || buf.len() < src_w * src_h * 4 {
-            return;
-        }
-        let max_w = 960usize;
-        let scale = if src_w > max_w {
-            src_w as f32 / max_w as f32
-        } else {
-            1.0
-        };
-        let dst_w = ((src_w as f32 / scale) as usize).max(1);
-        let dst_h = ((src_h as f32 / scale) as usize).max(1);
-        let mut rgba = Vec::with_capacity(dst_w * dst_h * 4);
-        for y in 0..dst_h {
-            let sy = ((y as f32 * scale) as usize).min(src_h - 1);
-            let row = sy * src_w;
-            for x in 0..dst_w {
-                let sx = ((x as f32 * scale) as usize).min(src_w - 1);
-                let i = (row + sx) * 4;
-                // BGRA → RGBA, force opaque.
-                rgba.extend_from_slice(&[buf[i + 2], buf[i + 1], buf[i], 255]);
-            }
-        }
-        let seq = frame.seq;
-        drop(frame);
-
-        let image = egui::ColorImage::from_rgba_unmultiplied([dst_w, dst_h], &rgba);
-        // Reuse the GPU texture instead of allocating a new one every update.
-        match &mut self.preview_texture {
-            Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
-            None => {
-                self.preview_texture =
-                    Some(ctx.load_texture("preview", image, egui::TextureOptions::LINEAR))
-            }
-        }
-        self.last_texture_update = now;
-        self.last_texture_seq = seq;
-    }
-
     pub(super) fn preview_panel(&mut self, ui: &mut Ui) {
         let full = ui.available_rect_before_wrap();
         let bar_h = 48.0;
@@ -125,7 +54,8 @@ impl ObsNextApp {
     fn program_canvas(&mut self, ui: &mut Ui, area: Rect) {
         let rect = widgets::fit_aspect(area, 16.0 / 9.0);
         let name = self.scene_name(self.compositor.program_scene);
-        self.paint_canvas(ui, rect, true, &name);
+        self.paint_canvas(ui, rect, Canvas::Program, &name);
+        self.edit_canvas(ui, rect);
 
         let p = ui.painter();
         // Top-left: scene + live state.
@@ -224,8 +154,10 @@ impl ObsNextApp {
         let preview_name = self.scene_name(self.preview_scene);
         let program_name = self.scene_name(self.compositor.program_scene);
         let same = self.preview_scene == self.compositor.program_scene;
-        self.paint_canvas(ui, left, same, &preview_name);
-        self.paint_canvas(ui, right, true, &program_name);
+        self.paint_canvas(ui, left, Canvas::Preview, &preview_name);
+        self.paint_canvas(ui, right, Canvas::Program, &program_name);
+        // Edit the Preview scene; Program is what's live.
+        self.edit_canvas(ui, left);
 
         let p = ui.painter();
         p.rect_stroke(
@@ -308,21 +240,17 @@ impl ObsNextApp {
     }
 
     /// Video canvas. `program` canvases show the live capture when available.
-    fn paint_canvas(&self, ui: &Ui, rect: Rect, program: bool, scene_name: &str) {
+    /// Video canvas showing the GPU compositor's output for `canvas`.
+    fn paint_canvas(&self, ui: &Ui, rect: Rect, canvas: Canvas, scene_name: &str) {
         let p = ui.painter();
         p.rect_filled(rect, 10.0, SUNKEN);
-        let texture = if program {
-            self.preview_texture.as_ref()
-        } else {
-            None
-        };
-        match texture {
+        let program = canvas == Canvas::Program;
+        match self.canvas_texture(canvas) {
             Some(tex) => {
-                let aspect = tex.size()[0] as f32 / tex.size()[1].max(1) as f32;
-                let img = widgets::fit_aspect(rect, aspect);
+                // Canvas is 16:9 like `rect`, so it fills the frame exactly.
                 p.image(
-                    tex.id(),
-                    img,
+                    tex,
+                    rect,
                     Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                     Color32::WHITE,
                 );
