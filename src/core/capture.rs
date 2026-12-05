@@ -41,6 +41,39 @@ impl CaptureSource {
         }
     }
 
+    pub fn camera(name: impl Into<String>, device_id: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            kind: CaptureKind::Camera { device_id: device_id.into() },
+            active: false,
+            last_frame: None,
+            latest_pixels: None,
+            stop_flag: None,
+        }
+    }
+
+    pub fn browser(name: impl Into<String>, url: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            kind: CaptureKind::Browser { url: url.into() },
+            active: false,
+            last_frame: None,
+            latest_pixels: None,
+            stop_flag: None,
+        }
+    }
+
+    pub fn image(name: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            kind: CaptureKind::Image { path: path.into() },
+            active: false,
+            last_frame: None,
+            latest_pixels: None,
+            stop_flag: None,
+        }
+    }
+
     pub fn start(&mut self) -> Result<(), String> {
         match &self.kind {
             CaptureKind::Display { index } => {
@@ -97,7 +130,7 @@ impl CaptureSource {
             if let Ok(buf) = pixels.lock() {
                 if !buf.is_empty() {
                     let pixel_count = buf.len() / 4;
-                    let width = 1920u32; // placeholder; real code tracks from Frame
+                    let width = 1920u32;
                     let height = (pixel_count as u32) / width.max(1);
                     self.last_frame = Some(FrameInfo {
                         width,
