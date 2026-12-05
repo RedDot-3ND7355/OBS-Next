@@ -1,9 +1,11 @@
-use super::capture::{CaptureKind, CaptureSource, FrameInfo};
+use super::capture::{CaptureSource, FrameInfo};
 
 #[derive(Debug)]
 pub struct SceneItem {
     pub source: CaptureSource,
     pub visible: bool,
+    /// Locked items can't be removed or reordered from the UI.
+    pub locked: bool,
 }
 
 #[derive(Debug)]
@@ -24,7 +26,34 @@ impl Scene {
         self.items.push(SceneItem {
             source,
             visible: true,
+            locked: false,
         });
+    }
+
+    /// Copy of this scene's layout with fresh (inactive) sources.
+    pub fn duplicate(&self, name: impl Into<String>) -> Scene {
+        let mut s = Scene::new(name);
+        for item in &self.items {
+            s.items.push(SceneItem {
+                source: item.source.duplicate(item.source.name.clone()),
+                visible: item.visible,
+                locked: item.locked,
+            });
+        }
+        s
+    }
+
+    pub fn remove_item(&mut self, index: usize) {
+        if index < self.items.len() {
+            let mut item = self.items.remove(index);
+            item.source.stop();
+        }
+    }
+
+    pub fn stop_all(&mut self) {
+        for item in &mut self.items {
+            item.source.stop();
+        }
     }
 }
 
@@ -41,6 +70,41 @@ impl Compositor {
         if self.program_scene.is_none() {
             self.program_scene = Some(0);
         }
+    }
+
+    pub fn insert_scene(&mut self, index: usize, scene: Scene) {
+        let index = index.min(self.scenes.len());
+        self.scenes.insert(index, scene);
+        self.program_scene = match self.program_scene {
+            Some(p) if p >= index => Some(p + 1),
+            None => Some(index),
+            other => other,
+        };
+    }
+
+    pub fn remove_scene(&mut self, index: usize) {
+        if index >= self.scenes.len() {
+            return;
+        }
+        let mut scene = self.scenes.remove(index);
+        scene.stop_all();
+        self.program_scene = adjust_after_remove(self.program_scene, index, self.scenes.len());
+    }
+
+    pub fn swap_scenes(&mut self, a: usize, b: usize) {
+        if a < self.scenes.len() && b < self.scenes.len() {
+            self.scenes.swap(a, b);
+            self.program_scene = adjust_after_swap(self.program_scene, a, b);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        for scene in &mut self.scenes {
+            scene.stop_all();
+        }
+        self.scenes.clear();
+        self.program_scene = None;
+        self.last_preview = None;
     }
 
     pub fn set_program(&mut self, index: usize) {
@@ -75,32 +139,22 @@ impl Compositor {
             self.last_preview = latest;
         }
     }
+}
 
-    pub fn preview_description(&self) -> String {
-        let base = match self.current_scene() {
-            Some(scene) => {
-                let visible: Vec<_> = scene
-                    .items
-                    .iter()
-                    .filter(|i| i.visible)
-                    .map(|i| i.source.name.as_str())
-                    .collect();
-                if visible.is_empty() {
-                    format!("Scene '{}' — empty", scene.name)
-                } else {
-                    format!("Scene '{}' — {}", scene.name, visible.join(", "))
-                }
-            }
-            None => "No scene selected".into(),
-        };
+/// Index bookkeeping shared by program / preview selections.
+pub fn adjust_after_remove(sel: Option<usize>, removed: usize, new_len: usize) -> Option<usize> {
+    match sel {
+        _ if new_len == 0 => None,
+        Some(i) if i > removed => Some(i - 1),
+        Some(i) if i == removed => Some(removed.min(new_len - 1)),
+        other => other,
+    }
+}
 
-        if let Some(frame) = &self.last_preview {
-            format!(
-                "{} | {}x{} ({} pixels)",
-                base, frame.width, frame.height, frame.pixel_count
-            )
-        } else {
-            base
-        }
+pub fn adjust_after_swap(sel: Option<usize>, a: usize, b: usize) -> Option<usize> {
+    match sel {
+        Some(i) if i == a => Some(b),
+        Some(i) if i == b => Some(a),
+        other => other,
     }
 }

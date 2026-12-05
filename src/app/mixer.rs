@@ -1,0 +1,294 @@
+//! Audio mixer: vertical channel strips with segmented meters, a draggable
+//! fader, dB readout and mute.
+//!
+//! The audio core does not produce levels yet, so meters show a simulated
+//! signal shaped by each channel's fader and mute state.
+
+use super::*;
+use crate::core::audio::db_to_lin;
+use crate::ui::icons::{self, Icon};
+use crate::ui::theme::*;
+use egui::{
+    pos2, vec2, Align, Align2, Color32, CursorIcon, Layout, PopupCloseBehavior, Rect, RichText,
+    Sense, Stroke, StrokeKind, Ui,
+};
+
+const MIN_DB: f32 = -60.0;
+
+enum StripAction {
+    Remove(usize),
+}
+
+impl ObsNextApp {
+    pub(super) fn mixer_panel(&mut self, ui: &mut Ui) {
+        let t = self.clock.elapsed().as_secs_f32();
+        let n = self.mixer.sources.len();
+        let mut add: Option<&'static str> = None;
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("{n} channel{}", if n == 1 { "" } else { "s" }))
+                    .font(font(12.5))
+                    .color(MUTED),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let resp = widgets::icon_button(ui, Icon::Plus, "Add audio channel");
+                let id = ui.make_persistent_id("mixer_add");
+                widgets::popup_menu(ui, &resp, id, PopupCloseBehavior::CloseOnClick, |ui| {
+                    widgets::menu_label(ui, "ADD CHANNEL");
+                    for name in ["Mic/Aux", "Music", "Browser Audio", "Discord"] {
+                        if widgets::menu_item(ui, Some(Icon::Waveform), name).clicked() {
+                            add = Some(name);
+                        }
+                    }
+                });
+            });
+        });
+        ui.add_space(6.0);
+
+        let area = ui.available_rect_before_wrap();
+        ui.allocate_rect(area, Sense::hover());
+        let mut action = None;
+        if n == 0 {
+            ui.painter().text(
+                area.center(),
+                Align2::CENTER_CENTER,
+                "No audio channels",
+                font(13.5),
+                MUTED,
+            );
+        } else {
+            let strip_w = area.width() / n as f32;
+            for (i, src) in self.mixer.sources.iter_mut().enumerate() {
+                let strip = Rect::from_min_size(
+                    pos2(area.left() + i as f32 * strip_w, area.top()),
+                    vec2(strip_w, area.height()),
+                );
+                channel_strip(ui, strip, i, src, t, &mut action);
+            }
+        }
+
+        if let Some(name) = add {
+            let name = unique_name(name, self.mixer.sources.iter().map(|s| s.name.as_str()));
+            self.mixer.sources.push(AudioSource::new(name, 0.0));
+        }
+        if let Some(StripAction::Remove(i)) = action {
+            if i < self.mixer.sources.len() {
+                let removed = self.mixer.sources.remove(i);
+                self.notify(format!("Removed \"{}\"", removed.name));
+            }
+        }
+    }
+}
+
+/// Simulated level in dBFS for a channel (until the audio core reports real peaks).
+fn simulated_level(i: usize, t: f32, offset: f32) -> f32 {
+    let s = i as f32 * 1.37 + 0.5 + offset;
+    let wobble = 0.55 * (t * 2.3 + s).sin()
+        + 0.30 * (t * 6.1 + s * 2.1).sin()
+        + 0.15 * (t * 15.7 + s * 3.3).sin();
+    -24.0 + 14.0 * wobble
+}
+
+fn channel_strip(
+    ui: &Ui,
+    r: Rect,
+    i: usize,
+    src: &mut AudioSource,
+    t: f32,
+    action: &mut Option<StripAction>,
+) {
+    let painter = ui.painter().clone();
+    let inner = r.shrink2(vec2(8.0, 0.0));
+    if i > 0 {
+        painter.vline(r.left(), r.y_range(), Stroke::new(1.0, BORDER));
+    }
+
+    // Header: name + settings.
+    let name = widgets::elided(ui, &src.name, font_sb(13.0), TEXT, inner.width());
+    painter.galley(inner.left_top(), name, TEXT);
+    painter.text(
+        pos2(inner.left(), inner.top() + 34.0),
+        Align2::LEFT_CENTER,
+        "dB",
+        font(12.0),
+        MUTED,
+    );
+    let gear_rect = Rect::from_center_size(
+        pos2(inner.right() - 12.0, inner.top() + 34.0),
+        vec2(26.0, 26.0),
+    );
+    let gear = widgets::icon_hit(
+        ui,
+        gear_rect,
+        ui.id().with(("mix_gear", i)),
+        Icon::Gear,
+        TEXT_DIM,
+        "Channel options",
+    );
+    let menu_id = ui.make_persistent_id(("mix_gear_popup", i));
+    widgets::popup_menu(ui, &gear, menu_id, PopupCloseBehavior::CloseOnClick, |ui| {
+        if widgets::menu_check(ui, src.muted, "Mute").clicked() {
+            src.muted = !src.muted;
+        }
+        if widgets::menu_item(ui, Some(Icon::Refresh), "Reset to 0 dB").clicked() {
+            src.volume = 1.0;
+        }
+        widgets::menu_separator(ui);
+        if widgets::menu_item_colored(ui, Some(Icon::Trash), "Remove channel", REC).clicked() {
+            *action = Some(StripAction::Remove(i));
+        }
+    });
+
+    let meter_top = inner.top() + 58.0;
+    let meter_bot = inner.bottom() - 70.0;
+    let gain_db = src.volume_db();
+
+    if meter_bot - meter_top > 40.0 {
+        let span = meter_bot - meter_top;
+        let y_for = |db: f32| meter_bot - ((db.clamp(MIN_DB, 0.0) - MIN_DB) / -MIN_DB) * span;
+
+        let bar_w = 7.0;
+        let bars_w = bar_w * 2.0 + 3.0;
+        let scale_w = 28.0;
+        let group_w = bars_w + 8.0 + scale_w;
+        let gx = inner.center().x - group_w / 2.0;
+
+        for (k, offset) in [0.0f32, 0.9].iter().enumerate() {
+            let x0 = gx + k as f32 * (bar_w + 3.0);
+            let bar = Rect::from_min_max(pos2(x0, meter_top), pos2(x0 + bar_w, meter_bot));
+            painter.rect_filled(bar, 2.0, SUNKEN);
+            let level = if src.muted {
+                f32::NEG_INFINITY
+            } else {
+                simulated_level(i, t, *offset) + gain_db
+            };
+            for (lo, hi, color) in [(MIN_DB, -20.0, LIVE), (-20.0, -9.0, WARN), (-9.0, 0.0, REC)] {
+                let zone =
+                    Rect::from_min_max(pos2(bar.left(), y_for(hi)), pos2(bar.right(), y_for(lo)));
+                painter.rect_filled(zone, 0.0, color.linear_multiply(0.10));
+                if level > lo {
+                    let lit = Rect::from_min_max(
+                        pos2(bar.left(), y_for(level.min(hi))),
+                        pos2(bar.right(), y_for(lo)),
+                    );
+                    painter.rect_filled(lit, 0.0, color);
+                }
+            }
+            // Segment gaps.
+            let mut y = meter_top + 3.0;
+            while y < meter_bot {
+                painter.hline(bar.x_range(), y, Stroke::new(1.0, PANEL));
+                y += 4.0;
+            }
+        }
+
+        // Scale.
+        let sx = gx + bars_w + 6.0;
+        for db in [0, -10, -20, -30, -40, -50, -60] {
+            let y = y_for(db as f32);
+            painter.hline(sx..=sx + 4.0, y, Stroke::new(1.0, BORDER_HI));
+            painter.text(
+                pos2(sx + 8.0, y),
+                Align2::LEFT_CENTER,
+                db.to_string(),
+                font(10.5),
+                MUTED,
+            );
+        }
+
+        // Fader.
+        let fader_area = Rect::from_min_max(
+            pos2(gx - 12.0, meter_top - 8.0),
+            pos2(gx + bars_w + 12.0, meter_bot + 8.0),
+        );
+        let resp = ui
+            .interact(
+                fader_area,
+                ui.id().with(("fader", i)),
+                Sense::click_and_drag(),
+            )
+            .on_hover_cursor(CursorIcon::ResizeVertical);
+        if resp.double_clicked() {
+            src.volume = 1.0;
+        } else if resp.dragged() || resp.clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let frac = ((meter_bot - pos.y) / span).clamp(0.0, 1.0);
+                src.volume = if frac <= 0.0 {
+                    0.0
+                } else {
+                    db_to_lin(MIN_DB + frac * -MIN_DB)
+                };
+            }
+        }
+        let knob_y = y_for(src.volume_db());
+        let knob =
+            Rect::from_center_size(pos2(gx + bars_w / 2.0, knob_y), vec2(bars_w + 18.0, 12.0));
+        let knob_fill = if resp.dragged() || resp.hovered() {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(206, 214, 226)
+        };
+        painter.rect(
+            knob,
+            3.0,
+            knob_fill,
+            Stroke::new(1.0, Color32::from_black_alpha(120)),
+            StrokeKind::Outside,
+        );
+        painter.hline(
+            (knob.left() + 4.0)..=(knob.right() - 4.0),
+            knob.center().y,
+            Stroke::new(1.5, SUNKEN),
+        );
+    }
+
+    // Readout + mute.
+    let readout = if src.muted {
+        "Muted".to_string()
+    } else if gain_db.is_finite() {
+        format!("{gain_db:.1} dB")
+    } else {
+        "-inf dB".to_string()
+    };
+    painter.text(
+        pos2(inner.center().x, inner.bottom() - 54.0),
+        Align2::CENTER_CENTER,
+        readout,
+        font_sb(13.0),
+        if src.muted { REC } else { TEXT_DIM },
+    );
+
+    let btn = Rect::from_center_size(
+        pos2(inner.center().x, inner.bottom() - 20.0),
+        vec2(inner.width().min(60.0), 32.0),
+    );
+    let resp = ui.interact(btn, ui.id().with(("mute", i)), Sense::click());
+    let (bg, stroke, fg) = if src.muted {
+        (REC.linear_multiply(0.18), REC.linear_multiply(0.7), REC)
+    } else if resp.hovered() {
+        (SURFACE_HI, BORDER_HI, TEXT)
+    } else {
+        (SURFACE, BORDER, TEXT_DIM)
+    };
+    painter.rect(btn, 8.0, bg, Stroke::new(1.0, stroke), StrokeKind::Inside);
+    let is_mic = src.name.to_lowercase().contains("mic");
+    let icon = match (is_mic, src.muted) {
+        (true, false) => Icon::Mic,
+        (true, true) => Icon::MicMuted,
+        (false, false) => Icon::Speaker,
+        (false, true) => Icon::SpeakerMuted,
+    };
+    icons::paint(
+        &painter,
+        Rect::from_center_size(btn.center(), vec2(17.0, 17.0)),
+        icon,
+        fg,
+    );
+    if resp
+        .on_hover_text(if src.muted { "Unmute" } else { "Mute" })
+        .clicked()
+    {
+        src.muted = !src.muted;
+    }
+}

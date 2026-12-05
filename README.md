@@ -35,7 +35,9 @@ This launches the UI prototype built with egui + egui_dock. You can already dock
 UI shell + migration + multi-output foundation stage.
 
 ### Done
-- Custom dark cyan theme matching design mockups
+- Mockup-matched redesign: navy/cyan design system, painted icon set, Segoe UI on Windows (see docs/DESIGN.md)
+- Studio view: scene cards with thumbnails, source rows (visibility/lock/reorder), vertical audio faders, control bar, studio mode (Preview | Program + Cut)
+- Settings → Output page: multi-stream outputs table with enable switches, encoder presets, inline editor, Save/Cancel
 - Preview-focused main window with dockable panels (Scenes, Sources, Audio Mixer, Controls, Multi-Output)
 - Native file picker for scene import
 - Named layouts (save/load under `layouts/`)

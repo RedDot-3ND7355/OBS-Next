@@ -1,0 +1,1025 @@
+//! Settings view (sidebar + pages; the Output page follows the mockup) and
+//! the Help view.
+
+use super::*;
+use crate::core::encode::ENCODER_CHOICES;
+use crate::ui::icons::{self, Icon};
+use crate::ui::theme::*;
+use crate::ui::widgets::Tone;
+use egui::{
+    pos2, vec2, Align, Align2, Frame, Layout, Margin, PopupCloseBehavior, Rect, RichText, Sense,
+    Stroke, StrokeKind, Ui, UiBuilder,
+};
+
+impl SettingsPage {
+    pub(crate) const ALL: [SettingsPage; 7] = [
+        SettingsPage::General,
+        SettingsPage::Stream,
+        SettingsPage::Output,
+        SettingsPage::Audio,
+        SettingsPage::Video,
+        SettingsPage::Advanced,
+        SettingsPage::Plugins,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            SettingsPage::General => "General",
+            SettingsPage::Stream => "Stream",
+            SettingsPage::Output => "Output",
+            SettingsPage::Audio => "Audio",
+            SettingsPage::Video => "Video",
+            SettingsPage::Advanced => "Advanced",
+            SettingsPage::Plugins => "Plugins",
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            SettingsPage::General => Icon::Home,
+            SettingsPage::Stream => Icon::User,
+            SettingsPage::Output => Icon::Gear,
+            SettingsPage::Audio => Icon::Waveform,
+            SettingsPage::Video => Icon::Monitor,
+            SettingsPage::Advanced => Icon::Sliders,
+            SettingsPage::Plugins => Icon::Layers,
+        }
+    }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            SettingsPage::General => "Profile, scene collection and app behaviour.",
+            SettingsPage::Stream => "Accounts and stream keys for your destinations.",
+            SettingsPage::Output => "Configure where and how your stream is encoded and delivered.",
+            SettingsPage::Audio => "Devices, sample rate and monitoring.",
+            SettingsPage::Video => "Canvas and output resolution, frame rate and scaling.",
+            SettingsPage::Advanced => "Process priority, color format and network tuning.",
+            SettingsPage::Plugins => "Manage native plugins and compatibility.",
+        }
+    }
+}
+
+/// Column fractions for the outputs table:
+/// Output · Enabled · Service · Encoder · Bitrate · Actions
+const COLS: [f32; 6] = [0.29, 0.10, 0.15, 0.21, 0.14, 0.11];
+const COL_TITLES: [&str; 6] = [
+    "Output", "Enabled", "Service", "Encoder", "Bitrate", "Actions",
+];
+
+enum RowAction {
+    ToggleExpand(usize),
+    Duplicate(usize),
+    MoveUp(usize),
+    MoveDown(usize),
+    Remove(usize),
+}
+
+impl ObsNextApp {
+    pub(super) fn settings_view(&mut self, ctx: &Context) {
+        egui::SidePanel::left("settings_nav")
+            .exact_width(260.0)
+            .resizable(false)
+            .frame(
+                Frame::new()
+                    .fill(BG)
+                    .inner_margin(Margin::symmetric(16, 22)),
+            )
+            .show(ctx, |ui| self.settings_sidebar(ui));
+
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(BG)
+                    // Small right margin: the scrollbar lives there, and the
+                    // content gets its own right padding below so nothing hides under it.
+                    .inner_margin(Margin {
+                        left: 40,
+                        right: 6,
+                        top: 28,
+                        bottom: 20,
+                    }),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("settings_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        Frame::new()
+                            .inner_margin(Margin {
+                                left: 0,
+                                right: 30,
+                                top: 0,
+                                bottom: 8,
+                            })
+                            .show(ui, |ui| self.settings_page_ui(ui));
+                    });
+            });
+    }
+
+    fn settings_sidebar(&mut self, ui: &mut Ui) {
+        // Status card + version pinned to the bottom (added first so the nav
+        // gets the remaining space above it).
+        egui::TopBottomPanel::bottom("settings_status")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(Frame::new().inner_margin(Margin {
+                left: 0,
+                right: 0,
+                top: 12,
+                bottom: 0,
+            }))
+            .show_inside(ui, |ui| {
+                self.status_card(ui);
+                ui.add_space(14.0);
+                let version = format!(
+                    "OBS Next {} ({}-bit)",
+                    env!("CARGO_PKG_VERSION"),
+                    if cfg!(target_pointer_width = "64") {
+                        64
+                    } else {
+                        32
+                    }
+                );
+                ui.horizontal(|ui| {
+                    ui.add_space(4.0);
+                    widgets::icon(ui, Icon::Info, 18.0, MUTED);
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(version).font(font(13.0)).color(MUTED));
+                });
+                ui.add_space(2.0);
+            });
+
+        ui.horizontal(|ui| {
+            widgets::logo(ui, 36.0, BG);
+            ui.add_space(4.0);
+            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.label(RichText::new("OBS").font(font_sb(24.0)).color(TEXT));
+            ui.label(RichText::new("Next").font(font_sb(24.0)).color(ACCENT));
+        });
+        ui.add_space(26.0);
+
+        for page in SettingsPage::ALL {
+            if widgets::side_nav_item(ui, page.icon(), page.label(), self.settings_page == page)
+                .clicked()
+            {
+                self.settings_page = page;
+            }
+            ui.add_space(2.0);
+        }
+    }
+
+    fn status_card(&mut self, ui: &mut Ui) {
+        let live = self.is_streaming();
+        let shared = self
+            .outputs
+            .iter()
+            .filter(|o| o.encoder.mode == EncoderMode::Shared)
+            .count();
+        let independent = self.outputs.len() - shared;
+        let mut back = false;
+
+        Frame::new()
+            .fill(PANEL)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(12)
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Streaming Status")
+                            .font(font_sb(14.5))
+                            .color(TEXT),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(if live { "Active" } else { "Idle" }).color(if live {
+                                TEXT_DIM
+                            } else {
+                                MUTED
+                            }),
+                        );
+                        let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                        ui.painter().circle_filled(
+                            r.center(),
+                            4.0,
+                            if live { LIVE } else { MUTED },
+                        );
+                    });
+                });
+                ui.add_space(8.0);
+                let uptime = self
+                    .stream_started
+                    .map(|t| widgets::format_hms(t.elapsed()))
+                    .unwrap_or_else(|| "—".into());
+                let rec = self
+                    .record_started
+                    .map(|t| widgets::format_hms(t.elapsed()))
+                    .unwrap_or_else(|| "Off".into());
+                for (k, v) in [
+                    ("Uptime", uptime),
+                    (
+                        "Outputs live",
+                        format!("{} / {}", self.live_output_count(), self.outputs.len()),
+                    ),
+                    ("Encoders", format!("{shared} shared · {independent} ind.")),
+                    ("Recording", rec),
+                ] {
+                    kv_row(ui, k, &v);
+                }
+                ui.add_space(10.0);
+                if widgets::action_button_w(
+                    ui,
+                    Some(Icon::ChevronLeft),
+                    None,
+                    "Back to Studio",
+                    Tone::Secondary,
+                    38.0,
+                    ui.available_width(),
+                )
+                .clicked()
+                {
+                    back = true;
+                }
+            });
+        if back {
+            self.set_view(View::Studio);
+        }
+    }
+
+    fn settings_page_ui(&mut self, ui: &mut Ui) {
+        let page = self.settings_page;
+        let mut to_studio = false;
+        let mut to_help = false;
+        ui.horizontal(|ui| {
+            if widgets::icon_button_ex(ui, Icon::ChevronLeft, TEXT, false, "Back to Studio")
+                .clicked()
+            {
+                to_studio = true;
+            }
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(format!("{} Settings", page.label()))
+                        .font(font_sb(28.0))
+                        .color(TEXT),
+                );
+                ui.label(
+                    RichText::new(page.subtitle())
+                        .font(font(14.5))
+                        .color(TEXT_DIM),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                if widgets::action_button(
+                    ui,
+                    Some(Icon::Help),
+                    Some(TEXT),
+                    "Help",
+                    Tone::Secondary,
+                    42.0,
+                )
+                .clicked()
+                {
+                    to_help = true;
+                }
+            });
+        });
+        if to_studio {
+            self.set_view(View::Studio);
+            return;
+        }
+        if to_help {
+            self.set_view(View::Help);
+            return;
+        }
+        ui.add_space(30.0);
+
+        match page {
+            SettingsPage::Output => self.output_settings(ui),
+            SettingsPage::General => self.general_settings(ui),
+            other => placeholder_page(ui, other),
+        }
+    }
+
+    // ---- Output page ----------------------------------------------------
+
+    fn output_settings(&mut self, ui: &mut Ui) {
+        // Section header + Add New Output.
+        let mut add: Option<Service> = None;
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Multi-Stream Outputs").font(font_sb(20.0)).color(TEXT));
+                ui.label(
+                    RichText::new("Manage multiple streaming destinations. Toggle outputs on or off and customize encoding and bitrate settings.")
+                        .font(font(14.0))
+                        .color(TEXT_DIM),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let resp = widgets::action_button(ui, Some(Icon::Plus), None, "Add New Output", Tone::Primary, 46.0);
+                let id = ui.make_persistent_id("add_output");
+                widgets::popup_menu(ui, &resp, id, PopupCloseBehavior::CloseOnClick, |ui| {
+                    widgets::menu_label(ui, "DESTINATION");
+                    for s in Service::ALL {
+                        if widgets::menu_item(ui, Some(if s.is_stream() { Icon::Broadcast } else { Icon::Record }), s.label()).clicked() {
+                            add = Some(s);
+                        }
+                    }
+                });
+            });
+        });
+        if let Some(s) = add {
+            let mut o = Output::for_service(s, s.default_bitrate());
+            o.name = unique_name(
+                s.label(),
+                self.outputs_draft.iter().map(|o| o.name.as_str()),
+            );
+            self.outputs_draft.push(o);
+            self.expanded_output = Some(self.outputs_draft.len() - 1);
+            self.draft_dirty = true;
+        }
+        ui.add_space(22.0);
+
+        // Table.
+        let mut row_action = None;
+        Frame::new()
+            .fill(PANEL)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(14)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let w = ui.available_width();
+                let pad = 26.0;
+                let inner_w = w - pad * 2.0;
+                let left = ui.max_rect().left() + pad;
+                let mut xs = [0.0f32; 6];
+                let mut acc = 0.0;
+                for k in 0..6 {
+                    xs[k] = left + acc * inner_w;
+                    acc += COLS[k];
+                }
+                let col_w = |k: usize| COLS[k] * inner_w;
+
+                // Header.
+                let (head, _) = ui.allocate_exact_size(vec2(w, 54.0), Sense::hover());
+                for k in 0..6 {
+                    ui.painter().text(
+                        pos2(xs[k], head.center().y),
+                        Align2::LEFT_CENTER,
+                        COL_TITLES[k],
+                        font_sb(14.5),
+                        TEXT_DIM,
+                    );
+                }
+                ui.painter()
+                    .hline(head.x_range(), head.bottom(), Stroke::new(1.0, BORDER));
+
+                let n = self.outputs_draft.len();
+                if n == 0 {
+                    let (r, _) = ui.allocate_exact_size(vec2(w, 90.0), Sense::hover());
+                    ui.painter().text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        "No outputs yet — use Add New Output to start multistreaming.",
+                        font(14.0),
+                        MUTED,
+                    );
+                }
+                for i in 0..n {
+                    self.output_row(ui, i, &xs, &col_w, w, &mut row_action);
+                    if self.expanded_output == Some(i) {
+                        self.output_editor(ui, i, pad);
+                    }
+                    if i + 1 < n {
+                        let r = ui.available_rect_before_wrap();
+                        ui.painter().hline(
+                            r.x_range(),
+                            r.top() - ui.spacing().item_spacing.y / 2.0,
+                            Stroke::new(1.0, BORDER),
+                        );
+                    }
+                }
+                ui.add_space(4.0);
+            });
+
+        if let Some(a) = row_action {
+            self.apply_row_action(a);
+        }
+
+        ui.add_space(22.0);
+        self.encoder_tip(ui);
+
+        // Footer.
+        ui.add_space(28.0);
+        let mut save = false;
+        let mut cancel = false;
+        // Bounded height: a right-to-left layout here would otherwise claim
+        // all remaining (unbounded) scroll height.
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), 52.0),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                if widgets::action_button(ui, None, None, "Save Settings", Tone::Primary, 48.0)
+                    .clicked()
+                {
+                    save = true;
+                }
+                ui.add_space(6.0);
+                if widgets::action_button(ui, None, None, "Cancel", Tone::Secondary, 48.0).clicked()
+                {
+                    cancel = true;
+                }
+                if self.draft_dirty {
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("Unsaved changes").color(WARN));
+                }
+            },
+        );
+        if save {
+            self.save_output_settings();
+        }
+        if cancel {
+            self.outputs_draft = self.outputs.clone();
+            self.draft_dirty = false;
+            self.expanded_output = None;
+            self.notify("Changes discarded");
+        }
+        ui.add_space(12.0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn output_row(
+        &mut self,
+        ui: &mut Ui,
+        i: usize,
+        xs: &[f32; 6],
+        col_w: &dyn Fn(usize) -> f32,
+        w: f32,
+        action: &mut Option<RowAction>,
+    ) {
+        let (row, _) = ui.allocate_exact_size(vec2(w, 80.0), Sense::hover());
+        let cell = |k: usize| {
+            Rect::from_min_size(pos2(xs[k], row.top()), vec2(col_w(k) - 14.0, row.height()))
+        };
+        let expanded = self.expanded_output == Some(i);
+        let n = self.outputs_draft.len();
+        let mut changed = false;
+
+        {
+            let o = &self.outputs_draft[i];
+            let c0 = cell(0);
+            let badge =
+                Rect::from_min_size(pos2(c0.left(), c0.center().y - 21.0), vec2(42.0, 42.0));
+            widgets::paint_service_badge(ui.painter(), badge, o.service);
+            let tx = badge.right() + 14.0;
+            let tw = c0.right() - tx;
+            let title = widgets::elided(ui, &o.name, font_sb(16.5), TEXT, tw);
+            let (sub_text, sub_color) = if o.status.is_live() {
+                ("● Live now".to_string(), LIVE)
+            } else {
+                (o.service.tagline().to_string(), TEXT_DIM)
+            };
+            let sub = widgets::elided(ui, &sub_text, font(13.5), sub_color, tw);
+            let p = ui.painter();
+            p.galley(pos2(tx, c0.center().y - 21.0), title, TEXT);
+            p.galley(pos2(tx, c0.center().y + 3.0), sub, sub_color);
+
+            let c2 = cell(2);
+            let sb = Rect::from_min_size(pos2(c2.left(), c2.center().y - 13.0), vec2(26.0, 26.0));
+            widgets::paint_service_badge(p, sb, o.service);
+            let svc = widgets::elided(ui, o.service.label(), font(15.0), TEXT, c2.width() - 36.0);
+            ui.painter().galley(
+                pos2(sb.right() + 10.0, c2.center().y - svc.size().y / 2.0),
+                svc,
+                TEXT,
+            );
+
+            let c4 = cell(4);
+            let p = ui.painter();
+            p.text(
+                pos2(c4.left(), c4.center().y - 10.0),
+                Align2::LEFT_CENTER,
+                format!("{} kbps", o.encoder.bitrate),
+                font_sb(16.0),
+                TEXT,
+            );
+            p.text(
+                pos2(c4.left(), c4.center().y + 12.0),
+                Align2::LEFT_CENTER,
+                format!("({})", o.quality_label()),
+                font(13.5),
+                TEXT_DIM,
+            );
+        }
+
+        // Enabled switch.
+        let c1 = cell(1);
+        let enabled = &mut self.outputs_draft[i].enabled;
+        let mut cell_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(c1)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        if widgets::toggle_switch(&mut cell_ui, enabled).changed() {
+            changed = true;
+        }
+
+        // Encoder combo.
+        let c3 = cell(3);
+        let enc = &mut self.outputs_draft[i].encoder;
+        let mut cell_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(c3)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        if encoder_combo(&mut cell_ui, ("enc_combo", i), enc, c3.width().min(240.0)) {
+            changed = true;
+        }
+
+        // Actions.
+        let c5 = cell(5);
+        let gear_rect =
+            Rect::from_min_size(pos2(c5.left(), c5.center().y - 18.0), vec2(36.0, 36.0));
+        let more_rect = Rect::from_min_size(
+            pos2(gear_rect.right() + 10.0, c5.center().y - 18.0),
+            vec2(36.0, 36.0),
+        );
+        let gear = ui.interact(gear_rect, ui.id().with(("out_gear", i)), Sense::click());
+        boxed_icon(ui, gear_rect, Icon::Gear, gear.hovered(), expanded);
+        if gear.on_hover_text("Edit output").clicked() {
+            *action = Some(RowAction::ToggleExpand(i));
+        }
+        let more = ui.interact(more_rect, ui.id().with(("out_more", i)), Sense::click());
+        boxed_icon(ui, more_rect, Icon::MoreVertical, more.hovered(), false);
+        let id = ui.make_persistent_id(("out_more_popup", i));
+        widgets::popup_menu(ui, &more, id, PopupCloseBehavior::CloseOnClick, |ui| {
+            if widgets::menu_item(
+                ui,
+                Some(Icon::Gear),
+                if expanded { "Close editor" } else { "Edit" },
+            )
+            .clicked()
+            {
+                *action = Some(RowAction::ToggleExpand(i));
+            }
+            if widgets::menu_item(ui, Some(Icon::Duplicate), "Duplicate").clicked() {
+                *action = Some(RowAction::Duplicate(i));
+            }
+            if i > 0 && widgets::menu_item(ui, Some(Icon::ArrowUp), "Move up").clicked() {
+                *action = Some(RowAction::MoveUp(i));
+            }
+            if i + 1 < n && widgets::menu_item(ui, Some(Icon::ArrowDown), "Move down").clicked() {
+                *action = Some(RowAction::MoveDown(i));
+            }
+            widgets::menu_separator(ui);
+            if widgets::menu_item_colored(ui, Some(Icon::Trash), "Remove", REC).clicked() {
+                *action = Some(RowAction::Remove(i));
+            }
+        });
+
+        if changed {
+            self.draft_dirty = true;
+        }
+    }
+
+    /// Inline editor shown under a row when its gear is active.
+    fn output_editor(&mut self, ui: &mut Ui, i: usize, pad: f32) {
+        let reveal = self.reveal_key == Some(i);
+        let mut toggle_reveal = false;
+        let mut changed = false;
+        let o = &mut self.outputs_draft[i];
+
+        ui.horizontal(|ui| {
+            ui.add_space(pad);
+            Frame::new()
+                .fill(SURFACE)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(12)
+                .inner_margin(Margin::symmetric(20, 16))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width() - pad);
+                    egui::Grid::new(("out_editor", i))
+                        .num_columns(2)
+                        .spacing(vec2(18.0, 12.0))
+                        .min_col_width(110.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Name").color(TEXT_DIM));
+                            changed |= ui
+                                .add(egui::TextEdit::singleline(&mut o.name).desired_width(320.0))
+                                .changed();
+                            ui.end_row();
+
+                            match &mut o.sink {
+                                OutputSink::Rtmp { server, key } => {
+                                    ui.label(RichText::new("Server").color(TEXT_DIM));
+                                    changed |= ui
+                                        .add(
+                                            egui::TextEdit::singleline(server)
+                                                .hint_text("rtmp://…")
+                                                .desired_width(420.0),
+                                        )
+                                        .changed();
+                                    ui.end_row();
+
+                                    ui.label(RichText::new("Stream key").color(TEXT_DIM));
+                                    ui.horizontal(|ui| {
+                                        changed |= ui
+                                            .add(
+                                                egui::TextEdit::singleline(key)
+                                                    .password(!reveal)
+                                                    .hint_text("Paste from your dashboard")
+                                                    .desired_width(380.0),
+                                            )
+                                            .changed();
+                                        if widgets::icon_button(
+                                            ui,
+                                            if reveal { Icon::EyeOff } else { Icon::Eye },
+                                            if reveal { "Hide key" } else { "Show key" },
+                                        )
+                                        .clicked()
+                                        {
+                                            toggle_reveal = true;
+                                        }
+                                    });
+                                    ui.end_row();
+                                }
+                                OutputSink::File { path } => {
+                                    ui.label(RichText::new("Folder").color(TEXT_DIM));
+                                    ui.horizontal(|ui| {
+                                        changed |= ui
+                                            .add(
+                                                egui::TextEdit::singleline(path)
+                                                    .hint_text("Choose where recordings are saved")
+                                                    .desired_width(380.0),
+                                            )
+                                            .changed();
+                                        if ui.button("Browse…").clicked() {
+                                            if let Some(dir) = rfd::FileDialog::new().pick_folder()
+                                            {
+                                                *path = dir.display().to_string();
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                    ui.end_row();
+                                }
+                                OutputSink::VirtualCam => {}
+                            }
+
+                            ui.label(RichText::new("Bitrate").color(TEXT_DIM));
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut o.encoder.bitrate)
+                                        .range(500..=50_000)
+                                        .speed(50.0)
+                                        .suffix(" kbps"),
+                                )
+                                .changed();
+                            ui.end_row();
+
+                            ui.label(RichText::new("Encoder").color(TEXT_DIM));
+                            changed |=
+                                encoder_combo(ui, ("enc_combo_editor", i), &mut o.encoder, 240.0);
+                            ui.end_row();
+                        });
+                });
+        });
+        ui.add_space(14.0);
+
+        if toggle_reveal {
+            self.reveal_key = if reveal { None } else { Some(i) };
+        }
+        if changed {
+            self.draft_dirty = true;
+        }
+    }
+
+    fn apply_row_action(&mut self, action: RowAction) {
+        let n = self.outputs_draft.len();
+        match action {
+            RowAction::ToggleExpand(i) => {
+                self.expanded_output = if self.expanded_output == Some(i) {
+                    None
+                } else {
+                    Some(i)
+                };
+            }
+            RowAction::Duplicate(i) if i < n => {
+                let mut copy = self.outputs_draft[i].clone();
+                copy.name = unique_name(
+                    &copy.name,
+                    self.outputs_draft.iter().map(|o| o.name.as_str()),
+                );
+                copy.status = OutputStatus::Idle;
+                copy.encoder.active = false;
+                self.outputs_draft.insert(i + 1, copy);
+                self.expanded_output = Some(i + 1);
+                self.draft_dirty = true;
+            }
+            RowAction::MoveUp(i) if i > 0 && i < n => {
+                self.outputs_draft.swap(i, i - 1);
+                self.expanded_output = None;
+                self.draft_dirty = true;
+            }
+            RowAction::MoveDown(i) if i + 1 < n => {
+                self.outputs_draft.swap(i, i + 1);
+                self.expanded_output = None;
+                self.draft_dirty = true;
+            }
+            RowAction::Remove(i) if i < n => {
+                if self.outputs_draft[i].status.is_live() {
+                    self.notify("Stop streaming before removing a live output");
+                } else {
+                    self.outputs_draft.remove(i);
+                    self.expanded_output = None;
+                    self.draft_dirty = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn save_output_settings(&mut self) {
+        if !self.draft_dirty {
+            self.notify("No changes to save");
+            return;
+        }
+        let mut next = self.outputs_draft.clone();
+        // Carry live state across for outputs that still exist.
+        for o in next.iter_mut() {
+            match self
+                .outputs
+                .iter()
+                .find(|old| old.name == o.name && old.service == o.service)
+            {
+                Some(old) => {
+                    o.status = old.status.clone();
+                    o.encoder.active = old.encoder.active;
+                }
+                None => {
+                    o.status = OutputStatus::Idle;
+                    o.encoder.active = false;
+                }
+            }
+        }
+        self.outputs = next;
+        self.outputs_draft = self.outputs.clone();
+        self.draft_dirty = false;
+        self.notify("Output settings saved");
+    }
+
+    fn encoder_tip(&mut self, ui: &mut Ui) {
+        let mut toggle = false;
+        let show = self.show_encoder_help;
+        Frame::new()
+            .fill(PANEL)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(14)
+            .inner_margin(Margin::symmetric(22, 18))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    widgets::icon(ui, Icon::Info, 24.0, ACCENT);
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Tip: Shared encoder").font(font_sb(15.0)).color(TEXT));
+                    ui.label(
+                        RichText::new("uses a single encoder instance for all outputs to save system resources.")
+                            .font(font(14.0))
+                            .color(TEXT_DIM),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let label = if show { "Hide details" } else { "Learn more about encoders" };
+                        if widgets::action_button(ui, None, None, label, Tone::Toggled, 42.0).clicked() {
+                            toggle = true;
+                        }
+                    });
+                });
+                if show {
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_space(40.0);
+                        ui.label(
+                            RichText::new(
+                                "Shared: every output that shares the encoder receives the same encoded video, so it only costs one encode. \
+                                 Independent: the output gets its own encoder, so it can use a different bitrate or codec (for example NVENC \
+                                 for YouTube while Twitch stays on shared x264). Each independent encoder adds CPU/GPU load, so share where \
+                                 the settings match.",
+                            )
+                            .font(font(13.5))
+                            .color(TEXT_DIM),
+                        );
+                    });
+                }
+            });
+        if toggle {
+            self.show_encoder_help = !self.show_encoder_help;
+        }
+    }
+
+    // ---- Other pages ----------------------------------------------------
+
+    fn general_settings(&mut self, ui: &mut Ui) {
+        let mut import = false;
+        settings_card(ui, "Profile", |ui| {
+            egui::Grid::new("general_grid")
+                .num_columns(2)
+                .spacing(vec2(18.0, 12.0))
+                .min_col_width(140.0)
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Profile name").color(TEXT_DIM));
+                    ui.add(egui::TextEdit::singleline(&mut self.profile_name).desired_width(320.0));
+                    ui.end_row();
+                    ui.label(RichText::new("Scene collection").color(TEXT_DIM));
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{} scenes", self.compositor.scenes.len()));
+                        ui.add_space(8.0);
+                        if widgets::action_button(
+                            ui,
+                            Some(Icon::Folder),
+                            None,
+                            "Import from OBS…",
+                            Tone::Secondary,
+                            34.0,
+                        )
+                        .clicked()
+                        {
+                            import = true;
+                        }
+                    });
+                    ui.end_row();
+                });
+        });
+        if import {
+            self.show_import_dialog = true;
+        }
+    }
+
+    // ---- Help view ------------------------------------------------------
+
+    pub(super) fn help_view(&mut self, ctx: &Context) {
+        let mut back = false;
+        let mut import = false;
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(32, 32)))
+            .show(ctx, |ui| {
+                let avail = ui.available_rect_before_wrap();
+                let w = avail.width().min(720.0);
+                let col = Rect::from_min_size(pos2(avail.center().x - w / 2.0, avail.top() + 12.0), vec2(w, avail.height() - 12.0));
+                ui.allocate_new_ui(UiBuilder::new().max_rect(col), |ui| {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            widgets::logo(ui, 52.0, BG);
+                            ui.add_space(8.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("OBS Next").font(font_sb(28.0)).color(TEXT));
+                                ui.label(
+                                    RichText::new(format!("Version {} · UI prototype", env!("CARGO_PKG_VERSION")))
+                                        .color(MUTED),
+                                );
+                            });
+                        });
+                        ui.add_space(18.0);
+                        ui.label(
+                            RichText::new(
+                                "A modern take on OBS Studio: a preview-first studio, panels you can dock anywhere, and \
+                                 multistreaming built in.",
+                            )
+                            .font(font(15.0))
+                            .color(TEXT_DIM),
+                        );
+                        ui.add_space(22.0);
+
+                        settings_card(ui, "Getting around", |ui| {
+                            for (icon, text) in [
+                                (Icon::Layout, "Drag a panel's tab to dock it on any edge, stack it with another panel, or tear it out into its own window."),
+                                (Icon::MoreVertical, "The menu button at the far right of the top bar shows or hides panels and saves named layouts."),
+                                (Icon::Duplicate, "Right-click a scene to rename, duplicate, reorder or delete it."),
+                                (Icon::Eye, "Click the eye on a source to hide it; lock a source to protect it from edits."),
+                                (Icon::Transition, "Studio Mode puts Preview beside Program; click a scene to stage it, then Cut."),
+                                (Icon::Broadcast, "Start Streaming goes live on every enabled output in Settings → Output."),
+                            ] {
+                                ui.horizontal(|ui| {
+                                    widgets::icon(ui, icon, 18.0, ACCENT);
+                                    ui.add_space(6.0);
+                                    ui.add(egui::Label::new(RichText::new(text).color(TEXT)).wrap());
+                                });
+                                ui.add_space(4.0);
+                            }
+                        });
+                        ui.add_space(16.0);
+                        settings_card(ui, "Documentation", |ui| {
+                            ui.label(
+                                RichText::new("Design notes and the roadmap are in the project's docs/ folder (UI.md, DESIGN.md, MULTI_OUTPUT.md, ROADMAP.md).")
+                                    .color(TEXT_DIM),
+                            );
+                        });
+                        ui.add_space(22.0);
+                        ui.horizontal(|ui| {
+                            if widgets::action_button(ui, Some(Icon::Home), None, "Back to Studio", Tone::Primary, 44.0).clicked() {
+                                back = true;
+                            }
+                            ui.add_space(6.0);
+                            if widgets::action_button(ui, Some(Icon::Folder), None, "Import OBS scene collection", Tone::Secondary, 44.0).clicked() {
+                                import = true;
+                            }
+                        });
+                    });
+                });
+            });
+        if back {
+            self.set_view(View::Studio);
+        }
+        if import {
+            self.show_import_dialog = true;
+        }
+    }
+}
+
+// ---- Free helpers ---------------------------------------------------------
+
+fn kv_row(ui: &mut Ui, k: &str, v: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(k).font(font(13.5)).color(TEXT_DIM));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(v).font(font_sb(13.5)).color(TEXT));
+        });
+    });
+}
+
+/// Encoder preset picker. Returns true when the selection changed.
+fn encoder_combo(
+    ui: &mut Ui,
+    id: impl std::hash::Hash,
+    enc: &mut crate::core::encode::EncoderSession,
+    width: f32,
+) -> bool {
+    let mut changed = false;
+    egui::ComboBox::from_id_salt(id)
+        .width(width)
+        .height(260.0)
+        .selected_text(RichText::new(enc.label()).font(font(14.5)))
+        .show_ui(ui, |ui| {
+            for (mode, codec) in ENCODER_CHOICES {
+                let selected = enc.mode == mode && enc.codec == codec;
+                let label = format!("{} ({})", mode.label(), codec);
+                if ui.selectable_label(selected, label).clicked() && !selected {
+                    enc.mode = mode;
+                    enc.codec = codec.to_string();
+                    changed = true;
+                }
+            }
+        });
+    changed
+}
+
+/// Outlined square icon button used in the outputs table.
+fn boxed_icon(ui: &Ui, rect: Rect, icon: Icon, hovered: bool, active: bool) {
+    let p = ui.painter();
+    let (bg, stroke, fg) = if active {
+        (
+            ACCENT.linear_multiply(0.14),
+            ACCENT.linear_multiply(0.8),
+            ACCENT,
+        )
+    } else if hovered {
+        (SURFACE_HI, BORDER_HI, TEXT)
+    } else {
+        (SURFACE, BORDER, TEXT_DIM)
+    };
+    p.rect(rect, 9.0, bg, Stroke::new(1.0, stroke), StrokeKind::Inside);
+    icons::paint(p, rect.shrink(9.0), icon, fg);
+}
+
+fn settings_card(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(14)
+        .inner_margin(Margin::symmetric(22, 18))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).font(font_sb(16.0)).color(TEXT));
+            ui.add_space(12.0);
+            add(ui);
+        });
+}
+
+fn placeholder_page(ui: &mut Ui, page: SettingsPage) {
+    settings_card(ui, &format!("{} settings", page.label()), |ui| {
+        ui.horizontal(|ui| {
+            widgets::icon(ui, page.icon(), 26.0, ACCENT);
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Not wired up yet").font(font_sb(14.5)).color(TEXT));
+                ui.label(
+                    RichText::new(format!(
+                        "This page will hold {}. It's planned for the core-integration phase (see docs/ROADMAP.md).",
+                        page.subtitle().trim_end_matches('.').to_lowercase()
+                    ))
+                    .color(TEXT_DIM),
+                );
+            });
+        });
+    });
+}

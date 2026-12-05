@@ -23,15 +23,71 @@ impl OutputStatus {
     }
 }
 
+/// Where an output delivers to. Drives defaults and how the UI presents it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Service {
+    Twitch,
+    YouTube,
+    Kick,
+    CustomRtmp,
+    Recording,
+}
+
+impl Service {
+    pub const ALL: [Service; 5] = [
+        Service::Twitch,
+        Service::YouTube,
+        Service::Kick,
+        Service::CustomRtmp,
+        Service::Recording,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Service::Twitch => "Twitch",
+            Service::YouTube => "YouTube",
+            Service::Kick => "Kick",
+            Service::CustomRtmp => "Custom RTMP",
+            Service::Recording => "Recording",
+        }
+    }
+
+    pub fn tagline(&self) -> &'static str {
+        match self {
+            Service::Twitch => "Live stream to Twitch",
+            Service::YouTube => "Live stream to YouTube",
+            Service::Kick => "Live stream to Kick",
+            Service::CustomRtmp => "Custom RTMP endpoint",
+            Service::Recording => "Record to disk",
+        }
+    }
+
+    /// Default ingest URL. Empty when the service hands out per-account URLs.
+    pub fn default_server(&self) -> &'static str {
+        match self {
+            Service::Twitch => "rtmp://live.twitch.tv/app",
+            Service::YouTube => "rtmp://a.rtmp.youtube.com/live2",
+            _ => "",
+        }
+    }
+
+    pub fn default_bitrate(&self) -> u32 {
+        match self {
+            Service::YouTube => 8000,
+            Service::CustomRtmp => 4500,
+            _ => 6000,
+        }
+    }
+
+    pub fn is_stream(&self) -> bool {
+        !matches!(self, Service::Recording)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum OutputSink {
-    Rtmp {
-        server: String,
-        key: String,
-    },
-    File {
-        path: String,
-    },
+    Rtmp { server: String, key: String },
+    File { path: String },
     VirtualCam,
 }
 
@@ -45,35 +101,45 @@ impl OutputSink {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Output {
     pub name: String,
+    pub service: Service,
+    /// Included when the user presses Start Streaming / Start Recording.
+    pub enabled: bool,
     pub sink: OutputSink,
     pub encoder: EncoderSession,
     pub status: OutputStatus,
 }
 
 impl Output {
-    pub fn rtmp(name: impl Into<String>, server: impl Into<String>, key: impl Into<String>, bitrate: u32, independent: bool) -> Self {
-        let mode = if independent { EncoderMode::Independent } else { EncoderMode::Shared };
-        Self {
-            name: name.into(),
-            sink: OutputSink::Rtmp {
-                server: server.into(),
-                key: key.into(),
+    pub fn for_service(service: Service, bitrate: u32) -> Self {
+        let sink = match service {
+            Service::Recording => OutputSink::File {
+                path: String::new(),
             },
-            encoder: EncoderSession::new(bitrate, mode),
+            s => OutputSink::Rtmp {
+                server: s.default_server().into(),
+                key: String::new(),
+            },
+        };
+        Self {
+            name: service.label().into(),
+            service,
+            enabled: true,
+            sink,
+            encoder: EncoderSession::new(bitrate, EncoderMode::Shared),
             status: OutputStatus::Idle,
         }
     }
 
-    pub fn file(name: impl Into<String>, path: impl Into<String>, bitrate: u32, independent: bool) -> Self {
-        let mode = if independent { EncoderMode::Independent } else { EncoderMode::Shared };
-        Self {
-            name: name.into(),
-            sink: OutputSink::File { path: path.into() },
-            encoder: EncoderSession::new(bitrate, mode),
-            status: OutputStatus::Idle,
+    /// Human label for the bitrate tier shown in the outputs table.
+    pub fn quality_label(&self) -> &'static str {
+        match self.encoder.bitrate {
+            b if b >= 8000 => "Higher Quality",
+            b if b >= 6000 => "High Quality",
+            b if b >= 4000 => "Medium Quality",
+            _ => "Low Quality",
         }
     }
 

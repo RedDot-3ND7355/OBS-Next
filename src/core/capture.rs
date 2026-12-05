@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub enum CaptureKind {
@@ -9,6 +9,18 @@ pub enum CaptureKind {
     Camera { device_id: String },
     Browser { url: String },
     Image { path: String },
+}
+
+impl CaptureKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            CaptureKind::Display { .. } => "Display Capture",
+            CaptureKind::Window { .. } => "Window Capture",
+            CaptureKind::Camera { .. } => "Video Capture Device",
+            CaptureKind::Browser { .. } => "Browser Source",
+            CaptureKind::Image { .. } => "Image Source",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -30,48 +42,50 @@ pub struct CaptureSource {
 }
 
 impl CaptureSource {
-    pub fn display(name: impl Into<String>, index: u32) -> Self {
+    fn with_kind(name: String, kind: CaptureKind) -> Self {
         Self {
-            name: name.into(),
-            kind: CaptureKind::Display { index },
+            name,
+            kind,
             active: false,
             last_frame: None,
             latest_pixels: None,
             stop_flag: None,
         }
+    }
+
+    pub fn display(name: impl Into<String>, index: u32) -> Self {
+        Self::with_kind(name.into(), CaptureKind::Display { index })
+    }
+
+    pub fn window(name: impl Into<String>, title: impl Into<String>) -> Self {
+        Self::with_kind(
+            name.into(),
+            CaptureKind::Window {
+                title: title.into(),
+            },
+        )
     }
 
     pub fn camera(name: impl Into<String>, device_id: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            kind: CaptureKind::Camera { device_id: device_id.into() },
-            active: false,
-            last_frame: None,
-            latest_pixels: None,
-            stop_flag: None,
-        }
+        Self::with_kind(
+            name.into(),
+            CaptureKind::Camera {
+                device_id: device_id.into(),
+            },
+        )
     }
 
     pub fn browser(name: impl Into<String>, url: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            kind: CaptureKind::Browser { url: url.into() },
-            active: false,
-            last_frame: None,
-            latest_pixels: None,
-            stop_flag: None,
-        }
+        Self::with_kind(name.into(), CaptureKind::Browser { url: url.into() })
     }
 
     pub fn image(name: impl Into<String>, path: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            kind: CaptureKind::Image { path: path.into() },
-            active: false,
-            last_frame: None,
-            latest_pixels: None,
-            stop_flag: None,
-        }
+        Self::with_kind(name.into(), CaptureKind::Image { path: path.into() })
+    }
+
+    /// New, inactive source with the same configuration.
+    pub fn duplicate(&self, name: impl Into<String>) -> Self {
+        Self::with_kind(name.into(), self.kind.clone())
     }
 
     pub fn start(&mut self) -> Result<(), String> {
@@ -180,7 +194,11 @@ fn run_display_capture(
 
         fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
             let (pixels, stop) = ctx.flags;
-            Ok(Self { pixels, stop, frame_count: 0 })
+            Ok(Self {
+                pixels,
+                stop,
+                frame_count: 0,
+            })
         }
 
         fn on_frame_arrived(
@@ -206,7 +224,10 @@ fn run_display_capture(
     }
 
     let monitors = Monitor::enumerate().map_err(|e| e.to_string())?;
-    let monitor = monitors.get(index as usize).ok_or("Monitor index out of range")?.clone();
+    let monitor = monitors
+        .get(index as usize)
+        .ok_or("Monitor index out of range")?
+        .clone();
 
     let settings = Settings::new(
         monitor,
