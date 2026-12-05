@@ -127,7 +127,6 @@ impl CaptureSource {
             return;
         }
         if let Some(pixels) = &self.latest_pixels {
-            // try_lock so we never block the UI thread
             if let Ok(buf) = pixels.try_lock() {
                 if !buf.is_empty() {
                     let pixel_count = buf.len() / 4;
@@ -192,12 +191,11 @@ fn run_display_capture(
             if self.stop.load(std::sync::atomic::Ordering::Relaxed) {
                 return Ok(());
             }
-            // Only copy every 4th frame to keep the UI responsive
             self.frame_count = self.frame_count.wrapping_add(1);
             if self.frame_count % 4 != 0 {
                 return Ok(());
             }
-            if let Ok(buf) = frame.buffer() {
+            if let Ok(mut buf) = frame.buffer() {
                 if let Ok(mut dest) = self.pixels.try_lock() {
                     dest.clear();
                     dest.extend_from_slice(buf.as_raw_buffer());
