@@ -70,6 +70,11 @@ fn helper_path() -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
+/// The plugin host's log (rewritten each time the helper starts).
+pub fn log_path() -> PathBuf {
+    crate::app_config_dir().join("plugin-host.log")
+}
+
 fn cache_path() -> PathBuf {
     crate::app_config_dir().join("plugins-cache.json")
 }
@@ -82,8 +87,16 @@ pub struct PluginHost {
 impl Default for PluginHost {
     fn default() -> Self {
         // Show the last scan immediately (instant Plugins page), rescan on demand.
-        let cached = std::fs::read_to_string(cache_path())
-            .ok()
+        // A list saved before the helper was rebuilt may be wrong (it decides
+        // which plugins load): drop it, and the Plugins page rescans.
+        let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let stale = match (helper_path().as_deref().and_then(modified), modified(&cache_path())) {
+            (Some(helper), Some(cache)) => helper > cache,
+            _ => false,
+        };
+        let cached = (!stale)
+            .then(|| std::fs::read_to_string(cache_path()).ok())
+            .flatten()
             .and_then(|t| serde_json::from_str::<HostReport>(&t).ok());
         Self {
             state: Arc::new(Mutex::new(match cached {

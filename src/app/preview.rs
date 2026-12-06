@@ -448,14 +448,7 @@ impl ObsNextApp {
             Some(BarAction::Stream) => self.toggle_streaming(),
             Some(BarAction::Record) => self.toggle_recording(),
             Some(BarAction::Studio) => self.set_studio_mode(!self.studio_mode),
-            Some(BarAction::VirtualCam) => {
-                self.virtual_cam = !self.virtual_cam;
-                self.notify(if self.virtual_cam {
-                    "Virtual camera started"
-                } else {
-                    "Virtual camera stopped"
-                });
-            }
+            Some(BarAction::VirtualCam) => self.toggle_virtual_camera(),
             Some(BarAction::SafeAreas) => self.show_safe_areas = !self.show_safe_areas,
             Some(BarAction::Import) => self.show_import_dialog = true,
             Some(BarAction::Settings(page)) => self.open_settings(page),

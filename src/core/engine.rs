@@ -30,6 +30,8 @@ struct Shared {
     ended: Mutex<Vec<SessionEnded>>,
     has_content: [AtomicBool; 2],
     stop: AtomicBool,
+    /// Virtual camera output (Program as a webcam), while on.
+    vcam: Mutex<Option<super::virtualcam::VirtualCam>>,
 }
 
 pub struct Engine {
@@ -54,6 +56,7 @@ impl Engine {
             ended: Mutex::new(Vec::new()),
             has_content: [AtomicBool::new(false), AtomicBool::new(false)],
             stop: AtomicBool::new(false),
+            vcam: Mutex::new(None),
         });
 
         let thread = {
@@ -96,6 +99,21 @@ impl Engine {
         lock(&self.shared.encoders)
     }
 
+    /// Start/stop the virtual camera (Program at the canvas size and rate).
+    pub fn set_virtual_camera(&self, on: bool) -> Result<(), String> {
+        let mut vcam = lock(&self.shared.vcam);
+        if on && vcam.is_none() {
+            *vcam = Some(super::virtualcam::VirtualCam::start(
+                super::gpu::CANVAS_W,
+                super::gpu::CANVAS_H,
+                FPS,
+            )?);
+        } else if !on {
+            *vcam = None;
+        }
+        Ok(())
+    }
+
     /// Sessions that ended by themselves since the last call.
     pub fn take_ended(&self) -> Vec<SessionEnded> {
         std::mem::take(&mut *lock(&self.shared.ended))
@@ -118,6 +136,7 @@ impl Drop for Engine {
 fn render_loop(mut compositor: GpuCompositor, shared: Arc<Shared>, ctx: egui::Context) {
     let period = Duration::from_secs_f64(1.0 / FPS as f64);
     let mut next = Instant::now();
+    let started = Instant::now();
 
     while !shared.stop.load(Ordering::SeqCst) {
         let plan = lock(&shared.plan).clone();
@@ -125,18 +144,29 @@ fn render_loop(mut compositor: GpuCompositor, shared: Arc<Shared>, ctx: egui::Co
             let enc = lock(&shared.encoders);
             (enc.is_active(), enc.needs_cpu_frames(), enc.hw_ring())
         };
+        // The virtual camera also needs NV12 on the CPU (shared memory).
+        let vcam_on = lock(&shared.vcam).is_some();
 
-        let hw_slot = compositor.render(&plan, cpu_frames, hw_ring.as_deref());
+        let hw_slot = compositor.render(&plan, cpu_frames || vcam_on, hw_ring.as_deref());
         for (i, flag) in shared.has_content.iter().enumerate() {
             flag.store(compositor.has_content[i], Ordering::Relaxed);
         }
 
+        let mut frame = if cpu_frames || vcam_on {
+            compositor.take_nv12()
+        } else {
+            None
+        };
+        if let (Some(f), true) = (&frame, vcam_on) {
+            if let Some(vcam) = lock(&shared.vcam).as_mut() {
+                let ts = started.elapsed().as_nanos() as u64;
+                vcam.push(f, ts);
+            }
+        }
+        if !cpu_frames {
+            frame = None;
+        }
         if active {
-            let frame = if cpu_frames {
-                compositor.take_nv12()
-            } else {
-                None
-            };
             let ended = {
                 let mut enc = lock(&shared.encoders);
                 if let Some(frame) = frame {

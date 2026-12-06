@@ -47,17 +47,71 @@ type ObsModule = c_void;
 /// `log_handler_t`; on Windows x64 a `va_list` is a plain pointer.
 type LogHandler = unsafe extern "C" fn(i32, *const c_char, *mut c_void, *mut c_void);
 
+/// While true, libobs debug messages are logged too (module loading).
+static VERBOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// libobs logs to stdout by default, which would interleave with our JSON.
 /// Keep stdout for the protocol; errors go to stderr (unformatted).
 unsafe extern "C" fn quiet_log(
     level: i32,
     format: *const c_char,
-    _args: *mut c_void,
+    args: *mut c_void,
     _: *mut c_void,
 ) {
-    const LOG_ERROR: i32 = 100;
-    if level <= LOG_ERROR && !format.is_null() {
-        eprintln!("libobs: {}", CStr::from_ptr(format).to_string_lossy());
+    if format.is_null() {
+        return;
+    }
+    // Formatted like OBS Studio's own log (printf-style message + va_list).
+    #[cfg(windows)]
+    let text = {
+        #[link(name = "legacy_stdio_definitions")]
+        extern "C" {
+            fn vsnprintf(
+                buf: *mut c_char,
+                len: usize,
+                format: *const c_char,
+                args: *mut c_void,
+            ) -> i32;
+        }
+        let mut buf = vec![0 as c_char; 4096];
+        vsnprintf(buf.as_mut_ptr(), buf.len(), format, args);
+        CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
+    };
+    #[cfg(not(windows))]
+    let text = {
+        let _ = args;
+        CStr::from_ptr(format).to_string_lossy().into_owned()
+    };
+    let tag = match level {
+        l if l <= 100 => "error",
+        l if l <= 200 => "warning",
+        l if l <= 300 => "info",
+        _ if VERBOSE.load(std::sync::atomic::Ordering::Relaxed) => "debug",
+        _ => return, // debug: too chatty
+    };
+    log_line(&format!("{tag}: {text}"));
+}
+
+/// Append to the log file given with `--log` (plugin-host.log).
+fn log_line(line: &str) {
+    use std::sync::{Mutex, OnceLock};
+    static FILE: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    let file = FILE.get_or_init(|| {
+        let path = std::env::args().skip_while(|a| a != "--log").nth(1)?;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .ok()?;
+        Some(Mutex::new(f))
+    });
+    if let Some(Ok(mut f)) = file.as_ref().map(|f| f.lock()) {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let _ = writeln!(f, "[{t:.3}] {line}");
     }
 }
 type EnumModuleCb = unsafe extern "C" fn(param: *mut c_void, module: *mut ObsModule);
@@ -75,6 +129,11 @@ struct Obs {
     load_all_modules: unsafe extern "C" fn(),
     failure_free: Option<unsafe extern "C" fn(*mut ModuleFailureInfo)>,
     post_load_modules: unsafe extern "C" fn(),
+    open_module:
+        Option<unsafe extern "C" fn(*mut *mut ObsModule, *const c_char, *const c_char) -> i32>,
+    init_module: Option<unsafe extern "C" fn(*mut ObsModule) -> bool>,
+    /// Checks a DLL's exports without loading it (util/platform.h).
+    is_obs_plugin: Option<unsafe extern "C" fn(*const c_char) -> bool>,
     enum_inputs: unsafe extern "C" fn(usize, *mut *const c_char) -> bool,
     enum_filters: unsafe extern "C" fn(usize, *mut *const c_char) -> bool,
     enum_transitions: unsafe extern "C" fn(usize, *mut *const c_char) -> bool,
@@ -109,6 +168,9 @@ impl Obs {
             load_all_modules: sym(&lib, "obs_load_all_modules")?,
             failure_free: sym(&lib, "obs_module_failure_info_free").ok(),
             post_load_modules: sym(&lib, "obs_post_load_modules")?,
+            open_module: sym(&lib, "obs_open_module").ok(),
+            init_module: sym(&lib, "obs_init_module").ok(),
+            is_obs_plugin: sym(&lib, "os_is_obs_plugin").ok(),
             enum_inputs: sym(&lib, "obs_enum_input_types")?,
             enum_filters: sym(&lib, "obs_enum_filter_types")?,
             enum_transitions: sym(&lib, "obs_enum_transition_types")?,
@@ -238,7 +300,7 @@ fn run(obs_dir: &Path, cfg: &live::Config) -> HostReport {
             }
             Ok(())
         };
-        if let Err(e) = boot(&obs, &mut report, Some(&reset)) {
+        if let Err(e) = boot(&obs, obs_dir, &mut report, Some(&reset)) {
             report.error = Some(e);
             return report;
         }
@@ -264,6 +326,7 @@ fn run(obs_dir: &Path, cfg: &live::Config) -> HostReport {
 /// audio first: many plugins need the graphics subsystem while loading.
 unsafe fn boot(
     obs: &Obs,
+    obs_dir: &Path,
     report: &mut HostReport,
     reset: Option<&dyn Fn() -> Result<(), String>>,
 ) -> Result<(), String> {
@@ -297,8 +360,7 @@ unsafe fn boot(
             }
         }
 
-        // Built-in plugins are found relative to obs.dll's folder; add the
-        // user plugin folders like OBS Studio does.
+        // User plugin folders, like OBS Studio does.
         for root in third_party_plugin_roots() {
             let bin = root.join("%module%").join("bin").join("64bit");
             let data = root.join("%module%").join("data");
@@ -310,6 +372,7 @@ unsafe fn boot(
             }
         }
 
+        VERBOSE.store(true, std::sync::atomic::Ordering::Relaxed);
         match obs.load_all_modules2 {
             Some(load2) => {
                 let mut info = ModuleFailureInfo {
@@ -327,9 +390,158 @@ unsafe fn boot(
             }
             None => (obs.load_all_modules)(),
         }
+        // Whatever libobs's own search missed (newer libobs leaves finding
+        // OBS's built-in plugins to OBS Studio's window): open each plugin
+        // DLL directly, skipping ones already loaded.
+        load_missing_modules(obs, obs_dir, report);
+        VERBOSE.store(false, std::sync::atomic::Ordering::Relaxed);
         (obs.post_load_modules)();
+
+        unsafe extern "C" fn count(param: *mut c_void, _m: *mut ObsModule) {
+            *(param as *mut usize) += 1;
+        }
+        let mut n = 0usize;
+        (obs.enum_modules)(count, &mut n as *mut usize as *mut c_void);
+        log_line(&format!("obs-next: {n} plugin modules loaded"));
     }
     Ok(())
+}
+
+/// Open every plugin DLL that libobs hasn't loaded yet: OBS's built-in
+/// ones (`<OBS>/obs-plugins/64bit/<name>.dll` + `<OBS>/data/obs-plugins/<name>`)
+/// and user plugins (`<root>/<name>/bin/64bit/<name>.dll` + `<root>/<name>/data`).
+unsafe fn load_missing_modules(obs: &Obs, obs_dir: &Path, report: &mut HostReport) {
+    let (Some(open), Some(init)) = (obs.open_module, obs.init_module) else {
+        log_line("obs-next: this libobs can't open modules directly");
+        return;
+    };
+
+    // Names already loaded (by libobs's own search).
+    unsafe extern "C" fn collect(param: *mut c_void, m: *mut ObsModule) {
+        let (obs, names) = &mut *(param as *mut (&Obs, Vec<String>));
+        let file = cstr((obs.module_file)(m));
+        let name = Path::new(&file)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        names.push(name);
+    }
+    let mut ctx: (&Obs, Vec<String>) = (obs, Vec::new());
+    (obs.enum_modules)(collect, &mut ctx as *mut (&Obs, Vec<String>) as *mut c_void);
+    let mut loaded = ctx.1;
+
+    // (name, dll, data dir)
+    let mut candidates: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+    if let Some(root) = obs_dir.parent().and_then(|p| p.parent()) {
+        let bin = root.join("obs-plugins").join("64bit");
+        let data = root.join("data").join("obs-plugins");
+        match std::fs::read_dir(&bin) {
+            Ok(rd) => {
+                let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                files.sort();
+                for f in files {
+                    let is_dll = f.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll"));
+                    if let (true, Some(stem)) = (is_dll, f.file_stem()) {
+                        let name = stem.to_string_lossy().into_owned();
+                        candidates.push((name.clone(), f.clone(), data.join(&name)));
+                    }
+                }
+            }
+            Err(e) => log_line(&format!("obs-next: can't read {}: {e}", bin.display())),
+        }
+    }
+    for root in third_party_plugin_roots() {
+        let Ok(rd) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let dir = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            let dll = dir.join("bin").join("64bit").join(format!("{name}.dll"));
+            if dll.is_file() {
+                candidates.push((name, dll, dir.join("data")));
+            }
+        }
+    }
+
+    let fwd = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    // If libobs's export check rejects every DLL, it's the check that's
+    // broken (that would also explain libobs loading nothing): don't use it.
+    let check = obs.is_obs_plugin.filter(|is_plugin| {
+        let any = candidates.iter().any(|(_, dll, _)| {
+            CString::new(fwd(dll).as_bytes()).is_ok_and(|c| (*is_plugin)(c.as_ptr()))
+        });
+        if !any {
+            log_line("obs-next: libobs's plugin check rejects every DLL; trying them anyway");
+        }
+        any
+    });
+    let (mut ok, mut skipped) = (0usize, 0usize);
+    for (name, dll, data) in candidates {
+        let key = name.to_lowercase();
+        if loaded.contains(&key) {
+            skipped += 1;
+            continue;
+        }
+        // DLLs that sit next to the plugins but aren't plugins (the browser's
+        // Chromium runtime and its GPU libraries). Loading and unloading
+        // these early can break obs-browser, so never open them.
+        const NOT_PLUGINS: &[&str] = &[
+            "libcef",
+            "chrome_elf",
+            "d3dcompiler_47",
+            "libegl",
+            "libglesv2",
+            "vk_swiftshader",
+            "vulkan-1",
+        ];
+        if NOT_PLUGINS.contains(&key.as_str())
+            || UI_ONLY_MODULES
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        let (Ok(b), Ok(d)) = (
+            CString::new(fwd(&dll).as_bytes()),
+            CString::new(fwd(&data).as_bytes()),
+        ) else {
+            continue;
+        };
+        // Same check libobs's own loader makes: look for obs_module_load in
+        // the export table without running the DLL.
+        if let Some(is_plugin) = check {
+            if !is_plugin(b.as_ptr()) {
+                continue;
+            }
+        }
+        let mut module: *mut ObsModule = std::ptr::null_mut();
+        let code = open(&mut module, b.as_ptr(), d.as_ptr());
+        if code != 0 || module.is_null() {
+            let why = match code {
+                -2 => "file not found or a DLL it needs is missing",
+                -3 => "not an OBS plugin",
+                -4 => "built for another OBS version",
+                -5 => "skipped by libobs",
+                _ => "failed to open",
+            };
+            log_line(&format!("obs-next: module {name}: {why} (code {code})"));
+            report.failed.push(name);
+            continue;
+        }
+        if init(module) {
+            ok += 1;
+            loaded.push(key);
+        } else {
+            log_line(&format!(
+                "obs-next: module {name}: its load function failed"
+            ));
+            report.failed.push(name);
+        }
+    }
+    log_line(&format!(
+        "obs-next: opened {ok} modules directly ({skipped} were already loaded)"
+    ));
 }
 
 /// Let DLLs that libobs and plugins load by name be found in OBS's folder
@@ -515,6 +727,7 @@ mod live {
     struct Api {
         data_from_json: unsafe extern "C" fn(*const c_char) -> P,
         data_release: unsafe extern "C" fn(P),
+        type_display_name: unsafe extern "C" fn(*const c_char) -> *const c_char,
         source_create: unsafe extern "C" fn(*const c_char, *const c_char, P, P) -> P,
         source_release: unsafe extern "C" fn(P),
         source_update: unsafe extern "C" fn(P, P),
@@ -649,6 +862,12 @@ mod live {
         data_string: unsafe extern "C" fn(P, Cs) -> Cs,
         data_obj: unsafe extern "C" fn(P, Cs) -> P,
         filter_add: unsafe extern "C" fn(P, P),
+        filter_set_order: unsafe extern "C" fn(P, P, i32),
+        media_play_pause: Option<unsafe extern "C" fn(P, bool)>,
+        media_restart: Option<unsafe extern "C" fn(P)>,
+        media_stop: Option<unsafe extern "C" fn(P)>,
+        media_next: Option<unsafe extern "C" fn(P)>,
+        media_previous: Option<unsafe extern "C" fn(P)>,
         filter_remove: unsafe extern "C" fn(P, P),
         set_enabled: unsafe extern "C" fn(P, bool),
     }
@@ -702,6 +921,12 @@ mod live {
                 data_string: sym(lib, "obs_data_get_string")?,
                 data_obj: sym(lib, "obs_data_get_obj")?,
                 filter_add: sym(lib, "obs_source_filter_add")?,
+                filter_set_order: sym(lib, "obs_source_filter_set_order")?,
+                media_play_pause: sym(lib, "obs_source_media_play_pause").ok(),
+                media_restart: sym(lib, "obs_source_media_restart").ok(),
+                media_stop: sym(lib, "obs_source_media_stop").ok(),
+                media_next: sym(lib, "obs_source_media_next").ok(),
+                media_previous: sym(lib, "obs_source_media_previous").ok(),
                 filter_remove: sym(lib, "obs_source_filter_remove")?,
                 set_enabled: sym(lib, "obs_source_set_enabled")?,
             })
@@ -715,6 +940,7 @@ mod live {
             let api = Self {
                 data_from_json: sym(&lib, "obs_data_create_from_json")?,
                 data_release: sym(&lib, "obs_data_release")?,
+                type_display_name: sym(&lib, "obs_source_get_display_name")?,
                 source_create: sym(&lib, "obs_source_create")?,
                 source_release: sym(&lib, "obs_source_release")?,
                 source_update: sym(&lib, "obs_source_update")?,
@@ -805,6 +1031,7 @@ mod live {
                 s.ring = None;
                 match gpu::Ring::new(device, w, h) {
                     Ok(r) => {
+                        log_line(&format!("obs-next: source {id} is {w}x{h}, sharing frames"));
                         s.ring_serial += 1;
                         emit(&HostEvent::Ring {
                             id,
@@ -925,7 +1152,7 @@ mod live {
             };
             let reset = || reset_av(dir, &cfg);
             let mut report = HostReport::default();
-            if let Err(e) = boot(&obs, &mut report, Some(&reset)) {
+            if let Err(e) = boot(&obs, dir, &mut report, Some(&reset)) {
                 return fatal(e);
             }
             let version = cstr((obs.version)());
@@ -995,12 +1222,30 @@ mod live {
                 let (Ok(t), Ok(n)) = (CString::new(type_id.clone()), CString::new(name)) else {
                     return;
                 };
+                // libobs still hands back a placeholder for unknown types,
+                // so check that a loaded plugin actually provides this one.
+                if (api.type_display_name)(t.as_ptr()).is_null() {
+                    log_line(&format!(
+                        "obs-next: create \"{type_id}\" (id {id}) -> FAILED (no plugin provides it)"
+                    ));
+                    emit(&HostEvent::SourceError {
+                        id,
+                        message: format!(
+                            "\"{type_id}\" isn't available: the OBS plugin that provides it didn't load"
+                        ),
+                    });
+                    return;
+                }
                 let data = settings_data(api, &settings);
                 let source =
                     (api.source_create)(t.as_ptr(), n.as_ptr(), data, std::ptr::null_mut());
                 if !data.is_null() {
                     (api.data_release)(data);
                 }
+                log_line(&format!(
+                    "obs-next: create \"{type_id}\" (id {id}) -> {}",
+                    if source.is_null() { "FAILED" } else { "ok" }
+                ));
                 if source.is_null() {
                     emit(&HostEvent::SourceError {
                         id,
@@ -1112,6 +1357,14 @@ mod live {
                 let (Ok(t), Ok(n)) = (CString::new(type_id.clone()), CString::new(name)) else {
                     return;
                 };
+                // A filter whose plugin didn't load would be an empty
+                // placeholder: leave it out and keep showing the source.
+                if (api.type_display_name)(t.as_ptr()).is_null() {
+                    log_line(&format!(
+                        "obs-next: filter \"{type_id}\" on source {id} skipped (no plugin provides it)"
+                    ));
+                    return;
+                }
                 let data = settings_data(api, &settings);
                 let f = (api.source_create)(t.as_ptr(), n.as_ptr(), data, std::ptr::null_mut());
                 if !data.is_null() {
@@ -1137,6 +1390,44 @@ mod live {
                     let (_, f) = s.filters.remove(pos);
                     (api.props.filter_remove)(s.source, f);
                     (api.source_release)(f);
+                }
+            }
+            HostCmd::MoveFilter { id, filter, up } => {
+                let Ok(mut map) = st.sources.lock() else {
+                    return;
+                };
+                let Some(s) = map.get_mut(&id) else { return };
+                if let Some(pos) = s.filters.iter().position(|(fid, _)| *fid == filter) {
+                    let to = if up {
+                        pos.checked_sub(1)
+                    } else {
+                        (pos + 1 < s.filters.len()).then_some(pos + 1)
+                    };
+                    if let Some(to) = to {
+                        let f = s.filters[pos].1;
+                        // OBS_ORDER_MOVE_UP = 0, OBS_ORDER_MOVE_DOWN = 1.
+                        (api.props.filter_set_order)(s.source, f, if up { 0 } else { 1 });
+                        s.filters.swap(pos, to);
+                    }
+                }
+            }
+            HostCmd::Media { id, action } => {
+                let source = st
+                    .sources
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&id).map(|s| s.source));
+                if let Some(src) = source {
+                    let p = &api.props;
+                    match action.as_str() {
+                        "play" => p.media_play_pause.map(|f| f(src, false)),
+                        "pause" => p.media_play_pause.map(|f| f(src, true)),
+                        "restart" => p.media_restart.map(|f| f(src)),
+                        "stop" => p.media_stop.map(|f| f(src)),
+                        "next" => p.media_next.map(|f| f(src)),
+                        "previous" => p.media_previous.map(|f| f(src)),
+                        _ => None,
+                    };
                 }
             }
             HostCmd::SetFilterEnabled {

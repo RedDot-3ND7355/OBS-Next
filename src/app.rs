@@ -12,6 +12,7 @@
 
 mod canvas_edit;
 mod floating;
+mod hotkeys;
 mod import;
 mod library;
 mod mixer;
@@ -124,6 +125,7 @@ pub(crate) enum SettingsPage {
     Video,
     Advanced,
     Plugins,
+    Hotkeys,
 }
 
 pub struct ObsNextApp {
@@ -184,6 +186,15 @@ pub struct ObsNextApp {
     floating: Vec<floating::FloatingPanel>,
     /// Floating window being drawn right now (None: the main window).
     rendering_float: Option<u64>,
+    /// Desktop rects of OBS Next's windows (snapping, cross-window drops).
+    window_rects: std::collections::HashMap<floating::WinId, egui::Rect>,
+    /// Per window: did the current press start on a tab bar, and has it
+    /// turned into a drag (to catch tabs dropped outside the window).
+    tab_press: std::collections::HashMap<floating::WinId, bool>,
+    tab_dragging: std::collections::HashMap<floating::WinId, bool>,
+    /// Window a dragged tab would drop into (this frame / last frame).
+    next_drop_target: Option<floating::WinId>,
+    drop_target: Option<floating::WinId>,
     /// Pop out / dock back requested from a tab's menu.
     tab_action: Option<(Panel, floating::TabAction)>,
     /// Canvas right-click menu: where it's open (screen position).
@@ -192,6 +203,12 @@ pub struct ObsNextApp {
     workspace_saved: String,
     /// Open Properties window (plugin sources).
     props_window: Option<properties::PropsWindow>,
+
+    /// Audio monitoring output (only while a channel is monitored).
+    monitor: Option<crate::core::audio::Monitor>,
+
+    // --- Global hotkeys ---
+    hotkeys: hotkeys::Hotkeys,
 
     // --- Remote control (obs-websocket v5) ---
     remote: remote::Remote,
@@ -306,10 +323,17 @@ impl ObsNextApp {
             props_window: None,
             floating: Vec::new(),
             rendering_float: None,
+            window_rects: Default::default(),
+            tab_press: Default::default(),
+            tab_dragging: Default::default(),
+            next_drop_target: None,
+            drop_target: None,
             tab_action: None,
             canvas_menu_at: None,
             next_float_id: 0,
             workspace_saved: String::new(),
+            hotkeys: hotkeys::Hotkeys::default(),
+            monitor: None,
             remote: remote::Remote::default(),
             plugin_host: PluginHost::default(),
             obs_dir_override: None,
@@ -629,6 +653,10 @@ impl ObsNextApp {
     fn sync_plugin_audio(&mut self) {
         use crate::core::audio::AudioDevice;
         let with_audio = crate::core::plugin_runtime::sources_with_audio();
+        // Plugin sources that exist (their channel and its volume are kept
+        // even before audio arrives, e.g. right after launch) and those that
+        // have sent audio (they get a channel).
+        let mut present: Vec<String> = Vec::new();
         let mut wanted: Vec<String> = Vec::new();
         for scene in self
             .compositor
@@ -636,11 +664,11 @@ impl ObsNextApp {
             .iter()
             .chain(self.compositor.groups.iter())
         {
-            for it in &scene.items {
-                if it.source.is_plugin()
-                    && with_audio.contains(&it.source.id)
-                    && !wanted.contains(&it.source.name)
-                {
+            for it in scene.items.iter().filter(|it| it.source.is_plugin()) {
+                if !present.contains(&it.source.name) {
+                    present.push(it.source.name.clone());
+                }
+                if with_audio.contains(&it.source.id) && !wanted.contains(&it.source.name) {
                     wanted.push(it.source.name.clone());
                 }
             }
@@ -648,7 +676,7 @@ impl ObsNextApp {
         let before = self.mixer.sources.len();
         self.mixer
             .sources
-            .retain(|a| !matches!(&a.device, AudioDevice::Plugin(n) if !wanted.contains(n)));
+            .retain(|a| !matches!(&a.device, AudioDevice::Plugin(n) if !present.contains(n)));
         let mut changed = before != self.mixer.sources.len();
         for name in wanted {
             let exists = self
@@ -664,6 +692,48 @@ impl ObsNextApp {
         }
         if changed {
             self.mixer_dirty = true;
+        }
+    }
+
+    /// Audio monitoring: run the headphones output only while some channel
+    /// is monitored, and keep its channel list current.
+    fn sync_monitoring(&mut self) {
+        use std::sync::atomic::Ordering;
+        let mut feeds = Vec::new();
+        for s in &self.mixer.sources {
+            s.feed.monitor.store(s.monitor, Ordering::Relaxed);
+            if s.monitor {
+                feeds.push(s.feed.clone());
+            }
+        }
+        if feeds.is_empty() {
+            self.monitor = None;
+            return;
+        }
+        let monitor = self
+            .monitor
+            .get_or_insert_with(crate::core::audio::Monitor::start);
+        monitor.set_feeds(feeds);
+    }
+
+    /// Program as a webcam ("OBS Virtual Camera" device, registered by
+    /// OBS Studio's installer).
+    pub(super) fn toggle_virtual_camera(&mut self) {
+        let want = !self.virtual_cam;
+        let result = match &self.engine {
+            Some(e) => e.set_virtual_camera(want),
+            None => Err("the GPU engine isn't running".into()),
+        };
+        match result {
+            Ok(()) => {
+                self.virtual_cam = want;
+                self.notify(if want {
+                    "Virtual camera started · pick \"OBS Virtual Camera\" in your app"
+                } else {
+                    "Virtual camera stopped"
+                });
+            }
+            Err(e) => self.notify(format!("Virtual camera: {e}")),
         }
     }
 
@@ -974,11 +1044,17 @@ impl eframe::App for ObsNextApp {
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.paint_window_background(ctx);
+        if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
+            self.window_rects.insert(floating::WinId::Main, r);
+        }
+        self.drop_target = self.next_drop_target.take();
         self.compositor.tick();
         self.track_transition();
         self.sync_plugin_sources();
         self.sync_plugin_audio();
         self.remote_tick(ctx);
+        self.hotkeys_tick(ctx);
+        self.sync_monitoring();
         self.autosave_scenes(false);
         self.publish_plan();
         self.handle_ended_sessions();
@@ -996,6 +1072,7 @@ impl eframe::App for ObsNextApp {
             View::Help => self.help_view(ctx),
         }
         self.show_toast(ctx);
+        self.paint_drop_target(ctx, floating::WinId::Main);
         self.floating_windows(ctx);
 
         // Closing: save everything now (autosave runs every couple of seconds).

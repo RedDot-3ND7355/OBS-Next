@@ -92,6 +92,17 @@ const REQUESTS: &[&str] = &[
     "GetInputVolume",
     "SetInputVolume",
     "GetSourceActive",
+    "GetSceneItemTransform",
+    "SetSceneItemTransform",
+    "GetSourceFilterList",
+    "SetSourceFilterEnabled",
+    "GetInputSettings",
+    "SetInputSettings",
+    "TriggerMediaInputAction",
+    "GetVirtualCamStatus",
+    "StartVirtualCam",
+    "StopVirtualCam",
+    "ToggleVirtualCam",
     "GetStreamStatus",
     "StartStream",
     "StopStream",
@@ -390,6 +401,65 @@ impl ObsNextApp {
             .position(|it| it.source.id == id)
             .map(|i| (scene, i))
             .ok_or_else(|| Reply::err(status::RESOURCE_NOT_FOUND, "No scene item with that id"))
+    }
+
+    fn sources_iter(&self) -> impl Iterator<Item = &crate::core::capture::CaptureSource> {
+        self.compositor
+            .scenes
+            .iter()
+            .chain(self.compositor.groups.iter())
+            .flat_map(|s| s.items.iter().map(|it| &it.source))
+    }
+
+    fn find_source_by_name(
+        &self,
+        d: &Value,
+    ) -> Result<&crate::core::capture::CaptureSource, Reply> {
+        let name = str_field(d, "sourceName")
+            .ok_or_else(|| Reply::err(status::MISSING_REQUEST_FIELD, "Missing sourceName"))?;
+        self.sources_iter()
+            .find(|s| s.name == name)
+            .ok_or_else(|| Reply::err(status::RESOURCE_NOT_FOUND, "No source with that name"))
+    }
+
+    fn find_source_by_name_mut(
+        &mut self,
+        d: &Value,
+    ) -> Result<&mut crate::core::capture::CaptureSource, Reply> {
+        let name = str_field(d, "sourceName")
+            .ok_or_else(|| Reply::err(status::MISSING_REQUEST_FIELD, "Missing sourceName"))?
+            .to_string();
+        self.compositor
+            .scenes
+            .iter_mut()
+            .chain(self.compositor.groups.iter_mut())
+            .flat_map(|s| s.items.iter_mut().map(|it| &mut it.source))
+            .find(|s| s.name == name)
+            .ok_or_else(|| Reply::err(status::RESOURCE_NOT_FOUND, "No source with that name"))
+    }
+
+    fn find_input(&self, d: &Value) -> Result<&crate::core::capture::CaptureSource, Reply> {
+        let name = str_field(d, "inputName")
+            .ok_or_else(|| Reply::err(status::MISSING_REQUEST_FIELD, "Missing inputName"))?;
+        self.sources_iter()
+            .find(|s| s.name == name)
+            .ok_or_else(|| Reply::err(status::RESOURCE_NOT_FOUND, "No input with that name"))
+    }
+
+    fn find_input_mut(
+        &mut self,
+        d: &Value,
+    ) -> Result<&mut crate::core::capture::CaptureSource, Reply> {
+        let name = str_field(d, "inputName")
+            .ok_or_else(|| Reply::err(status::MISSING_REQUEST_FIELD, "Missing inputName"))?
+            .to_string();
+        self.compositor
+            .scenes
+            .iter_mut()
+            .chain(self.compositor.groups.iter_mut())
+            .flat_map(|s| s.items.iter_mut().map(|it| &mut it.source))
+            .find(|s| s.name == name)
+            .ok_or_else(|| Reply::err(status::RESOURCE_NOT_FOUND, "No input with that name"))
     }
 
     fn find_audio(&self, d: &Value) -> Result<usize, Reply> {
@@ -744,7 +814,154 @@ impl ObsNextApp {
                 Reply::ok(json!({ "videoActive": active, "videoShowing": showing }))
             }
 
+            "GetSceneItemTransform" => {
+                let (si, ii) = tryr!(self.find_item(d));
+                let it = &self.compositor.scenes[si].items[ii];
+                let size = self
+                    .compositor
+                    .container_size(&it.source.kind)
+                    .or_else(|| it.source.last_frame.as_ref().map(|f| (f.width, f.height)));
+                let (w, h) = size.unwrap_or((0, 0));
+                let t = it
+                    .transform
+                    .unwrap_or_else(|| crate::core::transform::fit_transform(w.max(1), h.max(1)));
+                Reply::ok(json!({ "sceneItemTransform": transform_json(&t, w, h) }))
+            }
+            "SetSceneItemTransform" => {
+                let (si, ii) = tryr!(self.find_item(d));
+                let Some(v) = d.get("sceneItemTransform").filter(|v| v.is_object()) else {
+                    return Reply::err(status::MISSING_REQUEST_FIELD, "Missing sceneItemTransform");
+                };
+                let it = &self.compositor.scenes[si].items[ii];
+                let (w, h) = self
+                    .compositor
+                    .container_size(&it.source.kind)
+                    .or_else(|| it.source.last_frame.as_ref().map(|f| (f.width, f.height)))
+                    .unwrap_or((1, 1));
+                let mut t = it
+                    .transform
+                    .unwrap_or_else(|| crate::core::transform::fit_transform(w.max(1), h.max(1)));
+                apply_transform_json(&mut t, v);
+                self.compositor.scenes[si].items[ii].transform = Some(t);
+                Reply::done()
+            }
+            "GetSourceFilterList" => {
+                let src = tryr!(self.find_source_by_name(d));
+                let filters: Vec<Value> = src
+                    .obs_origin
+                    .as_ref()
+                    .map(|o| {
+                        o.filters
+                            .iter()
+                            .enumerate()
+                            .map(|(i, f)| {
+                                json!({
+                                    "filterName": f.name,
+                                    "filterKind": f.type_id,
+                                    "filterIndex": i,
+                                    "filterEnabled": f.enabled,
+                                    "filterSettings": f.settings,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Reply::ok(json!({ "filters": filters }))
+            }
+            "SetSourceFilterEnabled" => {
+                let on = tryr!(flag("filterEnabled"));
+                let fname = tryr!(str_field(d, "filterName").ok_or_else(|| Reply::err(
+                    status::MISSING_REQUEST_FIELD,
+                    "Missing filterName"
+                )));
+                let fname = fname.to_string();
+                let src = tryr!(self.find_source_by_name_mut(d));
+                let fid = src
+                    .obs_origin
+                    .as_ref()
+                    .and_then(|o| o.filters.iter().find(|f| f.name == fname))
+                    .map(|f| f.id);
+                match fid {
+                    Some(fid) => {
+                        src.set_filter_enabled(fid, on);
+                        Reply::done()
+                    }
+                    None => Reply::err(status::RESOURCE_NOT_FOUND, "No filter with that name"),
+                }
+            }
+            "GetInputSettings" => {
+                let src = tryr!(self.find_input(d));
+                Reply::ok(json!({
+                    "inputSettings": src.obs_origin.as_ref().map(|o| o.settings.clone()).unwrap_or_else(|| json!({})),
+                    "inputKind": input_kind(&src.kind),
+                }))
+            }
+            "SetInputSettings" => {
+                let Some(new) = d.get("inputSettings").filter(|v| v.is_object()).cloned() else {
+                    return Reply::err(
+                        status::MISSING_REQUEST_FIELD,
+                        "Missing inputSettings object",
+                    );
+                };
+                let overlay = d.get("overlay").and_then(|v| v.as_bool()).unwrap_or(true);
+                let src = tryr!(self.find_input_mut(d));
+                if !src.is_plugin() {
+                    return Reply::err(
+                        status::INVALID_RESOURCE_STATE,
+                        "This input has no OBS settings",
+                    );
+                }
+                let mut settings = if overlay {
+                    src.obs_origin
+                        .as_ref()
+                        .map(|o| o.settings.clone())
+                        .unwrap_or_else(|| json!({}))
+                } else {
+                    json!({})
+                };
+                if let (Some(dst), Some(add)) = (settings.as_object_mut(), new.as_object()) {
+                    for (k, v) in add {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                }
+                src.set_obs_settings(settings);
+                Reply::done()
+            }
+            "TriggerMediaInputAction" => {
+                let src = tryr!(self.find_input(d));
+                let action = match str_field(d, "mediaAction").unwrap_or("") {
+                    "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PLAY" => "play",
+                    "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PAUSE" => "pause",
+                    "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_STOP" => "stop",
+                    "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART" => "restart",
+                    "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_NEXT" => "next",
+                    "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PREVIOUS" => "previous",
+                    _ => {
+                        return Reply::err(
+                            status::INVALID_REQUEST_FIELD_TYPE,
+                            "Unknown mediaAction",
+                        )
+                    }
+                };
+                if !src.is_plugin() {
+                    return Reply::err(status::INVALID_RESOURCE_STATE, "Not a media input");
+                }
+                crate::core::plugin_runtime::media(src.id, action);
+                Reply::done()
+            }
+
             // ---- Outputs ----
+            "GetVirtualCamStatus" => Reply::ok(json!({ "outputActive": self.virtual_cam })),
+            "StartVirtualCam" if self.virtual_cam => {
+                Reply::err(status::OUTPUT_RUNNING, "Already running")
+            }
+            "StopVirtualCam" if !self.virtual_cam => {
+                Reply::err(status::OUTPUT_NOT_RUNNING, "Not running")
+            }
+            "StartVirtualCam" | "StopVirtualCam" | "ToggleVirtualCam" => {
+                self.toggle_virtual_camera();
+                Reply::ok(json!({ "outputActive": self.virtual_cam }))
+            }
             "GetStreamStatus" => Reply::ok(json!({
                 "outputActive": self.is_streaming(),
                 "outputReconnecting": false,
@@ -915,4 +1132,85 @@ fn local_ip() -> Option<String> {
     let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     s.connect("8.8.8.8:80").ok()?;
     Some(s.local_addr().ok()?.ip().to_string())
+}
+
+fn bounds_name(b: crate::core::transform::Bounds) -> &'static str {
+    use crate::core::transform::Bounds;
+    match b {
+        Bounds::None => "OBS_BOUNDS_NONE",
+        Bounds::Stretch => "OBS_BOUNDS_STRETCH",
+        Bounds::ScaleInner => "OBS_BOUNDS_SCALE_INNER",
+        Bounds::ScaleOuter => "OBS_BOUNDS_SCALE_OUTER",
+        Bounds::ScaleToWidth => "OBS_BOUNDS_SCALE_TO_WIDTH",
+        Bounds::ScaleToHeight => "OBS_BOUNDS_SCALE_TO_HEIGHT",
+        Bounds::MaxOnly => "OBS_BOUNDS_MAX_ONLY",
+    }
+}
+
+/// obs-websocket's `sceneItemTransform` object.
+fn transform_json(t: &crate::core::transform::Transform, w: u32, h: u32) -> Value {
+    let r = t.box_rect(w.max(1), h.max(1));
+    json!({
+        "positionX": t.pos[0], "positionY": t.pos[1], "rotation": t.rot,
+        "scaleX": t.scale[0], "scaleY": t.scale[1],
+        "width": r[2] - r[0], "height": r[3] - r[1],
+        "sourceWidth": w, "sourceHeight": h,
+        "alignment": t.align,
+        "boundsType": bounds_name(t.bounds_type),
+        "boundsAlignment": t.bounds_align,
+        "boundsWidth": t.bounds[0], "boundsHeight": t.bounds[1],
+        "cropLeft": t.crop[0], "cropTop": t.crop[1], "cropRight": t.crop[2], "cropBottom": t.crop[3],
+    })
+}
+
+/// Apply the fields present in a `sceneItemTransform` object.
+fn apply_transform_json(t: &mut crate::core::transform::Transform, v: &Value) {
+    use crate::core::transform::Bounds;
+    let f = |k: &str| v.get(k).and_then(|x| x.as_f64());
+    if let Some(x) = f("positionX") {
+        t.pos[0] = x as f32;
+    }
+    if let Some(x) = f("positionY") {
+        t.pos[1] = x as f32;
+    }
+    if let Some(x) = f("rotation") {
+        t.rot = x as f32;
+    }
+    if let Some(x) = f("scaleX") {
+        t.scale[0] = x as f32;
+    }
+    if let Some(x) = f("scaleY") {
+        t.scale[1] = x as f32;
+    }
+    if let Some(x) = f("alignment") {
+        t.align = x as u32;
+    }
+    if let Some(x) = f("boundsAlignment") {
+        t.bounds_align = x as u32;
+    }
+    if let Some(x) = f("boundsWidth") {
+        t.bounds[0] = x as f32;
+    }
+    if let Some(x) = f("boundsHeight") {
+        t.bounds[1] = x as f32;
+    }
+    for (k, key) in ["cropLeft", "cropTop", "cropRight", "cropBottom"]
+        .iter()
+        .enumerate()
+    {
+        if let Some(x) = f(key) {
+            t.crop[k] = x.max(0.0) as u32;
+        }
+    }
+    if let Some(b) = v.get("boundsType").and_then(|x| x.as_str()) {
+        t.bounds_type = match b {
+            "OBS_BOUNDS_STRETCH" => Bounds::Stretch,
+            "OBS_BOUNDS_SCALE_INNER" => Bounds::ScaleInner,
+            "OBS_BOUNDS_SCALE_OUTER" => Bounds::ScaleOuter,
+            "OBS_BOUNDS_SCALE_TO_WIDTH" => Bounds::ScaleToWidth,
+            "OBS_BOUNDS_SCALE_TO_HEIGHT" => Bounds::ScaleToHeight,
+            "OBS_BOUNDS_MAX_ONLY" => Bounds::MaxOnly,
+            _ => Bounds::None,
+        };
+    }
 }

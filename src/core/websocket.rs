@@ -565,9 +565,14 @@ fn read_message(r: &mut BufReader<TcpStream>, client: &Client) -> Result<Option<
                 if let Ok(mut s) = client.stream.lock() {
                     let _ = write_frame(&mut s, 0xA, &payload);
                 }
-                return Ok(None);
+                // Control frames may arrive between the fragments of a
+                // message: keep collecting it instead of dropping it.
+                if message.is_empty() {
+                    return Ok(None);
+                }
             }
-            0xA => return Ok(None),
+            0xA if message.is_empty() => return Ok(None),
+            0xA => {}
             0x0..=0x2 => {
                 message.extend_from_slice(&payload);
                 if fin {

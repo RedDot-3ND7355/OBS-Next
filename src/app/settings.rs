@@ -12,12 +12,13 @@ use egui::{
 };
 
 impl SettingsPage {
-    pub(crate) const ALL: [SettingsPage; 7] = [
+    pub(crate) const ALL: [SettingsPage; 8] = [
         SettingsPage::General,
         SettingsPage::Stream,
         SettingsPage::Output,
         SettingsPage::Audio,
         SettingsPage::Video,
+        SettingsPage::Hotkeys,
         SettingsPage::Advanced,
         SettingsPage::Plugins,
     ];
@@ -29,6 +30,7 @@ impl SettingsPage {
             SettingsPage::Output => "Output",
             SettingsPage::Audio => "Audio",
             SettingsPage::Video => "Video",
+            SettingsPage::Hotkeys => "Hotkeys",
             SettingsPage::Advanced => "Advanced",
             SettingsPage::Plugins => "Plugins",
         }
@@ -41,6 +43,7 @@ impl SettingsPage {
             SettingsPage::Output => Icon::Gear,
             SettingsPage::Audio => Icon::Waveform,
             SettingsPage::Video => Icon::Monitor,
+            SettingsPage::Hotkeys => Icon::Bell,
             SettingsPage::Advanced => Icon::Sliders,
             SettingsPage::Plugins => Icon::Layers,
         }
@@ -53,6 +56,7 @@ impl SettingsPage {
             SettingsPage::Output => "Configure where and how your stream is encoded and delivered.",
             SettingsPage::Audio => "Devices, sample rate and monitoring.",
             SettingsPage::Video => "Scene transitions and canvas.",
+            SettingsPage::Hotkeys => "Global shortcuts: stream, record, scenes, audio and sources.",
             SettingsPage::Advanced => "Remote control (WebSocket) and other advanced options.",
 
             SettingsPage::Plugins => "Manage native plugins and compatibility.",
@@ -118,6 +122,15 @@ impl ObsNextApp {
     }
 
     fn settings_sidebar(&mut self, ui: &mut Ui) {
+        // Logo + nav: 36 logo, 26 gap, 46+2 per item.
+        let nav_h = 36.0 + 26.0 + SettingsPage::ALL.len() as f32 * 48.0 + 8.0;
+        // Height the status card took last frame (it varies with fonts/DPI).
+        let card_id = egui::Id::new("settings_status_card_h");
+        let card_h: f32 = ui.ctx().data(|d| d.get_temp(card_id)).unwrap_or(280.0);
+        // Only show the status card when it fits under the nav; otherwise
+        // the nav would be drawn on top of it in short windows.
+        let show_card = ui.available_height() >= nav_h + card_h;
+
         // Status card + version pinned to the bottom (added first so the nav
         // gets the remaining space above it).
         egui::TopBottomPanel::bottom("settings_status")
@@ -130,8 +143,13 @@ impl ObsNextApp {
                 bottom: 0,
             }))
             .show_inside(ui, |ui| {
-                self.status_card(ui);
-                ui.add_space(14.0);
+                if show_card {
+                    let top = ui.cursor().top();
+                    self.status_card(ui);
+                    let h = ui.cursor().top() - top + 14.0 + 12.0 + 24.0;
+                    ui.ctx().data_mut(|d| d.insert_temp(card_id, h));
+                    ui.add_space(14.0);
+                }
                 let version = format!(
                     "OBS Next {} ({}-bit)",
                     env!("CARGO_PKG_VERSION"),
@@ -150,6 +168,14 @@ impl ObsNextApp {
                 ui.add_space(2.0);
             });
 
+        // Scroll instead of overlapping when the window is very short.
+        egui::ScrollArea::vertical()
+            .id_salt("settings_nav")
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.settings_nav(ui));
+    }
+
+    fn settings_nav(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             widgets::logo(ui, 36.0, BG);
             ui.add_space(4.0);
@@ -301,6 +327,7 @@ impl ObsNextApp {
             SettingsPage::Output => self.output_settings(ui),
             SettingsPage::General => self.general_settings(ui),
             SettingsPage::Plugins => self.plugins_settings(ui),
+            SettingsPage::Hotkeys => self.hotkeys_settings(ui),
             SettingsPage::Video => self.video_settings(ui),
             SettingsPage::Advanced => {
                 settings_card(ui, "Remote control", |ui| self.remote_settings_card(ui));
@@ -1049,6 +1076,17 @@ impl ObsNextApp {
                     .font(font(12.5))
                     .color(MUTED),
                 );
+                ui.add_space(6.0);
+                if ui
+                    .small_button("Open plugin log")
+                    .on_hover_text("libobs and plugin messages: the first place to look when a source stays empty")
+                    .clicked()
+                {
+                    let path = crate::core::plugin_host::log_path();
+                    let _ = std::process::Command::new("explorer")
+                        .arg(format!("/select,{}", path.display()))
+                        .spawn();
+                }
             });
             ui.add_space(16.0);
         }
@@ -1236,7 +1274,7 @@ fn boxed_icon(ui: &Ui, rect: Rect, icon: Icon, hovered: bool, active: bool) {
     icons::paint(p, rect.shrink(9.0), icon, fg);
 }
 
-fn settings_card(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+pub(super) fn settings_card(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(PANEL)
         .stroke(Stroke::new(1.0, BORDER))

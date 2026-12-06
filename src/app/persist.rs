@@ -33,6 +33,8 @@ struct SavedSettings {
     current_profile: Option<String>,
     #[serde(default)]
     current_collection: Option<String>,
+    #[serde(default)]
+    hotkeys: Option<Vec<super::hotkeys::Binding>>,
 }
 
 /// A profile: stream/recording outputs (services, keys, encoders).
@@ -49,6 +51,8 @@ struct SavedChannel {
     volume: f32,
     #[serde(default)]
     muted: bool,
+    #[serde(default)]
+    monitor: bool,
 }
 
 pub(super) fn settings_path() -> PathBuf {
@@ -84,6 +88,9 @@ impl ObsNextApp {
                     self.outputs_draft = self.outputs.clone();
                 }
                 self.obs_dir_override = saved.obs_dir.map(PathBuf::from);
+                if let Some(h) = saved.hotkeys.clone() {
+                    self.hotkeys.bindings = h;
+                }
                 if let Some(t) = saved.transition {
                     self.transition = t;
                 }
@@ -98,6 +105,7 @@ impl ObsNextApp {
                             let mut src = AudioSource::new(c.name, c.device, 0.0);
                             src.volume = c.volume.clamp(0.0, 1.0);
                             src.muted = c.muted;
+                            src.monitor = c.monitor;
                             src
                         })
                         .collect();
@@ -127,6 +135,7 @@ impl ObsNextApp {
             outputs: None,
             remote: Some(self.remote.settings.clone()),
             transition: Some(self.transition),
+            hotkeys: Some(self.hotkeys.bindings.clone()),
             obs_dir: self
                 .obs_dir_override
                 .as_ref()
@@ -309,6 +318,7 @@ impl ObsNextApp {
                         device: s.device.clone(),
                         volume: s.volume,
                         muted: s.muted,
+                        monitor: s.monitor,
                     })
                     .collect(),
             ),
@@ -399,6 +409,7 @@ impl ObsNextApp {
                     let mut src = AudioSource::new(c.name, c.device, 0.0);
                     src.volume = c.volume.clamp(0.0, 1.0);
                     src.muted = c.muted;
+                    src.monitor = c.monitor;
                     src
                 })
                 .collect();

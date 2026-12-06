@@ -303,6 +303,13 @@ impl ObsNextApp {
                     .unwrap_or_else(|| format!("Plugin · {type_id}"));
                 match item.source.error() {
                     Some(_) => format!("{label} · unavailable (hover for why)"),
+                    // On screen but nothing rendered yet (see the plugin log).
+                    None if item.source.active
+                        && item.source.is_showing()
+                        && item.source.last_frame.is_none() =>
+                    {
+                        format!("{label} · waiting for first frame")
+                    }
                     None => label,
                 }
             }

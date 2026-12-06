@@ -32,31 +32,14 @@ This launches the UI prototype built with egui + egui_dock. You can already dock
 
 ## Status
 
-UI shell + migration + multi-output foundation stage.
+Working today: GPU compositor with OBS-style transforms, nested scenes and
+groups, Studio Mode, multi-output streaming/recording (FFmpeg plus zero-copy
+hardware H.264), OBS scene-collection import, OBS plugin sources through the
+plugin host (properties, filters, audio), hotkeys, an obs-websocket v5
+compatible server, pop-out panels, profiles and collections.
 
-### Done
-- Mockup-matched redesign: navy/cyan design system, painted icon set, Segoe UI on Windows (see docs/DESIGN.md)
-- Studio view: scene cards with thumbnails, source rows (visibility/lock/reorder), vertical audio faders, control bar, studio mode (Preview | Program + Cut)
-- Settings → Output page: multi-stream outputs table with enable switches, encoder presets, inline editor, Save/Cancel
-- Preview-focused main window with dockable panels (Scenes, Sources, Audio Mixer, Controls, Multi-Output)
-- Native file picker for scene import
-- Named layouts (save/load under `layouts/`)
-- Multi-monitor layout persistence via full DockState serialization
-- Scene import with real source mapping, nested scene/group reporting, and unknown-type highlighting
-- Multi-output configuration (service selector, bitrate, independent encoder, Custom RTMP server/key, local recording path)
-
-### Next
-- Core modules (capture, compositing, encoding)
-- Real output status and pipeline
-- Profile import
-
-## Goals
-
-- [x] Project structure and design docs
-- [x] Basic UI shell with docking system
-- [x] Scene / profile import foundation
-- [x] Multi-output foundation
-- [ ] Core modules
+See **[docs/ROADMAP.md](docs/ROADMAP.md)** for the full list of what's done,
+what still needs testing, and what's planned.
 
 ## Documentation
 

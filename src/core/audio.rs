@@ -24,10 +24,26 @@ pub struct ChannelFeed {
     /// Post-fader gain (f32 bits): volume, or 0 when muted.
     pub gain: AtomicU32,
     pub capture: AtomicBool,
+    /// Audio monitoring: also keep samples for the headphones output.
+    pub monitor: AtomicBool,
+    pub monitor_ring: Mutex<VecDeque<f32>>,
 }
 
 impl ChannelFeed {
-    pub(crate) fn push(&self, frames: impl Iterator<Item = (f32, f32)>) {
+    pub(crate) fn push(&self, frames: impl Iterator<Item = (f32, f32)> + Clone) {
+        if self.monitor.load(Ordering::Relaxed) {
+            if let Ok(mut ring) = self.monitor_ring.lock() {
+                for (l, r) in frames.clone() {
+                    ring.push_back(l);
+                    ring.push_back(r);
+                }
+                let cap = (self.rate.load(Ordering::Relaxed).max(8_000) as usize) * 2;
+                if ring.len() > cap {
+                    let excess = ring.len() - cap;
+                    ring.drain(..excess);
+                }
+            }
+        }
         if !self.capture.load(Ordering::Relaxed) {
             return;
         }
@@ -334,6 +350,54 @@ mod backend {
     }
 
     /// (device, display name) for every input and loopback-capable output.
+    pub fn run_monitor(
+        feeds: &Arc<Mutex<Vec<Arc<ChannelFeed>>>>,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<(), String> {
+        let host = cpal::default_host();
+        let dev = host.default_output_device().ok_or("no output device")?;
+        let cfg = dev.default_output_config().map_err(|e| e.to_string())?;
+        let channels = cfg.channels() as usize;
+        let rate = cfg.sample_rate().0;
+        let format = cfg.sample_format();
+        let config: cpal::StreamConfig = cfg.into();
+        let err = |e| eprintln!("monitor output error: {e}");
+        let stream = match format {
+            SampleFormat::F32 => {
+                let feeds = feeds.clone();
+                dev.build_output_stream(
+                    &config,
+                    move |data: &mut [f32], _| fill_monitor(data, channels, rate, &feeds),
+                    err,
+                    None,
+                )
+            }
+            SampleFormat::I16 => {
+                let feeds = feeds.clone();
+                let mut tmp: Vec<f32> = Vec::new();
+                dev.build_output_stream(
+                    &config,
+                    move |data: &mut [i16], _| {
+                        tmp.resize(data.len(), 0.0);
+                        fill_monitor(&mut tmp, channels, rate, &feeds);
+                        for (d, s) in data.iter_mut().zip(&tmp) {
+                            *d = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+                        }
+                    },
+                    err,
+                    None,
+                )
+            }
+            other => return Err(format!("unsupported output format {other:?}")),
+        }
+        .map_err(|e| e.to_string())?;
+        stream.play().map_err(|e| e.to_string())?;
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Ok(())
+    }
+
     pub fn list_devices() -> Vec<AudioDevice> {
         let host = cpal::default_host();
         let mut out = Vec::new();
@@ -361,6 +425,13 @@ mod backend {
         Err("Audio metering is only implemented on Windows so far".into())
     }
 
+    pub fn run_monitor(
+        _feeds: &Arc<Mutex<Vec<Arc<ChannelFeed>>>>,
+        _stop: &Arc<AtomicBool>,
+    ) -> Result<(), String> {
+        Err("Audio monitoring is only implemented on Windows so far".into())
+    }
+
     pub fn list_devices() -> Vec<AudioDevice> {
         Vec::new()
     }
@@ -378,6 +449,8 @@ pub struct AudioSource {
     /// Linear gain, 0.0 ..= 1.0 (1.0 = 0 dB).
     pub volume: f32,
     pub muted: bool,
+    /// Heard on the monitoring output (headphones).
+    pub monitor: bool,
     meter: Option<MeterTap>,
     /// Samples for the encoder mix (shared with the device callback).
     pub feed: Arc<ChannelFeed>,
@@ -394,6 +467,7 @@ impl AudioSource {
             device,
             volume: db_to_lin(volume_db),
             muted: false,
+            monitor: false,
             meter: None,
             feed: Arc::new(ChannelFeed::default()),
             display_db: [f32::NEG_INFINITY; 2],
@@ -465,6 +539,79 @@ impl AudioSource {
 }
 
 #[derive(Debug, Default)]
+/// Audio monitoring: plays monitored channels on the default output device
+/// (post-fader). Dropping it stops the output stream.
+pub struct Monitor {
+    feeds: Arc<Mutex<Vec<Arc<ChannelFeed>>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Monitor {
+    pub fn start() -> Self {
+        let feeds: Arc<Mutex<Vec<Arc<ChannelFeed>>>> = Arc::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (f, s) = (feeds.clone(), stop.clone());
+        std::thread::Builder::new()
+            .name("audio-monitor".into())
+            .spawn(move || {
+                if let Err(e) = backend::run_monitor(&f, &s) {
+                    eprintln!("audio monitoring unavailable: {e}");
+                }
+            })
+            .ok();
+        Self { feeds, stop }
+    }
+
+    pub fn set_feeds(&self, feeds: Vec<Arc<ChannelFeed>>) {
+        if let Ok(mut f) = self.feeds.lock() {
+            *f = feeds;
+        }
+    }
+}
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Mix the monitored channels into an output buffer (`channels` per frame,
+/// `rate` Hz). Latency is kept under ~200 ms.
+fn fill_monitor(out: &mut [f32], channels: usize, rate: u32, feeds: &Mutex<Vec<Arc<ChannelFeed>>>) {
+    out.fill(0.0);
+    let channels = channels.max(1);
+    let frames = out.len() / channels;
+    let list = feeds.lock().map(|l| l.clone()).unwrap_or_default();
+    for f in list {
+        let gain = f32::from_bits(f.gain.load(Ordering::Relaxed));
+        let src_rate = f.rate.load(Ordering::Relaxed).max(8_000);
+        let Ok(mut ring) = f.monitor_ring.lock() else {
+            continue;
+        };
+        let max = (src_rate as usize / 5) * 2;
+        if ring.len() > max {
+            let excess = ring.len() - max;
+            ring.drain(..excess);
+        }
+        let avail = ring.len() / 2;
+        let step = src_rate as f32 / rate.max(1) as f32;
+        let mut pos = 0.0f32;
+        for i in 0..frames {
+            let k = pos as usize;
+            if k >= avail {
+                break;
+            }
+            out[i * channels] += ring[2 * k] * gain;
+            if channels > 1 {
+                out[i * channels + 1] += ring[2 * k + 1] * gain;
+            }
+            pos += step;
+        }
+        let used = (pos as usize).min(avail);
+        ring.drain(..used * 2);
+    }
+}
+
 pub struct AudioMixer {
     pub sources: Vec<AudioSource>,
 }

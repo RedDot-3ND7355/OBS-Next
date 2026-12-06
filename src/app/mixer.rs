@@ -192,6 +192,13 @@ fn channel_strip(
             src.muted = !src.muted;
             *changed = true;
         }
+        // Hear it in your headphones. Not for desktop audio (it would echo).
+        if !src.device.is_output()
+            && widgets::menu_check(ui, src.monitor, "Monitor (hear in headphones)").clicked()
+        {
+            src.monitor = !src.monitor;
+            *changed = true;
+        }
         if widgets::menu_item(ui, Some(Icon::Refresh), "Reset to 0 dB").clicked() {
             src.volume = 1.0;
             *changed = true;

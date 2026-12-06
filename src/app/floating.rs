@@ -11,7 +11,9 @@
 use super::*;
 use crate::ui::icons::Icon;
 use crate::ui::theme::*;
-use egui::{pos2, vec2, Align, Layout, Pos2, Rect, RichText, Sense, ViewportBuilder, ViewportId};
+use egui::{
+    pos2, vec2, Align, Layout, Pos2, Rect, RichText, Sense, Vec2, ViewportBuilder, ViewportId,
+};
 use egui_dock::SurfaceIndex;
 
 #[derive(Serialize, Deserialize)]
@@ -27,6 +29,9 @@ pub(crate) struct FloatingPanel {
     /// Windows rounded its corners (retried until the OS window exists).
     #[serde(skip, default)]
     rounded: bool,
+    /// Header drag in progress: (cursor, window position) when it started.
+    #[serde(skip, default)]
+    drag_from: Option<(Pos2, Pos2)>,
 }
 
 /// From a tab's right-click menu.
@@ -67,7 +72,8 @@ fn take_torn_off(
     origin: Pos2,
     pointer: Option<Pos2>,
     mouse_down: bool,
-) -> Vec<(Vec<Panel>, Rect)> {
+    os_cursor: Option<Pos2>,
+) -> Vec<Torn> {
     let mut out = Vec::new();
     if mouse_down {
         return out; // still being dragged: wait for the drop
@@ -89,9 +95,152 @@ fn take_torn_off(
             continue;
         }
         dock.remove_surface(surface);
-        out.push((tabs, rect.translate(origin.to_vec2())));
+        out.push(Torn {
+            tabs,
+            rect: rect.translate(origin.to_vec2()),
+            // egui loses the pointer outside the window; the OS doesn't.
+            drop: os_cursor.or(pointer.map(|p| origin + p.to_vec2())),
+        });
     }
     out
+}
+
+/// Tabs torn off a window: where they'd open, and where they were dropped
+/// (on the desktop) to dock them into another window instead.
+struct Torn {
+    tabs: Vec<Panel>,
+    rect: Rect,
+    drop: Option<Pos2>,
+}
+
+/// One of OBS Next's OS windows.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum WinId {
+    Main,
+    Float(u64),
+}
+
+/// Snap distance for windows, in points.
+const SNAP: f32 = 14.0;
+
+/// Snap a window at `pos` (size `size`) to the monitor's work area and to
+/// other windows' edges (side by side, or aligned).
+fn snap_window(pos: Pos2, size: Vec2, others: &[Rect], work: Option<Rect>) -> Pos2 {
+    let me = Rect::from_min_size(pos, size);
+    let mut best_x: Option<f32> = None;
+    let mut best_y: Option<f32> = None;
+    let mut try_x = |d: f32| {
+        if d.abs() < SNAP && best_x.map_or(true, |b: f32| d.abs() < b.abs()) {
+            best_x = Some(d);
+        }
+    };
+    if let Some(w) = work {
+        try_x(w.left() - me.left());
+        try_x(w.right() - me.right());
+    }
+    for o in others {
+        let overlap_y = me.top() < o.bottom() + SNAP && me.bottom() > o.top() - SNAP;
+        if overlap_y {
+            try_x(o.right() - me.left()); // to their right side
+            try_x(o.left() - me.right()); // to their left side
+            try_x(o.left() - me.left()); // aligned left edges
+            try_x(o.right() - me.right()); // aligned right edges
+        }
+    }
+    let mut try_y = |d: f32| {
+        if d.abs() < SNAP && best_y.map_or(true, |b: f32| d.abs() < b.abs()) {
+            best_y = Some(d);
+        }
+    };
+    if let Some(w) = work {
+        try_y(w.top() - me.top());
+        try_y(w.bottom() - me.bottom());
+    }
+    for o in others {
+        let overlap_x = me.left() < o.right() + SNAP && me.right() > o.left() - SNAP;
+        if overlap_x {
+            try_y(o.bottom() - me.top());
+            try_y(o.top() - me.bottom());
+            try_y(o.top() - me.top());
+            try_y(o.bottom() - me.bottom());
+        }
+    }
+    pos + vec2(best_x.unwrap_or(0.0), best_y.unwrap_or(0.0))
+}
+
+/// Mouse position and monitor work area on the desktop, in points.
+mod desktop {
+    use egui::{pos2, Pos2, Rect};
+
+    #[cfg(windows)]
+    mod ffi {
+        #[repr(C)]
+        #[derive(Default, Clone, Copy)]
+        pub struct Point {
+            pub x: i32,
+            pub y: i32,
+        }
+        #[repr(C)]
+        #[derive(Default, Clone, Copy)]
+        pub struct WinRect {
+            pub left: i32,
+            pub top: i32,
+            pub right: i32,
+            pub bottom: i32,
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        pub struct MonitorInfo {
+            pub size: u32,
+            pub monitor: WinRect,
+            pub work: WinRect,
+            pub flags: u32,
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            pub fn GetCursorPos(p: *mut Point) -> i32;
+            pub fn MonitorFromPoint(p: Point, flags: u32) -> isize;
+            pub fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
+        }
+    }
+
+    /// The OS cursor (stays right while the window moves under it).
+    pub fn cursor(ppp: f32) -> Option<Pos2> {
+        #[cfg(windows)]
+        unsafe {
+            let mut p = ffi::Point::default();
+            if ffi::GetCursorPos(&mut p) != 0 {
+                return Some(pos2(p.x as f32 / ppp, p.y as f32 / ppp));
+            }
+        }
+        let _ = ppp;
+        None
+    }
+
+    /// Work area (screen minus taskbar) of the monitor containing `at`.
+    pub fn work_area(at: Pos2, ppp: f32) -> Option<Rect> {
+        #[cfg(windows)]
+        unsafe {
+            let p = ffi::Point {
+                x: (at.x * ppp) as i32,
+                y: (at.y * ppp) as i32,
+            };
+            let monitor = ffi::MonitorFromPoint(p, 2); // MONITOR_DEFAULTTONEAREST
+            let mut info = ffi::MonitorInfo {
+                size: std::mem::size_of::<ffi::MonitorInfo>() as u32,
+                ..Default::default()
+            };
+            if monitor != 0 && ffi::GetMonitorInfoW(monitor, &mut info) != 0 {
+                let w = info.work;
+                return Some(Rect::from_min_max(
+                    pos2(w.left as f32 / ppp, w.top as f32 / ppp),
+                    pos2(w.right as f32 / ppp, w.bottom as f32 / ppp),
+                ));
+            }
+        }
+        let _ = (at, ppp);
+        None
+    }
 }
 
 impl ObsNextApp {
@@ -113,15 +262,187 @@ impl ObsNextApp {
             rect: [rect.min.x, rect.min.y - 36.0, size.x, size.y + 36.0],
             spawn: None,
             rounded: false,
+            drag_from: None,
         });
     }
 
     /// After the main dock is drawn: windows torn off it become OS windows.
     pub(super) fn adopt_torn_off(&mut self, dock: &mut DockState<Panel>, ctx: &Context) {
-        let (pointer, down) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.any_down()));
-        for (tabs, rect) in take_torn_off(dock, Self::viewport_origin(ctx), pointer, down) {
-            self.pop_out(tabs, rect);
+        if let Some((tab, at)) = self.tab_dropped_outside(ctx, dock, WinId::Main) {
+            self.place_torn(
+                Torn {
+                    tabs: vec![tab],
+                    rect: Rect::from_min_size(at, vec2(480.0, 360.0)),
+                    drop: Some(at),
+                },
+                WinId::Main,
+            );
         }
+        let (pointer, down) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.any_down()));
+        let cursor = desktop::cursor(ctx.pixels_per_point());
+        for torn in take_torn_off(dock, Self::viewport_origin(ctx), pointer, down, cursor) {
+            self.place_torn(torn, WinId::Main);
+        }
+        self.watch_tab_drag(ctx, WinId::Main);
+    }
+
+    /// A tab dragged out of this window and released outside it: take it out
+    /// of `dock` and return it with the desktop drop point. Works whether or
+    /// not egui_dock tore it off into a floating surface first.
+    fn tab_dropped_outside(
+        &mut self,
+        ctx: &Context,
+        dock: &mut DockState<Panel>,
+        me: WinId,
+    ) -> Option<(Panel, Pos2)> {
+        let (pressed, released, origin) = ctx.input(|i| {
+            (
+                i.pointer.any_pressed(),
+                i.pointer.any_released(),
+                i.pointer.press_origin(),
+            )
+        });
+        // Was the press on a tab bar? Checked at the press and again when the
+        // drag starts (egui_dock focuses the grabbed tab's leaf by then).
+        let on_tab_bar = |dock: &mut DockState<Panel>| {
+            origin
+                .zip(dock.find_active_focused().map(|(r, _)| r))
+                .is_some_and(|(p, body)| {
+                    let band = Rect::from_min_max(
+                        pos2(
+                            body.left() - 12.0,
+                            body.top() - theme::DOCK_TAB_BAR_HEIGHT - theme::DOCK_BODY_MARGIN - 8.0,
+                        ),
+                        pos2(body.right() + 12.0, body.top() + 4.0),
+                    );
+                    band.contains(p)
+                })
+        };
+        if pressed {
+            let hit = on_tab_bar(dock);
+            self.tab_press.insert(me, hit);
+            self.tab_dragging.insert(me, false);
+        }
+        if ctx.dragged_id().is_some() && self.tab_dragging.get(&me) != Some(&true) {
+            if self.tab_press.get(&me) != Some(&true) && on_tab_bar(dock) {
+                self.tab_press.insert(me, true);
+            }
+            if self.tab_press.get(&me) == Some(&true) {
+                self.tab_dragging.insert(me, true);
+            }
+        }
+        if !released {
+            return None;
+        }
+        let was_tab_drag =
+            self.tab_press.remove(&me) == Some(true) && self.tab_dragging.remove(&me) == Some(true);
+        if !was_tab_drag {
+            return None;
+        }
+        let at = desktop::cursor(ctx.pixels_per_point())?;
+        if self.drops_on_self(at, me) {
+            return None; // dropped inside: egui_dock handled it
+        }
+        let tab = dock.find_active_focused().map(|(_, t)| t.clone())?;
+        // Also removes a floating surface egui_dock may have made for it.
+        dock.retain_tabs(|t| *t != tab);
+        Some((tab, at))
+    }
+
+    /// Torn-off tabs: into the window they were dropped on, else a new window.
+    fn place_torn(&mut self, torn: Torn, from: WinId) {
+        match torn.drop.and_then(|p| self.window_at(p, from)) {
+            Some(target) => self.dock_into(target, torn.tabs),
+            None => self.pop_out(torn.tabs, torn.rect),
+        }
+    }
+
+    /// Would a drop at `at` land back in window `me`? Pop-outs float above
+    /// the main window, so over a pop-out the main window doesn't count.
+    fn drops_on_self(&self, at: Pos2, me: WinId) -> bool {
+        let inside = self.window_rects.get(&me).is_some_and(|r| r.contains(at));
+        let over_popout = matches!(self.window_at(at, me), Some(WinId::Float(_)));
+        inside && !(me == WinId::Main && over_popout)
+    }
+
+    /// Topmost OBS Next window under a desktop point (pop-outs over main).
+    fn window_at(&self, p: Pos2, except: WinId) -> Option<WinId> {
+        let hit =
+            |id: WinId| id != except && self.window_rects.get(&id).is_some_and(|r| r.contains(p));
+        self.floating
+            .iter()
+            .rev()
+            .map(|f| WinId::Float(f.id))
+            .find(|id| hit(*id))
+            .or_else(|| hit(WinId::Main).then_some(WinId::Main))
+    }
+
+    fn dock_into(&mut self, target: WinId, tabs: Vec<Panel>) {
+        let dock = match target {
+            WinId::Main => self.dock_state.as_mut(),
+            WinId::Float(id) => self
+                .floating
+                .iter_mut()
+                .find(|f| f.id == id)
+                .map(|f| &mut f.dock),
+        };
+        match dock {
+            Some(dock) => {
+                for t in tabs {
+                    if dock.find_tab(&t).is_none() {
+                        dock.push_to_focused_leaf(t);
+                    }
+                }
+            }
+            None => self.pop_out(
+                tabs,
+                Rect::from_min_size(pos2(120.0, 120.0), vec2(480.0, 360.0)),
+            ),
+        }
+    }
+
+    /// While a tab is dragged past this window's edge, light up the window
+    /// it would land in.
+    fn watch_tab_drag(&mut self, ctx: &Context, me: WinId) {
+        let down = ctx.input(|i| i.pointer.any_down());
+        if !down || ctx.dragged_id().is_none() || self.tab_press.get(&me) != Some(&true) {
+            return;
+        }
+        let Some(at) = desktop::cursor(ctx.pixels_per_point()) else {
+            return;
+        };
+        if self.drops_on_self(at, me) {
+            return;
+        }
+        if let Some(target) = self.window_at(at, me) {
+            self.next_drop_target = Some(target);
+        }
+    }
+
+    /// "Drop to add as a tab" highlight on the window under a dragged tab.
+    pub(super) fn paint_drop_target(&self, ctx: &Context, me: WinId) {
+        if self.drop_target != Some(me) {
+            return;
+        }
+        let rect = ctx.screen_rect().shrink(6.0);
+        let p = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("drop_target"),
+        ));
+        p.rect_filled(rect, 12.0, ACCENT.linear_multiply(0.12));
+        p.rect_stroke(
+            rect,
+            12.0,
+            egui::Stroke::new(2.0, ACCENT),
+            egui::StrokeKind::Inside,
+        );
+        p.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Drop to add as a tab",
+            font_sb(18.0),
+            TEXT,
+        );
     }
 
     /// Apply a tab menu action (after every dock has been drawn).
@@ -191,7 +512,7 @@ impl ObsNextApp {
     pub(super) fn floating_windows(&mut self, ctx: &Context) {
         let mut floats = std::mem::take(&mut self.floating);
         let mut docked: Vec<u64> = Vec::new();
-        let mut torn: Vec<(Vec<Panel>, Rect)> = Vec::new();
+        let mut torn: Vec<(Torn, WinId)> = Vec::new();
 
         for f in floats.iter_mut() {
             let titles: Vec<&'static str> =
@@ -212,6 +533,13 @@ impl ObsNextApp {
                 .with_transparent(true);
             let vid = ViewportId::from_hash_of(("obsnext-floating", f.id));
             let mut dock_now = false;
+            // Other windows to snap to.
+            let others: Vec<Rect> = self
+                .window_rects
+                .iter()
+                .filter(|(id, _)| **id != WinId::Float(f.id))
+                .map(|(_, r)| *r)
+                .collect();
 
             ctx.show_viewport_immediate(vid, builder, |vctx, _class| {
                 self.paint_window_background(vctx);
@@ -223,8 +551,24 @@ impl ObsNextApp {
                     .show(vctx, |ui| {
                         let bar = ui.max_rect();
                         let drag = ui.interact(bar, ui.id().with("drag"), Sense::click_and_drag());
+                        // Moved by hand (not the OS) so it can snap.
+                        let ppp = vctx.pixels_per_point();
+                        let outer = vctx.input(|i| i.viewport().outer_rect);
                         if drag.drag_started() {
-                            vctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                            f.drag_from = desktop::cursor(ppp).zip(outer.map(|r| r.min));
+                        }
+                        if drag.dragged() {
+                            if let (Some((c0, w0)), Some(c), Some(outer)) =
+                                (f.drag_from, desktop::cursor(ppp), outer)
+                            {
+                                let want = w0 + (c - c0);
+                                let work = desktop::work_area(c, ppp);
+                                let at = snap_window(want, outer.size(), &others, work);
+                                vctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(at));
+                            }
+                        }
+                        if drag.drag_stopped() {
+                            f.drag_from = None;
                         }
                         ui.allocate_ui_with_layout(
                             bar.size(),
@@ -287,18 +631,38 @@ impl ObsNextApp {
                 // Tabs torn off this window become windows too.
                 let (pointer, down) =
                     vctx.input(|i| (i.pointer.latest_pos(), i.pointer.any_down()));
-                torn.extend(take_torn_off(
-                    &mut f.dock,
-                    Self::viewport_origin(vctx),
-                    pointer,
-                    down,
-                ));
+                let me = WinId::Float(f.id);
+                if let Some((tab, at)) = self.tab_dropped_outside(vctx, &mut f.dock, me) {
+                    torn.push((
+                        Torn {
+                            tabs: vec![tab],
+                            rect: Rect::from_min_size(at, vec2(480.0, 360.0)),
+                            drop: Some(at),
+                        },
+                        me,
+                    ));
+                }
+                let cursor = desktop::cursor(vctx.pixels_per_point());
+                torn.extend(
+                    take_torn_off(
+                        &mut f.dock,
+                        Self::viewport_origin(vctx),
+                        pointer,
+                        down,
+                        cursor,
+                    )
+                    .into_iter()
+                    .map(|t| (t, me)),
+                );
+                self.watch_tab_drag(vctx, WinId::Float(f.id));
+                self.paint_drop_target(vctx, WinId::Float(f.id));
 
                 if vctx.input(|i| i.viewport().close_requested()) {
                     dock_now = true;
                 }
                 if let Some(r) = vctx.input(|i| i.viewport().outer_rect) {
                     f.rect = [r.min.x, r.min.y, r.width(), r.height()];
+                    self.window_rects.insert(WinId::Float(f.id), r);
                 }
             });
 
@@ -316,9 +680,13 @@ impl ObsNextApp {
             }
         }
         // Windows created meanwhile (pop_out) were pushed to self.floating already.
-        for (tabs, rect) in torn {
-            self.pop_out(tabs, rect);
+        for (t, from) in torn {
+            self.place_torn(t, from);
         }
+        // Forget windows that closed.
+        let alive: Vec<WinId> = self.floating.iter().map(|f| WinId::Float(f.id)).collect();
+        self.window_rects
+            .retain(|id, _| *id == WinId::Main || alive.contains(id));
         self.apply_tab_action();
     }
 

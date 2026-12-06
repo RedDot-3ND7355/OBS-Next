@@ -6,6 +6,7 @@ pub mod encode;
 pub mod engine;
 pub mod ffmpeg;
 pub mod gpu;
+pub mod hotkeys;
 #[cfg(windows)]
 pub mod mf_encoder;
 #[cfg(not(windows))]
@@ -17,6 +18,7 @@ pub mod output;
 pub mod plugin_host;
 pub mod plugin_runtime;
 pub mod transform;
+pub mod virtualcam;
 pub mod websocket;
 
 pub use audio::AudioMixer;

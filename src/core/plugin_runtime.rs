@@ -341,6 +341,36 @@ pub fn set_filter_enabled(id: u64, filter: u64, enabled: bool) {
     );
 }
 
+pub fn move_filter(id: u64, filter: u64, up: bool) {
+    let Ok(mut rt) = rt().lock() else { return };
+    if let Some(e) = rt.sources.get_mut(&id) {
+        if let Some(pos) = e.filters.iter().position(|f| f.id == filter) {
+            let to = if up {
+                pos.checked_sub(1)
+            } else {
+                (pos + 1 < e.filters.len()).then_some(pos + 1)
+            };
+            if let Some(to) = to {
+                e.filters.swap(pos, to);
+            }
+        }
+    }
+    send(&mut rt, &HostCmd::MoveFilter { id, filter, up });
+}
+
+/// Media sources: play/pause/restart/stop/next/previous.
+pub fn media(id: u64, action: &str) {
+    if let Ok(mut rt) = rt().lock() {
+        send(
+            &mut rt,
+            &HostCmd::Media {
+                id,
+                action: action.to_string(),
+            },
+        );
+    }
+}
+
 pub fn update_filter(id: u64, filter: u64, settings: serde_json::Value) {
     let Ok(mut rt) = rt().lock() else { return };
     if let Some(f) = rt
@@ -425,6 +455,8 @@ fn spawn(rt: &mut Runtime) {
     if let Some(port) = audio_port() {
         cmd.arg("--audio-port").arg(port.to_string());
     }
+    // libobs + plugin messages, like OBS Studio's own log.
+    cmd.arg("--log").arg(super::plugin_host::log_path());
     cmd.arg("--serve")
         .arg("--canvas")
         .arg(format!("{w}x{h}"))

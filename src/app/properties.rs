@@ -66,6 +66,7 @@ enum Change {
     AddFilter(String, String),
     RemoveFilter(u64),
     EnableFilter(u64, bool),
+    MoveFilter(u64, bool),
 }
 
 impl ObsNextApp {
@@ -207,7 +208,8 @@ impl ObsNextApp {
                             if filters.is_empty() {
                                 ui.label(RichText::new("No filters").color(MUTED));
                             }
-                            for f in &filters {
+                            let n_filters = filters.len();
+                            for (k, f) in filters.iter().enumerate() {
                                 ui.horizontal(|ui| {
                                     let mut on = f.enabled;
                                     if ui.checkbox(&mut on, "").on_hover_text("Enabled").changed() {
@@ -229,6 +231,23 @@ impl ObsNextApp {
                                             .clicked()
                                         {
                                             changes.push(Change::RemoveFilter(f.id));
+                                        }
+                                        // Order matters: filters run top to bottom.
+                                        if k + 1 < n_filters
+                                            && widgets::icon_button(
+                                                ui,
+                                                Icon::ArrowDown,
+                                                "Move down",
+                                            )
+                                            .clicked()
+                                        {
+                                            changes.push(Change::MoveFilter(f.id, false));
+                                        }
+                                        if k > 0
+                                            && widgets::icon_button(ui, Icon::ArrowUp, "Move up")
+                                                .clicked()
+                                        {
+                                            changes.push(Change::MoveFilter(f.id, true));
                                         }
                                     });
                                 });
@@ -370,6 +389,7 @@ impl ObsNextApp {
                         w.select(Some(fid));
                     }
                     Change::RemoveFilter(f) => source.remove_filter(f),
+                    Change::MoveFilter(f, up) => source.move_filter(f, up),
                     Change::EnableFilter(f, on) => source.set_filter_enabled(f, on),
                 }
             }

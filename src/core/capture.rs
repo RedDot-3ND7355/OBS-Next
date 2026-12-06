@@ -460,12 +460,36 @@ impl CaptureSource {
         }
     }
 
+    /// Move a filter one step earlier (`up`) or later in the chain.
+    pub fn move_filter(&mut self, filter: u64, up: bool) {
+        if let Some(o) = &mut self.obs_origin {
+            if let Some(pos) = o.filters.iter().position(|f| f.id == filter) {
+                let to = if up {
+                    pos.checked_sub(1)
+                } else {
+                    (pos + 1 < o.filters.len()).then_some(pos + 1)
+                };
+                if let Some(to) = to {
+                    o.filters.swap(pos, to);
+                }
+            }
+        }
+        if self.active && self.is_plugin() {
+            super::plugin_runtime::move_filter(self.id, filter, up);
+        }
+    }
+
     fn filter_mut(&mut self, filter: u64) -> Option<&mut ObsFilter> {
         self.obs_origin
             .as_mut()?
             .filters
             .iter_mut()
             .find(|f| f.id == filter)
+    }
+
+    /// Plugin source currently on screen (asked to render).
+    pub fn is_showing(&self) -> bool {
+        self.showing
     }
 
     pub fn is_plugin(&self) -> bool {

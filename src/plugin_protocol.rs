@@ -114,6 +114,17 @@ pub enum HostCmd {
         filter: u64,
         enabled: bool,
     },
+    /// Move a filter one step up (earlier) or down the chain.
+    MoveFilter {
+        id: u64,
+        filter: u64,
+        up: bool,
+    },
+    /// Media sources: "play_pause" / "play" / "pause" / "restart" / "stop" / "next" / "previous".
+    Media {
+        id: u64,
+        action: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
