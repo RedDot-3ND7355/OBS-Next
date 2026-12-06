@@ -8,6 +8,8 @@ pub struct SceneItem {
     pub locked: bool,
     /// Position/scale/crop on the canvas; `None` = fit to the canvas.
     pub transform: Option<super::transform::Transform>,
+    /// How it mixes with what's under it.
+    pub blend: super::gpu::BlendMode,
 }
 
 #[derive(Debug)]
@@ -32,7 +34,7 @@ impl Scene {
     pub fn canvas(&self) -> (u32, u32) {
         match self.size {
             Some([w, h]) => (w.max(1.0) as u32, h.max(1.0) as u32),
-            None => (super::gpu::CANVAS_W, super::gpu::CANVAS_H),
+            None => super::video::canvas(),
         }
     }
 
@@ -47,6 +49,7 @@ impl Scene {
             visible: true,
             locked: false,
             transform,
+            blend: Default::default(),
         });
     }
 
@@ -59,6 +62,7 @@ impl Scene {
                 visible: item.visible,
                 locked: item.locked,
                 transform: item.transform,
+                blend: item.blend,
             });
         }
         s
@@ -141,7 +145,7 @@ impl Compositor {
     pub fn container_size(&self, kind: &super::capture::CaptureKind) -> Option<(u32, u32)> {
         use super::capture::CaptureKind;
         match kind {
-            CaptureKind::Scene { .. } => Some((super::gpu::CANVAS_W, super::gpu::CANVAS_H)),
+            CaptureKind::Scene { .. } => Some(super::video::canvas()),
             CaptureKind::Group { name } => self
                 .groups
                 .iter()

@@ -23,7 +23,6 @@
 use super::audio_bus::{AudioBlock, AudioBus, SAMPLE_RATE};
 use super::capture::SharedTextures;
 use super::encode::EncoderMode;
-use super::gpu::{CANVAS_H, CANVAS_W};
 use super::mf_encoder::{self, HwVideo};
 use super::output::{Output, OutputSink};
 use std::io::{BufRead, BufReader, Write};
@@ -33,7 +32,15 @@ use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const FPS: u32 = 30;
+/// Frame rate as FFmpeg writes it ("30", "30000/1001").
+fn rate_arg() -> String {
+    let (n, d) = super::video::fps_frac();
+    if d == 1 {
+        n.to_string()
+    } else {
+        format!("{n}/{d}")
+    }
+}
 
 /// What a session belongs to, so Stop Streaming doesn't end a recording.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -128,7 +135,15 @@ impl EncodeManager {
     fn ensure_hw(&mut self) -> Option<Arc<HwVideo>> {
         if self.hw.is_none() && self.hw_error.is_none() {
             let created = match self.adapter_luid {
-                Some(luid) => HwVideo::new(luid, CANVAS_W, CANVAS_H, FPS),
+                Some(luid) => {
+                    let v = super::video::current();
+                    HwVideo::new(
+                        luid,
+                        (v.base_w, v.base_h),
+                        (v.out_w, v.out_h),
+                        (v.fps_num, v.fps_den),
+                    )
+                }
                 None => Err("GPU interop unavailable (not running on DX12)".into()),
             };
             match created {
@@ -140,6 +155,13 @@ impl EncodeManager {
             }
         }
         self.hw.clone()
+    }
+
+    /// Video settings changed: the hardware encoder's ring and converter
+    /// are made again (at the new sizes) by the next session.
+    pub fn reset_hw(&mut self) {
+        self.hw = None;
+        self.hw_error = None;
     }
 
     /// GPU readback is only needed while something is encoding.
@@ -269,10 +291,11 @@ impl EncodeManager {
                     i += 1;
                     continue;
                 };
-                let due = (started.elapsed().as_secs_f64() * FPS as f64) as u64 + 1;
+                let fps = super::video::fps();
+                let due = (started.elapsed().as_secs_f64() * fps) as u64 + 1;
                 // After a long stall (e.g. window hidden), skip ahead instead of
                 // flooding ffmpeg with duplicates.
-                if due > s.sent + (FPS as u64) * 2 {
+                if due > s.sent + (fps * 2.0).ceil() as u64 {
                     s.dropped += due - s.sent - 1;
                     s.sent = due - 1;
                 }
@@ -334,7 +357,7 @@ fn video_args(codec: &str, bitrate: u32) -> Vec<String> {
             format!("{}k", bitrate * 2),
             // Keyframe every 2 s (what Twitch / YouTube expect).
             "-g".into(),
-            (FPS * 2).to_string(),
+            ((super::video::fps() * 2.0).round() as u32).to_string(),
             // Hardware encoders take NV12 as-is; x264 wants planar 4:2:0
             // (a cheap plane shuffle, no colour math).
             "-pix_fmt".into(),
@@ -432,7 +455,7 @@ fn spawn_session(
                 .iter()
                 .map(|s| s.to_string()),
         );
-        args.extend([FPS.to_string(), "-i".into(), "-".into()]);
+        args.extend([rate_arg(), "-i".into(), "-".into()]);
     } else {
         // Video: NV12 frames (converted on the GPU) on stdin.
         args.extend(
@@ -449,9 +472,12 @@ fn spawn_session(
             .map(|s| s.to_string()),
         );
         args.extend([
-            format!("{CANVAS_W}x{CANVAS_H}"),
+            {
+                let (w, h) = super::video::output();
+                format!("{w}x{h}")
+            },
             "-framerate".into(),
-            FPS.to_string(),
+            rate_arg(),
             "-color_range".into(),
             "tv".into(),
             "-colorspace".into(),

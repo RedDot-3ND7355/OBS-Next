@@ -52,7 +52,7 @@ impl ObsNextApp {
     }
 
     fn program_canvas(&mut self, ui: &mut Ui, area: Rect) {
-        let rect = widgets::fit_aspect(area, 16.0 / 9.0);
+        let rect = widgets::fit_aspect(area, canvas_aspect());
         let name = self.scene_name(self.compositor.program_scene);
         self.paint_canvas(ui, rect, Canvas::Program, &name);
         self.edit_canvas(ui, rect);
@@ -86,7 +86,10 @@ impl ObsNextApp {
             p,
             pos2(rect.right() - 14.0, rect.bottom() - 14.0),
             Align2::RIGHT_BOTTOM,
-            "16:9 · 1080p60",
+            &{
+                let v = crate::core::video::current();
+                format!("{} · {}", aspect_label(v.base_w, v.base_h), v.label())
+            },
             TEXT,
             Color32::from_black_alpha(170),
             None,
@@ -148,8 +151,8 @@ impl ObsNextApp {
             pos2(area.right() - half_w, area.top() + label_h),
             vec2(half_w, area.height() - label_h),
         );
-        let left = widgets::fit_aspect(left_area, 16.0 / 9.0);
-        let right = widgets::fit_aspect(right_area, 16.0 / 9.0);
+        let left = widgets::fit_aspect(left_area, canvas_aspect());
+        let right = widgets::fit_aspect(right_area, canvas_aspect());
 
         let preview_name = self.scene_name(self.preview_scene);
         let program_name = self.scene_name(self.compositor.program_scene);
@@ -456,4 +459,30 @@ impl ObsNextApp {
             None => {}
         }
     }
+}
+
+/// "16:9", "9:16", "21:9", "4:3"… for a canvas size.
+fn aspect_label(w: u32, h: u32) -> String {
+    fn gcd(a: u32, b: u32) -> u32 {
+        if b == 0 {
+            a
+        } else {
+            gcd(b, a % b)
+        }
+    }
+    let g = gcd(w, h).max(1);
+    let (a, b) = (w / g, h / g);
+    match (a, b) {
+        // Ultrawide sizes reduce to odd ratios; show the familiar name.
+        (64, 27) | (43, 18) | (12, 5) => "21:9".into(),
+        (8, 5) => "16:10".into(),
+        _ if a > 50 || b > 50 => format!("{:.2}:1", w as f32 / h.max(1) as f32),
+        _ => format!("{a}:{b}"),
+    }
+}
+
+/// Width / height of the canvas (Settings → Video base resolution).
+fn canvas_aspect() -> f32 {
+    let (w, h) = crate::core::video::canvas_f();
+    w / h.max(1.0)
 }

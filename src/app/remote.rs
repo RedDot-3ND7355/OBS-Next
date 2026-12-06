@@ -65,6 +65,7 @@ struct Snapshot {
 const REQUESTS: &[&str] = &[
     "GetVersion",
     "GetStats",
+    "GetVideoSettings",
     "BroadcastCustomEvent",
     "GetHotkeyList",
     "GetProfileList",
@@ -504,7 +505,7 @@ impl ObsNextApp {
         }
         let stream_time = self.stream_started.map(|t| t.elapsed()).unwrap_or_default();
         let record_time = self.record_started.map(|t| t.elapsed()).unwrap_or_default();
-        let fps = crate::core::ffmpeg::FPS as u64;
+        let fps = crate::core::video::fps();
 
         match request {
             // ---- General ----
@@ -517,8 +518,19 @@ impl ObsNextApp {
                 "platform": std::env::consts::OS,
                 "platformDescription": "OBS Next",
             })),
+            "GetVideoSettings" => {
+                let v = crate::core::video::current();
+                Reply::ok(json!({
+                    "fpsNumerator": v.fps_num,
+                    "fpsDenominator": v.fps_den,
+                    "baseWidth": v.base_w,
+                    "baseHeight": v.base_h,
+                    "outputWidth": v.out_w,
+                    "outputHeight": v.out_h,
+                }))
+            }
             "GetStats" => {
-                let total = (stream_time.max(record_time).as_secs_f64() * fps as f64) as u64;
+                let total = (stream_time.max(record_time).as_secs_f64() * fps) as u64;
                 Reply::ok(json!({
                     "cpuUsage": 0.0,
                     "memoryUsage": 0.0,
@@ -970,7 +982,7 @@ impl ObsNextApp {
                 "outputCongestion": 0.0,
                 "outputBytes": 0,
                 "outputSkippedFrames": self.dropped_frames(),
-                "outputTotalFrames": (stream_time.as_secs_f64() * fps as f64) as u64,
+                "outputTotalFrames": (stream_time.as_secs_f64() * fps) as u64,
             })),
             "StartStream" if self.is_streaming() => {
                 Reply::err(status::OUTPUT_RUNNING, "Already streaming")

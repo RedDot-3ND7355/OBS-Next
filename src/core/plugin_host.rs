@@ -90,7 +90,10 @@ impl Default for PluginHost {
         // A list saved before the helper was rebuilt may be wrong (it decides
         // which plugins load): drop it, and the Plugins page rescans.
         let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-        let stale = match (helper_path().as_deref().and_then(modified), modified(&cache_path())) {
+        let stale = match (
+            helper_path().as_deref().and_then(modified),
+            modified(&cache_path()),
+        ) {
             (Some(helper), Some(cache)) => helper > cache,
             _ => false,
         };

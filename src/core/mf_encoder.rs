@@ -104,9 +104,13 @@ pub struct HwVideo {
     inner: Mutex<VideoInner>,
     /// What the compositor needs to copy the canvas into the ring.
     pub ring: Arc<SharedTextures>,
+    /// Encoded size (output resolution); the ring is canvas-sized and the
+    /// video processor scales between them.
     width: u32,
     height: u32,
-    fps: u32,
+    /// Frame rate as a fraction.
+    fps_num: u32,
+    fps_den: u32,
 }
 
 // D3D11 devices are free-threaded and the device is multithread-protected;
@@ -117,7 +121,17 @@ unsafe impl Sync for HwVideo {}
 impl HwVideo {
     /// Create on the same GPU as the compositor (`luid` from its D3D12 device),
     /// otherwise shared handles can't be opened.
-    pub fn new(luid: (u32, i32), width: u32, height: u32, fps: u32) -> Res<Self> {
+    /// `canvas`: ring size (what the compositor copies); `output`: encoded
+    /// size; `fps`: (numerator, denominator).
+    pub fn new(
+        luid: (u32, i32),
+        canvas: (u32, u32),
+        output: (u32, u32),
+        fps: (u32, u32),
+    ) -> Res<Self> {
+        let (in_w, in_h) = canvas;
+        let (width, height) = output;
+        let (fps_num, fps_den) = (fps.0.max(1), fps.1.max(1));
         static GENERATION: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(1 << 40);
         unsafe {
@@ -153,14 +167,14 @@ impl HwVideo {
             let vdev: ID3D11VideoDevice = device.cast().map_err(e)?;
             let vctx: ID3D11VideoContext = ctx.cast().map_err(e)?;
             let rate = DXGI_RATIONAL {
-                Numerator: fps,
-                Denominator: 1,
+                Numerator: fps_num,
+                Denominator: fps_den,
             };
             let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                 InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                 InputFrameRate: rate,
-                InputWidth: width,
-                InputHeight: height,
+                InputWidth: in_w,
+                InputHeight: in_h,
                 OutputFrameRate: rate,
                 OutputWidth: width,
                 OutputHeight: height,
@@ -183,8 +197,8 @@ impl HwVideo {
 
             // Canvas ring, shared with the compositor.
             let desc = D3D11_TEXTURE2D_DESC {
-                Width: width,
-                Height: height,
+                Width: in_w,
+                Height: in_h,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -242,13 +256,14 @@ impl HwVideo {
                 }),
                 ring: Arc::new(SharedTextures {
                     generation: GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                    width,
-                    height,
+                    width: in_w,
+                    height: in_h,
                     handles,
                 }),
                 width,
                 height,
-                fps,
+                fps_num,
+                fps_den,
             })
         }
     }
@@ -355,7 +370,7 @@ fn set_codec(api: &ICodecAPI, key: &GUID, value: VARIANT) {
     }
 }
 
-fn media_type(subtype: &GUID, w: u32, h: u32, fps: u32) -> Res<IMFMediaType> {
+fn media_type(subtype: &GUID, w: u32, h: u32, fps: (u32, u32)) -> Res<IMFMediaType> {
     unsafe {
         let t = MFCreateMediaType().map_err(e)?;
         t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
@@ -363,7 +378,7 @@ fn media_type(subtype: &GUID, w: u32, h: u32, fps: u32) -> Res<IMFMediaType> {
         t.SetGUID(&MF_MT_SUBTYPE, subtype).map_err(e)?;
         t.SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | h as u64)
             .map_err(e)?;
-        t.SetUINT64(&MF_MT_FRAME_RATE, ((fps as u64) << 32) | 1)
+        t.SetUINT64(&MF_MT_FRAME_RATE, ((fps.0 as u64) << 32) | fps.1 as u64)
             .map_err(e)?;
         t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)
             .map_err(e)?;
@@ -439,7 +454,8 @@ unsafe fn configure(act: &IMFActivate, hw: &HwVideo, bitrate_kbps: u32) -> Res<I
         .map_err(e)?;
 
     // Encoders want the output type first.
-    let out_type = media_type(&MFVideoFormat_H264, hw.width, hw.height, hw.fps)?;
+    let rate = (hw.fps_num, hw.fps_den);
+    let out_type = media_type(&MFVideoFormat_H264, hw.width, hw.height, rate)?;
     out_type
         .SetUINT32(&MF_MT_AVG_BITRATE, bitrate_kbps * 1000)
         .map_err(e)?;
@@ -447,7 +463,7 @@ unsafe fn configure(act: &IMFActivate, hw: &HwVideo, bitrate_kbps: u32) -> Res<I
         .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)
         .map_err(e)?;
     t.SetOutputType(0, &out_type, 0).map_err(e)?;
-    let in_type = media_type(&MFVideoFormat_NV12, hw.width, hw.height, hw.fps)?;
+    let in_type = media_type(&MFVideoFormat_NV12, hw.width, hw.height, rate)?;
     t.SetInputType(0, &in_type, 0).map_err(e)?;
 
     if let Ok(api) = t.cast::<ICodecAPI>() {
@@ -463,7 +479,8 @@ unsafe fn configure(act: &IMFActivate, hw: &HwVideo, bitrate_kbps: u32) -> Res<I
         );
         // Keyframe every 2 s (Twitch / YouTube requirement), no B-frames
         // (keeps decode order = display order for raw H.264 muxing).
-        set_codec(&api, &CODECAPI_AVEncMPVGOPSize, VARIANT::from(hw.fps * 2));
+        let gop = (2 * hw.fps_num).div_ceil(hw.fps_den).max(1);
+        set_codec(&api, &CODECAPI_AVEncMPVGOPSize, VARIANT::from(gop));
         set_codec(
             &api,
             &CODECAPI_AVEncMPVDefaultBPictureCount,
@@ -524,8 +541,10 @@ fn run_session(
         }
     };
 
-    let fps = hw.fps as i64;
-    let frame_duration = 10_000_000 / fps; // 100 ns units
+    // 100 ns units; times are computed from the index so 29.97 fps doesn't drift.
+    let (num, den) = (hw.fps_num as i64, hw.fps_den as i64);
+    let frame_duration = 10_000_000 * den / num;
+    let time_of = |index: i64| index * 10_000_000 * den / num;
     let mut frame_index: i64 = 0;
     let mut next_tex = 0usize;
     let mut on_first_input = Some(on_first_input);
@@ -552,9 +571,7 @@ fn run_session(
                                     .map_err(e)?;
                             let sample = MFCreateSample().map_err(e)?;
                             sample.AddBuffer(&buffer).map_err(e)?;
-                            sample
-                                .SetSampleTime(frame_index * frame_duration)
-                                .map_err(e)?;
+                            sample.SetSampleTime(time_of(frame_index)).map_err(e)?;
                             sample.SetSampleDuration(frame_duration).map_err(e)?;
                             transform.ProcessInput(0, &sample, 0).map_err(e)?;
                         }

@@ -1,8 +1,8 @@
 //! Scene item transforms, matching OBS Studio's model: position + alignment,
 //! scale (negative = flip), rotation, crop, and optional bounding boxes.
-//! Units are canvas pixels (1920×1080).
+//! Units are canvas pixels (Settings → Video base resolution).
 
-use super::gpu::{CANVAS_H, CANVAS_W};
+use super::video::canvas_f;
 use serde::{Deserialize, Serialize};
 
 /// Alignment bits (OBS_ALIGN_*); 0 = centered on both axes.
@@ -97,10 +97,7 @@ pub fn align_offset(align: u32, w: f32, h: f32) -> (f32, f32) {
 }
 
 fn to_clip(x: f32, y: f32) -> [f32; 2] {
-    [
-        x / CANVAS_W as f32 * 2.0 - 1.0,
-        1.0 - y / CANVAS_H as f32 * 2.0,
-    ]
+    [x / canvas_f().0 * 2.0 - 1.0, 1.0 - y / canvas_f().1 * 2.0]
 }
 
 impl Transform {
@@ -131,7 +128,8 @@ impl Transform {
         if from_w <= 0.0 || from_h <= 0.0 {
             return self;
         }
-        let (kx, ky) = (CANVAS_W as f32 / from_w, CANVAS_H as f32 / from_h);
+        let (cw, ch) = canvas_f();
+        let (kx, ky) = (cw / from_w, ch / from_h);
         self.pos = [self.pos[0] * kx, self.pos[1] * ky];
         self.scale = [self.scale[0] * kx, self.scale[1] * ky];
         self.bounds = [self.bounds[0] * kx, self.bounds[1] * ky];
@@ -277,7 +275,7 @@ impl Transform {
 
 /// The explicit transform equal to `fit` (to start editing a fitted item).
 pub fn fit_transform(src_w: u32, src_h: u32) -> Transform {
-    let (cw, ch) = (CANVAS_W as f32, CANVAS_H as f32);
+    let (cw, ch) = canvas_f();
     let s = (cw / src_w.max(1) as f32).min(ch / src_h.max(1) as f32);
     let (w, h) = (src_w as f32 * s, src_h as f32 * s);
     Transform {
@@ -298,7 +296,7 @@ pub fn fit_transform_cropped(src_w: u32, src_h: u32, crop: [u32; 4]) -> Transfor
 /// No transform: fit inside the canvas, centered (OBS Next's default for
 /// captures and cameras).
 pub fn fit(src_w: u32, src_h: u32) -> Placement {
-    let (cw, ch) = (CANVAS_W as f32, CANVAS_H as f32);
+    let (cw, ch) = canvas_f();
     let s = (cw / src_w.max(1) as f32).min(ch / src_h.max(1) as f32);
     let (w, h) = (src_w as f32 * s, src_h as f32 * s);
     let (x0, y0) = ((cw - w) / 2.0, (ch - h) / 2.0);

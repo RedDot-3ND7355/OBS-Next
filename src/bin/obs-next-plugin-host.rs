@@ -407,8 +407,47 @@ unsafe fn boot(
     Ok(())
 }
 
+/// `<name>.dll` inside `dir`, searched up to `depth` folders deep
+/// (64-bit folders first, so a 32-bit copy is never picked).
+fn find_named_dll(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
+    let want = format!("{name}.dll");
+    let direct = dir.join(&want);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if depth == 0 {
+        return None;
+    }
+    let mut subdirs: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .filter(|p| {
+            // Skip data (no binaries) and 32-bit folders.
+            let n = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            n != "data" && n != "32bit" && n != "locale" && n != "locales"
+        })
+        .collect();
+    subdirs.sort_by_key(|p| {
+        let n = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        // bin and 64bit first.
+        (n != "bin" && n != "64bit", n)
+    });
+    subdirs
+        .iter()
+        .find_map(|d| find_named_dll(d, name, depth - 1))
+}
+
 /// Open every plugin DLL that libobs hasn't loaded yet: OBS's built-in
-/// ones (`<OBS>/obs-plugins/64bit/<name>.dll` + `<OBS>/data/obs-plugins/<name>`)
+/// ones (OBS 33+: `<OBS>/core/<name>/`; older: `<OBS>/obs-plugins/64bit/<name>.dll`
+/// + `<OBS>/data/obs-plugins/<name>`)
 /// and user plugins (`<root>/<name>/bin/64bit/<name>.dll` + `<root>/<name>/data`).
 unsafe fn load_missing_modules(obs: &Obs, obs_dir: &Path, report: &mut HostReport) {
     let (Some(open), Some(init)) = (obs.open_module, obs.init_module) else {
@@ -433,6 +472,30 @@ unsafe fn load_missing_modules(obs: &Obs, obs_dir: &Path, report: &mut HostRepor
     // (name, dll, data dir)
     let mut candidates: Vec<(String, PathBuf, PathBuf)> = Vec::new();
     if let Some(root) = obs_dir.parent().and_then(|p| p.parent()) {
+        // OBS 33+: each built-in plugin has its own folder under <OBS>/core
+        // (core/<name>/... <name>.dll, data in core/<name>/data).
+        let core = root.join("core");
+        if let Ok(rd) = std::fs::read_dir(&core) {
+            let mut dirs: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort();
+            for dir in dirs {
+                let Some(name) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                    continue;
+                };
+                match find_named_dll(&dir, &name, 3) {
+                    Some(dll) => candidates.push((name, dll, dir.join("data"))),
+                    None => log_line(&format!(
+                        "obs-next: no {name}.dll found in {}",
+                        dir.display()
+                    )),
+                }
+            }
+        }
+        // Older layout (and plugins installers still drop here).
         let bin = root.join("obs-plugins").join("64bit");
         let data = root.join("data").join("obs-plugins");
         match std::fs::read_dir(&bin) {
@@ -514,6 +577,11 @@ unsafe fn load_missing_modules(obs: &Obs, obs_dir: &Path, report: &mut HostRepor
             if !is_plugin(b.as_ptr()) {
                 continue;
             }
+        }
+        // Let the plugin's own folder supply the DLLs it ships with
+        // (obs-browser's Chromium runtime sits next to it in OBS 33+).
+        if let Some(folder) = dll.parent() {
+            add_dll_dir(folder);
         }
         let mut module: *mut ObsModule = std::ptr::null_mut();
         let code = open(&mut module, b.as_ptr(), d.as_ptr());
@@ -757,6 +825,212 @@ mod live {
         props: PropsApi,
         add_audio_cb: unsafe extern "C" fn(P, AudioCb, P),
         remove_audio_cb: unsafe extern "C" fn(P, AudioCb, P),
+        // OBS transitions (optional: older libobs may lack some).
+        source_get_type: Option<unsafe extern "C" fn(P) -> i32>,
+        transition_set: Option<unsafe extern "C" fn(P, P)>,
+        transition_start: Option<unsafe extern "C" fn(P, i32, u32, P) -> bool>,
+        transition_set_size: Option<unsafe extern "C" fn(P, u32, u32)>,
+        signal_handler: Option<unsafe extern "C" fn(P) -> P>,
+        signal_connect: Option<unsafe extern "C" fn(P, Cs, SignalCb, P)>,
+        register_source: Option<unsafe extern "C" fn(*const SourceInfo, usize)>,
+        data_get_int: Option<unsafe extern "C" fn(P, Cs) -> i64>,
+        source_draw: Option<unsafe extern "C" fn(P, i32, i32, u32, u32, bool)>,
+        texture_open_nt: Option<unsafe extern "C" fn(u32) -> P>,
+        transition_time: Option<unsafe extern "C" fn(P) -> f32>,
+        transition_force_stop: Option<unsafe extern "C" fn(P)>,
+    }
+
+    type SignalCb = unsafe extern "C" fn(P, P);
+
+    /// The start of libobs's `struct obs_source_info`, up to `video_render`
+    /// (`obs_register_source_s` takes the size, so the rest stays zero).
+    #[repr(C)]
+    struct SourceInfo {
+        id: Cs,
+        kind: i32,
+        output_flags: u32,
+        get_name: Option<unsafe extern "C" fn(P) -> Cs>,
+        create: Option<unsafe extern "C" fn(P, P) -> P>,
+        destroy: Option<unsafe extern "C" fn(P)>,
+        get_width: Option<unsafe extern "C" fn(P) -> u32>,
+        get_height: Option<unsafe extern "C" fn(P) -> u32>,
+        get_defaults: Option<unsafe extern "C" fn(P)>,
+        get_properties: Option<unsafe extern "C" fn(P) -> P>,
+        update: Option<unsafe extern "C" fn(P, P)>,
+        activate: Option<unsafe extern "C" fn(P)>,
+        deactivate: Option<unsafe extern "C" fn(P)>,
+        show: Option<unsafe extern "C" fn(P)>,
+        hide: Option<unsafe extern "C" fn(P)>,
+        video_tick: Option<unsafe extern "C" fn(P, f32)>,
+        video_render: Option<unsafe extern "C" fn(P, P)>,
+    }
+
+    const OBS_SOURCE_TYPE_INPUT: i32 = 0;
+    const OBS_SOURCE_TYPE_TRANSITION: i32 = 2;
+    const OBS_SOURCE_VIDEO: u32 = 1;
+    const OBS_TRANSITION_MODE_AUTO: i32 = 0;
+    const FEED_TYPE: &[u8] = b"obs_next_scene_feed\0";
+
+    // ---- Scene feeds: what OBS transitions see as their two scenes -------
+    //
+    // A tiny source type that draws a texture OBS Next fills with the
+    // outgoing (slot 0) or incoming (slot 1) scene.
+
+    static FEED_TEX: [std::sync::atomic::AtomicPtr<c_void>; 2] = [
+        std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+        std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+    ];
+    static FEED_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static FEED_DRAW: OnceLock<unsafe extern "C" fn(P, i32, i32, u32, u32, bool)> = OnceLock::new();
+    static FEED_GET_INT: OnceLock<unsafe extern "C" fn(P, Cs) -> i64> = OnceLock::new();
+
+    unsafe extern "C" fn feed_name(_: P) -> Cs {
+        b"OBS Next scene\0".as_ptr() as Cs
+    }
+    unsafe extern "C" fn feed_create(settings: P, _source: P) -> P {
+        let slot = FEED_GET_INT
+            .get()
+            .map(|get| get(settings, b"slot\0".as_ptr() as Cs))
+            .unwrap_or(0)
+            .clamp(0, 1) as usize;
+        Box::into_raw(Box::new(slot)) as P
+    }
+    unsafe extern "C" fn feed_destroy(data: P) {
+        if !data.is_null() {
+            drop(Box::from_raw(data as *mut usize));
+        }
+    }
+    unsafe extern "C" fn feed_width(_: P) -> u32 {
+        (FEED_SIZE.load(std::sync::atomic::Ordering::Relaxed) >> 32) as u32
+    }
+    unsafe extern "C" fn feed_height(_: P) -> u32 {
+        FEED_SIZE.load(std::sync::atomic::Ordering::Relaxed) as u32
+    }
+    /// Called inside libobs's default effect: draw the slot's texture.
+    unsafe extern "C" fn feed_render(data: P, _effect: P) {
+        if data.is_null() {
+            return;
+        }
+        let slot = *(data as *const usize);
+        let tex = FEED_TEX[slot].load(std::sync::atomic::Ordering::Acquire);
+        if let (false, Some(draw)) = (tex.is_null(), FEED_DRAW.get()) {
+            draw(tex, 0, 0, 0, 0, false);
+        }
+    }
+
+    /// Register the feed source type (once, after plugins are loaded).
+    unsafe fn register_feed_type(api: &Api) {
+        let (Some(register), Some(draw), Some(get_int)) =
+            (api.register_source, api.source_draw, api.data_get_int)
+        else {
+            log_line("obs-next: OBS transitions unavailable (libobs lacks a needed function)");
+            return;
+        };
+        let _ = FEED_DRAW.set(draw);
+        let _ = FEED_GET_INT.set(get_int);
+        let info = SourceInfo {
+            id: FEED_TYPE.as_ptr() as Cs,
+            kind: OBS_SOURCE_TYPE_INPUT,
+            output_flags: OBS_SOURCE_VIDEO,
+            get_name: Some(feed_name),
+            create: Some(feed_create),
+            destroy: Some(feed_destroy),
+            get_width: Some(feed_width),
+            get_height: Some(feed_height),
+            get_defaults: None,
+            get_properties: None,
+            update: None,
+            activate: None,
+            deactivate: None,
+            show: None,
+            hide: None,
+            video_tick: None,
+            video_render: Some(feed_render),
+        };
+        register(&info, std::mem::size_of::<SourceInfo>());
+    }
+
+    /// The two feed sources and their textures (made with the first OBS
+    /// transition). OBS Next gets the textures' handles to fill them.
+    struct Feeds {
+        sources: [P; 2],
+        _textures: Vec<gpu::FeedTexture>,
+    }
+    unsafe impl Send for Feeds {}
+
+    unsafe fn ensure_feeds(st: &State) -> Option<[P; 2]> {
+        let api = &st.api;
+        let mut feeds = st.feeds.lock().ok()?;
+        if let Some(f) = feeds.as_ref() {
+            return Some(f.sources);
+        }
+        let open = api.texture_open_nt?;
+        let (w, h) = st.canvas;
+        (api.enter_graphics)();
+        let made: Result<Vec<gpu::FeedTexture>, String> = (|| {
+            let device = (api.device_obj)();
+            let mut out = Vec::new();
+            for slot in 0..2 {
+                let t = gpu::FeedTexture::new(device, w, h)?;
+                let tex = open(t.handle as u32);
+                if tex.is_null() {
+                    return Err("libobs couldn't open the scene feed texture".into());
+                }
+                FEED_TEX[slot].store(tex, std::sync::atomic::Ordering::Release);
+                out.push(t);
+            }
+            Ok(out)
+        })();
+        (api.leave_graphics)();
+        let textures = match made {
+            Ok(t) => t,
+            Err(e) => {
+                log_line(&format!("obs-next: OBS transitions unavailable: {e}"));
+                return None;
+            }
+        };
+        FEED_SIZE.store(
+            ((w as u64) << 32) | h as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let mut sources = [std::ptr::null_mut(); 2];
+        for (slot, out) in sources.iter_mut().enumerate() {
+            let data = settings_data(api, &serde_json::json!({ "slot": slot }));
+            let name = CString::new(format!("OBS Next scene feed {slot}")).unwrap_or_default();
+            *out = (api.source_create)(
+                FEED_TYPE.as_ptr() as Cs,
+                name.as_ptr(),
+                data,
+                std::ptr::null_mut(),
+            );
+            if !data.is_null() {
+                (api.data_release)(data);
+            }
+            if out.is_null() {
+                log_line("obs-next: couldn't create the scene feed sources");
+                return None;
+            }
+        }
+        emit(&HostEvent::TransitionFeeds {
+            width: w,
+            height: h,
+            handles: textures.iter().map(|t| t.handle).collect(),
+        });
+        log_line(&format!(
+            "obs-next: scene feeds ready for OBS transitions ({w}x{h})"
+        ));
+        *feeds = Some(Feeds {
+            sources,
+            _textures: textures,
+        });
+        Some(sources)
+    }
+
+    /// libobs signal: an OBS transition finished.
+    unsafe extern "C" fn on_transition_stop(data: P, _calldata: P) {
+        emit(&HostEvent::TransitionEnded {
+            id: data as usize as u64,
+        });
     }
 
     /// `struct audio_data` (planar float, as set by `obs_reset_audio`).
@@ -970,6 +1244,18 @@ mod live {
                 props: PropsApi::load(&lib)?,
                 add_audio_cb: sym(&lib, "obs_source_add_audio_capture_callback")?,
                 remove_audio_cb: sym(&lib, "obs_source_remove_audio_capture_callback")?,
+                source_get_type: sym(&lib, "obs_source_get_type").ok(),
+                transition_set: sym(&lib, "obs_transition_set").ok(),
+                transition_start: sym(&lib, "obs_transition_start").ok(),
+                transition_set_size: sym(&lib, "obs_transition_set_size").ok(),
+                signal_handler: sym(&lib, "obs_source_get_signal_handler").ok(),
+                signal_connect: sym(&lib, "signal_handler_connect").ok(),
+                register_source: sym(&lib, "obs_register_source_s").ok(),
+                data_get_int: sym(&lib, "obs_data_get_int").ok(),
+                source_draw: sym(&lib, "obs_source_draw").ok(),
+                texture_open_nt: sym(&lib, "gs_texture_open_nt_shared").ok(),
+                transition_time: sym(&lib, "obs_transition_get_time").ok(),
+                transition_force_stop: sym(&lib, "obs_transition_force_stop").ok(),
             };
             std::mem::forget(lib);
             Ok(api)
@@ -989,12 +1275,17 @@ mod live {
         pending: bool,
         /// OBS filters on this source, in chain order: (OBS Next id, filter).
         filters: Vec<(u64, P)>,
+        /// An OBS transition currently running (started by OBS Next).
+        transitioning: bool,
     }
     unsafe impl Send for Live {}
 
     struct State {
         api: Api,
         sources: Mutex<HashMap<u64, Live>>,
+        /// Canvas size libobs runs at (transitions render at it).
+        canvas: (u32, u32),
+        feeds: Mutex<Option<Feeds>>,
     }
 
     /// Runs on libobs's graphics thread once per frame.
@@ -1080,6 +1371,21 @@ mod live {
                     s.pending = true;
                 }
             }
+
+            // An OBS transition reached its end. libobs only stops it once its
+            // audio side finishes too, which needs OBS Studio's output mixing
+            // (not here), so stop it ourselves and tell OBS Next.
+            if s.transitioning {
+                if let Some(time) = api.transition_time {
+                    if time(s.source) >= 1.0 {
+                        s.transitioning = false;
+                        if let Some(stop) = api.transition_force_stop {
+                            stop(s.source);
+                        }
+                        emit(&HostEvent::TransitionEnded { id });
+                    }
+                }
+            }
         }
     }
 
@@ -1161,7 +1467,10 @@ mod live {
             let state: &'static State = Box::leak(Box::new(State {
                 api,
                 sources: Mutex::new(HashMap::new()),
+                canvas: (cfg.width.max(1), cfg.height.max(1)),
+                feeds: Mutex::new(None),
             }));
+            register_feed_type(&state.api);
             (state.api.add_draw)(draw, state as *const State as P);
             if let Some(port) = cfg.audio_port {
                 start_audio(port);
@@ -1253,6 +1562,28 @@ mod live {
                     });
                     return;
                 }
+                // OBS transitions: canvas-sized, fed OBS Next's two scenes,
+                // and they tell OBS Next when they're done.
+                if api.source_get_type.map(|f| f(source)) == Some(OBS_SOURCE_TYPE_TRANSITION) {
+                    if let Some(f) = api.transition_set_size {
+                        f(source, st.canvas.0, st.canvas.1);
+                    }
+                    if let (Some(feeds), Some(set)) = (ensure_feeds(st), api.transition_set) {
+                        set(source, feeds[0]);
+                    }
+                    if let (Some(handler), Some(connect)) = (api.signal_handler, api.signal_connect)
+                    {
+                        let h = handler(source);
+                        if !h.is_null() {
+                            connect(
+                                h,
+                                b"transition_stop\0".as_ptr() as Cs,
+                                on_transition_stop,
+                                id as usize as P,
+                            );
+                        }
+                    }
+                }
                 if showing {
                     set_showing(api, source, true);
                 }
@@ -1269,8 +1600,38 @@ mod live {
                             last: 0,
                             pending: false,
                             filters: Vec::new(),
+                            transitioning: false,
                         },
                     );
+                }
+            }
+            HostCmd::TransitionStart { id, duration_ms } => {
+                let source = st.sources.lock().ok().and_then(|mut m| {
+                    m.get_mut(&id).map(|s| {
+                        s.transitioning = true;
+                        s.source
+                    })
+                });
+                let feeds = st
+                    .feeds
+                    .lock()
+                    .ok()
+                    .and_then(|f| f.as_ref().map(|f| f.sources));
+                let started = match (source, feeds, api.transition_set, api.transition_start) {
+                    (Some(src), Some(feeds), Some(set), Some(start)) => {
+                        set(src, feeds[0]);
+                        start(src, OBS_TRANSITION_MODE_AUTO, duration_ms.max(1), feeds[1])
+                    }
+                    _ => false,
+                };
+                if !started {
+                    log_line(&format!("obs-next: transition {id} didn't start"));
+                    if let Ok(mut m) = st.sources.lock() {
+                        if let Some(s) = m.get_mut(&id) {
+                            s.transitioning = false;
+                        }
+                    }
+                    emit(&HostEvent::TransitionEnded { id });
                 }
             }
             HostCmd::Show { id, showing } => {
@@ -1661,7 +2022,7 @@ mod live {
             D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
         };
         use win61::Win32::Graphics::Dxgi::Common::{
-            DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_SAMPLE_DESC,
+            DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
         };
         use win61::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIResource1};
 
@@ -1788,6 +2149,54 @@ mod live {
             }
         }
 
+        /// A canvas-sized RGBA texture shared by NT handle: OBS Next copies a
+        /// scene into it, libobs draws it (OBS transitions' scene feeds).
+        pub struct FeedTexture {
+            _texture: ID3D11Texture2D,
+            pub handle: isize,
+        }
+
+        impl FeedTexture {
+            pub unsafe fn new(
+                device: *mut c_void,
+                width: u32,
+                height: u32,
+            ) -> Result<Self, String> {
+                let err = |e: win61::core::Error| e.to_string();
+                let device = ID3D11Device::from_raw_borrowed(&device)
+                    .ok_or("libobs isn't running on Direct3D 11")?;
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: width,
+                    Height: height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0
+                        | D3D11_RESOURCE_MISC_SHARED.0) as u32,
+                };
+                let mut tex = None;
+                device
+                    .CreateTexture2D(&desc, None, Some(&mut tex))
+                    .map_err(err)?;
+                let tex = tex.ok_or("CreateTexture2D returned nothing")?;
+                let res: IDXGIResource1 = tex.cast().map_err(err)?;
+                let handle = res
+                    .CreateSharedHandle(None, SHARED_ACCESS, PCWSTR::null())
+                    .map_err(err)?;
+                Ok(Self {
+                    _texture: tex,
+                    handle: handle.0 as isize,
+                })
+            }
+        }
+
         /// libobs's adapter index (DXGI enumeration order) for a LUID.
         pub fn adapter_index(low: u32, high: i32) -> Option<u32> {
             unsafe {
@@ -1828,6 +2237,14 @@ mod live {
         }
         pub fn adapter_index(_: u32, _: i32) -> Option<u32> {
             None
+        }
+        pub struct FeedTexture {
+            pub handle: isize,
+        }
+        impl FeedTexture {
+            pub unsafe fn new(_: *mut c_void, _: u32, _: u32) -> Result<Self, String> {
+                Err("OBS transitions need Windows (Direct3D 11) for now".into())
+            }
         }
     }
 }

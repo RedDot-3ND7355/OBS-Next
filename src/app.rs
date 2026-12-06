@@ -25,6 +25,7 @@ mod scenes;
 mod settings;
 mod sources;
 mod top_bar;
+mod video;
 
 use crate::core::plugin_host::PluginHost;
 use crate::core::{
@@ -44,6 +45,7 @@ use import::ImportState;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
@@ -90,6 +92,36 @@ pub(crate) enum TransitionKind {
     Cut,
     #[default]
     Fade,
+    /// An OBS transition (stinger, swipe, slide, luma wipe, plugins…) run in
+    /// the plugin host: see `ObsTransitionDef`.
+    Obs,
+}
+
+/// An OBS transition source: type, name and settings (from an imported
+/// collection), recreated in the plugin host.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub(crate) struct ObsTransitionDef {
+    pub type_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub settings: serde_json::Value,
+}
+
+/// The OBS transition source attached in the plugin host.
+pub(crate) struct ObsTransitionSource {
+    id: u64,
+    frame: Arc<Mutex<crate::core::capture::CapturedFrame>>,
+    def: ObsTransitionDef,
+}
+
+/// An OBS transition in progress.
+pub(crate) struct ObsTransitionRun {
+    /// The start command goes out one frame after the scenes are fed.
+    sent: bool,
+    /// The transition's frame counter at the start: only newer frames are
+    /// this transition's.
+    start_seq: u64,
+    started: Instant,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -111,7 +143,10 @@ impl TransitionSettings {
     pub fn duration(&self) -> Duration {
         match self.kind {
             TransitionKind::Cut => Duration::ZERO,
-            TransitionKind::Fade => Duration::from_millis(self.duration_ms as u64),
+            // OBS transitions fall back to a fade when they can't run.
+            TransitionKind::Fade | TransitionKind::Obs => {
+                Duration::from_millis(self.duration_ms as u64)
+            }
         }
     }
 }
@@ -154,6 +189,12 @@ pub struct ObsNextApp {
     studio_mode: bool,
     /// Scene transition used when Program changes (persisted).
     transition: TransitionSettings,
+    /// The OBS transition to use when `transition.kind` is `Obs`.
+    obs_transition: Option<ObsTransitionDef>,
+    obs_tr: Option<ObsTransitionSource>,
+    obs_tr_run: Option<ObsTransitionRun>,
+    /// Settings → Video edits not applied yet.
+    video_draft: Option<crate::core::video::VideoSettings>,
     /// Program scene last frame (by name: indexes shift when scenes move).
     last_program: Option<String>,
     /// Transition in progress: outgoing scene + start time.
@@ -303,6 +344,10 @@ impl ObsNextApp {
             selected_source: None,
             studio_mode: false,
             transition: TransitionSettings::default(),
+            video_draft: None,
+            obs_transition: None,
+            obs_tr: None,
+            obs_tr_run: None,
             last_program: None,
             transition_from: None,
             scenes_saved: String::new(),
@@ -452,22 +497,51 @@ impl ObsNextApp {
             }
             out
         };
-        let transition = self.transition_from.as_ref().and_then(|(name, start)| {
-            let idx = self
-                .compositor
-                .scenes
-                .iter()
-                .position(|s| &s.name == name)?;
-            Some(crate::core::gpu::TransitionPlan {
+        let from_idx = self
+            .transition_from
+            .as_ref()
+            .and_then(|(name, _)| self.compositor.scenes.iter().position(|s| &s.name == name));
+        // OBS transition: both scenes go to the plugin host, Program shows
+        // its frames (only those made since this transition started).
+        let obs_transition = match (&self.obs_tr_run, &self.obs_tr, from_idx) {
+            (Some(run), Some(t), Some(idx)) => {
+                crate::core::plugin_runtime::transition_feeds().map(|feeds| {
+                    let fresh = t
+                        .frame
+                        .lock()
+                        .map(|f| f.seq != run.start_seq && f.shared.is_some())
+                        .unwrap_or(false);
+                    crate::core::gpu::ObsTransitionPlan {
+                        from: items(Some(idx)),
+                        to: items(self.compositor.program_scene),
+                        feeds,
+                        output: fresh.then(|| PlanItem {
+                            id: t.id,
+                            frame: t.frame.clone(),
+                            transform: None,
+                            keep_alpha: false,
+                            fx: Default::default(),
+                            parents: Vec::new(),
+                            blend: Default::default(),
+                        }),
+                    }
+                })
+            }
+            _ => None,
+        };
+        let transition = match (&self.transition_from, from_idx, &obs_transition) {
+            (Some((_, start)), Some(idx), None) => Some(crate::core::gpu::TransitionPlan {
                 from: items(Some(idx)),
                 start: *start,
                 duration: self.transition.duration(),
-            })
-        });
+            }),
+            _ => None,
+        };
         engine.set_plan(RenderPlan {
             program: items(self.compositor.program_scene),
             preview: self.studio_mode.then(|| items(self.preview_scene)),
             transition,
+            obs_transition,
         });
         engine.set_audio_feeds(self.mixer.feeds());
     }
@@ -546,6 +620,7 @@ impl ObsNextApp {
                         _ => Default::default(),
                     },
                     parents: parents.clone(),
+                    blend: it.blend,
                 });
             }
         }
@@ -607,15 +682,103 @@ impl ObsNextApp {
         if current != self.last_program {
             let previous = std::mem::replace(&mut self.last_program, current.clone());
             if let (Some(prev), Some(_)) = (previous, &current) {
-                if self.transition.kind == TransitionKind::Fade && self.transition.duration_ms > 0 {
-                    self.transition_from = Some((prev, Instant::now()));
+                self.obs_tr_run = None;
+                match self.obs_transition_ready() {
+                    Some((id, start_seq)) => {
+                        // A late "finished" from an earlier run mustn't end this one.
+                        crate::core::plugin_runtime::take_transition_ended(id);
+                        crate::core::plugin_runtime::set_showing(id, true);
+                        self.obs_tr_run = Some(ObsTransitionRun {
+                            sent: false,
+                            start_seq,
+                            started: Instant::now(),
+                        });
+                        self.transition_from = Some((prev, Instant::now()));
+                    }
+                    None => {
+                        // Fade (also the fallback for an OBS transition that
+                        // can't run right now).
+                        let fades = matches!(
+                            self.transition.kind,
+                            TransitionKind::Fade | TransitionKind::Obs
+                        );
+                        if fades && self.transition.duration_ms > 0 {
+                            self.transition_from = Some((prev, Instant::now()));
+                        }
+                    }
                 }
             }
         }
-        if self.transition_from.as_ref().is_some_and(|(name, start)| {
+
+        if let (Some(run), Some(t)) = (self.obs_tr_run.as_mut(), self.obs_tr.as_ref()) {
+            // OBS transition: started one frame after the scenes were fed,
+            // over when the plugin host says so (or after a safety timeout).
+            if !run.sent && run.started.elapsed() >= Duration::from_millis(30) {
+                crate::core::plugin_runtime::start_transition(t.id, self.transition.duration_ms);
+                run.sent = true;
+            }
+            let ended = crate::core::plugin_runtime::take_transition_ended(t.id);
+            let limit = Duration::from_secs(30).max(self.transition.duration() * 3);
+            let back = self
+                .transition_from
+                .as_ref()
+                .is_some_and(|(name, _)| Some(name) == current.as_ref());
+            if ended || back || run.started.elapsed() > limit {
+                crate::core::plugin_runtime::set_showing(t.id, false);
+                self.obs_tr_run = None;
+                self.transition_from = None;
+            }
+        } else if self.transition_from.as_ref().is_some_and(|(name, start)| {
             start.elapsed() >= self.transition.duration() || Some(name) == current.as_ref()
         }) {
             self.transition_from = None;
+        }
+    }
+
+    /// The OBS transition, if it's the chosen one and can run now:
+    /// (its runtime id, its frame counter).
+    fn obs_transition_ready(&self) -> Option<(u64, u64)> {
+        if self.transition.kind != TransitionKind::Obs {
+            return None;
+        }
+        let t = self.obs_tr.as_ref()?;
+        crate::core::plugin_runtime::transition_feeds()?;
+        if crate::core::plugin_runtime::source_error(t.id).is_some() {
+            return None;
+        }
+        let seq = t.frame.lock().map(|f| f.seq).unwrap_or(0);
+        Some((t.id, seq))
+    }
+
+    /// Keep the chosen OBS transition attached in the plugin host (and only
+    /// that one).
+    fn sync_obs_transition(&mut self) {
+        let want = (self.transition.kind == TransitionKind::Obs)
+            .then(|| self.obs_transition.clone())
+            .flatten()
+            .filter(|_| self.obs_dir().is_some());
+        if want.as_ref() == self.obs_tr.as_ref().map(|t| &t.def) {
+            return;
+        }
+        if let Some(t) = self.obs_tr.take() {
+            crate::core::plugin_runtime::detach(t.id);
+        }
+        if self.obs_tr_run.take().is_some() {
+            self.transition_from = None;
+        }
+        if let Some(def) = want {
+            static NEXT_ID: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1 << 62);
+            let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let frame = crate::core::plugin_runtime::attach(
+                id,
+                &def.type_id,
+                &def.name,
+                def.settings.clone(),
+                false,
+                Vec::new(),
+            );
+            self.obs_tr = Some(ObsTransitionSource { id, frame, def });
         }
     }
 
@@ -671,6 +834,15 @@ impl ObsNextApp {
                 if with_audio.contains(&it.source.id) && !wanted.contains(&it.source.name) {
                     wanted.push(it.source.name.clone());
                 }
+            }
+        }
+        // The OBS transition's sound (stinger audio) has a channel too.
+        if let Some(t) = &self.obs_tr {
+            if !present.contains(&t.def.name) {
+                present.push(t.def.name.clone());
+            }
+            if with_audio.contains(&t.id) && !wanted.contains(&t.def.name) {
+                wanted.push(t.def.name.clone());
             }
         }
         let before = self.mixer.sources.len();
@@ -1049,6 +1221,7 @@ impl eframe::App for ObsNextApp {
         }
         self.drop_target = self.next_drop_target.take();
         self.compositor.tick();
+        self.sync_obs_transition();
         self.track_transition();
         self.sync_plugin_sources();
         self.sync_plugin_audio();

@@ -125,6 +125,13 @@ pub enum HostCmd {
         id: u64,
         action: String,
     },
+    /// Run an OBS transition source (created with `Create`) from the
+    /// "from" scene feed to the "to" feed. Fixed-length transitions (stinger)
+    /// ignore `duration_ms`.
+    TransitionStart {
+        id: u64,
+        duration_ms: u32,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +162,18 @@ pub enum HostEvent {
     SourceError {
         id: u64,
         message: String,
+    },
+    /// Textures OBS transitions read the two scenes from: OBS Next copies the
+    /// outgoing scene into `handles[0]` and the incoming one into `handles[1]`
+    /// (RGBA, canvas-sized, NT handles in the helper's process).
+    TransitionFeeds {
+        width: u32,
+        height: u32,
+        handles: Vec<isize>,
+    },
+    /// An OBS transition finished (or couldn't start).
+    TransitionEnded {
+        id: u64,
     },
     /// Settings UI description + current values (defaults filled in).
     Properties {

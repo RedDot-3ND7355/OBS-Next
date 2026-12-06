@@ -171,7 +171,57 @@ pub struct ProfileSettings {
     pub encoder: Option<String>,
     pub recording_path: Option<String>,
     pub base_resolution: Option<(u32, u32)>,
-    pub fps: Option<u32>,
+    /// Output (scaled) resolution.
+    pub output_resolution: Option<(u32, u32)>,
+    /// Frame rate as (numerator, denominator).
+    pub fps: Option<(u32, u32)>,
+    /// Frontend hotkeys (`[Hotkeys]`): OBS action id (`OBSBasic.StartStreaming`…)
+    /// → its bindings (`[{"key": "OBS_KEY_F9", "shift": true}, …]`).
+    pub hotkeys: Vec<(String, Vec<serde_json::Value>)>,
+    /// Profile settings OBS Next can't use yet, for the import report.
+    pub not_imported: Vec<String>,
+}
+
+impl ProfileSettings {
+    /// The profile's Settings → Video, if it has a canvas size.
+    pub fn video(&self) -> Option<super::video::VideoSettings> {
+        let (base_w, base_h) = self.base_resolution?;
+        let (out_w, out_h) = self.output_resolution.unwrap_or((base_w, base_h));
+        let (fps_num, fps_den) = self.fps.unwrap_or((30, 1));
+        Some(
+            super::video::VideoSettings {
+                base_w,
+                base_h,
+                out_w,
+                out_h,
+                fps_num,
+                fps_den,
+            }
+            .sanitized(),
+        )
+    }
+}
+
+/// OBS's frame rate settings: FPSType 0 = common value ("29.97"),
+/// 1 = whole number, 2 = fraction.
+fn read_fps(ini: &HashMap<String, HashMap<String, String>>) -> Option<(u32, u32)> {
+    let num = |k: &str| ini_get(ini, "Video", k).and_then(|v| v.trim().parse::<u32>().ok());
+    match ini_get(ini, "Video", "FPSType").unwrap_or("0").trim() {
+        "1" => num("FPSInt").map(|n| (n, 1)),
+        "2" => num("FPSNum")
+            .zip(num("FPSDen"))
+            .filter(|(n, d)| *n > 0 && *d > 0),
+        _ => {
+            let common = ini_get(ini, "Video", "FPSCommon").unwrap_or("30").trim();
+            Some(match common {
+                "23.976" => (24000, 1001),
+                "29.97" => (30000, 1001),
+                "59.94" => (60000, 1001),
+                "119.88" => (120000, 1001),
+                other => (other.parse::<f64>().ok()?.round() as u32, 1),
+            })
+        }
+    }
 }
 
 fn map_encoder(obs_id: &str) -> String {
@@ -237,6 +287,67 @@ pub fn read_profile(entry: &ProfileEntry) -> ProfileSettings {
     let cx = ini_get(&ini, "Video", "BaseCX").and_then(|v| v.parse().ok());
     let cy = ini_get(&ini, "Video", "BaseCY").and_then(|v| v.parse().ok());
     p.base_resolution = cx.zip(cy);
-    p.fps = ini_get(&ini, "Video", "FPSCommon").and_then(|v| v.parse().ok());
+    let ox = ini_get(&ini, "Video", "OutputCX").and_then(|v| v.parse().ok());
+    let oy = ini_get(&ini, "Video", "OutputCY").and_then(|v| v.parse().ok());
+    p.output_resolution = ox.zip(oy);
+    p.fps = read_fps(&ini);
+
+    if let Some(section) = ini.get("Hotkeys") {
+        let mut keys: Vec<&String> = section.keys().collect();
+        keys.sort();
+        for key in keys {
+            let bindings = parse_bindings(&section[key]);
+            if !bindings.is_empty() {
+                p.hotkeys.push((key.clone(), bindings));
+            }
+        }
+    }
+
+    // Settings OBS Next doesn't have yet (reported, not silently dropped).
+    let rec_format = if advanced {
+        ini_get(&ini, "AdvOut", "RecFormat2").or_else(|| ini_get(&ini, "AdvOut", "RecFormat"))
+    } else {
+        ini_get(&ini, "SimpleOutput", "RecFormat2")
+            .or_else(|| ini_get(&ini, "SimpleOutput", "RecFormat"))
+    };
+    if let Some(f) = rec_format.filter(|f| !f.eq_ignore_ascii_case("mkv")) {
+        p.not_imported.push(format!(
+            "Recording format \"{f}\" (OBS Next records MKV for now)"
+        ));
+    }
+    if let Some(rate) = ini_get(&ini, "Audio", "SampleRate").filter(|r| *r != "48000") {
+        p.not_imported.push(format!(
+            "Audio sample rate {rate} Hz (OBS Next runs at 48000 Hz)"
+        ));
+    }
+    if ini_get(&ini, "Output", "DelayEnable") == Some("true") {
+        p.not_imported.push("Stream delay".into());
+    }
+    if ini_get(&ini, "Output", "Reconnect") == Some("false") {
+        p.not_imported.push("\"Don't reconnect\" setting".into());
+    }
     p
+}
+
+/// Bindings from a `[Hotkeys]` value: `{"bindings": [...]}` as JSON, which
+/// OBS may store with escaped newlines and quotes.
+fn parse_bindings(raw: &str) -> Vec<serde_json::Value> {
+    let parse = |t: &str| serde_json::from_str::<serde_json::Value>(t).ok();
+    let value = parse(raw).or_else(|| parse(&raw.replace("\\n", "\n").replace("\\\"", "\"")));
+    value
+        .as_ref()
+        .and_then(|v| v.get("bindings"))
+        .and_then(|b| b.as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Whether OBS Studio was in Studio Mode when it last closed
+/// (`[BasicWindow] PreviewProgramMode` in user.ini, or global.ini before OBS 31).
+pub fn studio_mode() -> Option<bool> {
+    let dir = obs_config_dir()?;
+    ["user.ini", "global.ini"].iter().find_map(|f| {
+        let ini = read_ini(&dir.join(f));
+        ini_get(&ini, "BasicWindow", "PreviewProgramMode").map(|v| v.eq_ignore_ascii_case("true"))
+    })
 }

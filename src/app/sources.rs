@@ -497,6 +497,7 @@ impl ObsNextApp {
                 let copy = scene.items[j].source.duplicate(name);
                 let visible = scene.items[j].visible;
                 let transform = scene.items[j].transform;
+                let blend = scene.items[j].blend;
                 scene.items.insert(
                     j + 1,
                     crate::core::composite::SceneItem {
@@ -504,6 +505,7 @@ impl ObsNextApp {
                         visible,
                         locked: false,
                         transform,
+                        blend,
                     },
                 );
                 self.selected_source = Some(j + 1);

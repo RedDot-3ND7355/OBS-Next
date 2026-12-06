@@ -27,6 +27,9 @@ struct SavedSettings {
     remote: Option<super::remote::RemoteSettings>,
     #[serde(default)]
     transition: Option<super::TransitionSettings>,
+    /// The OBS transition (stinger, swipe…) used when the kind is `Obs`.
+    #[serde(default)]
+    obs_transition: Option<super::ObsTransitionDef>,
     /// Active profile (profiles/<name>.json) and scene collection
     /// (collections/<name>.json).
     #[serde(default)]
@@ -37,10 +40,13 @@ struct SavedSettings {
     hotkeys: Option<Vec<super::hotkeys::Binding>>,
 }
 
-/// A profile: stream/recording outputs (services, keys, encoders).
+/// A profile: stream/recording outputs (services, keys, encoders) and
+/// video settings (resolution, frame rate), like OBS Studio's profiles.
 #[derive(Serialize, Deserialize)]
 pub(super) struct SavedProfile {
     pub outputs: Vec<Output>,
+    #[serde(default)]
+    pub video: Option<crate::core::video::VideoSettings>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -94,6 +100,12 @@ impl ObsNextApp {
                 if let Some(t) = saved.transition {
                     self.transition = t;
                 }
+                self.obs_transition = saved.obs_transition.clone();
+                if self.transition.kind == super::TransitionKind::Obs
+                    && self.obs_transition.is_none()
+                {
+                    self.transition.kind = super::TransitionKind::Fade;
+                }
                 if let Some(remote) = saved.remote {
                     self.remote.settings = remote;
                 }
@@ -135,6 +147,7 @@ impl ObsNextApp {
             outputs: None,
             remote: Some(self.remote.settings.clone()),
             transition: Some(self.transition),
+            obs_transition: self.obs_transition.clone(),
             hotkeys: Some(self.hotkeys.bindings.clone()),
             obs_dir: self
                 .obs_dir_override
@@ -181,6 +194,10 @@ struct SavedScenes {
     program: Option<String>,
     #[serde(default)]
     preview: Option<String>,
+    /// Canvas size the layout was saved on (older files: 1920×1080). Scenes
+    /// are rescaled when loaded onto a different canvas.
+    #[serde(default)]
+    canvas: Option<[u32; 2]>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -205,6 +222,7 @@ fn scene_to_saved(s: &Scene) -> SavedScene {
                 visible: it.visible,
                 locked: it.locked,
                 transform: it.transform,
+                blend: it.blend,
                 obs: it.source.obs_origin.as_ref().map(|o| SavedObs {
                     type_id: o.type_id.clone(),
                     settings: o.settings.clone(),
@@ -257,6 +275,7 @@ fn saved_to_scene(scene: &SavedScene) -> Scene {
             last.visible = it.visible;
             last.locked = it.locked;
             last.transform = it.transform;
+            last.blend = it.blend;
         }
     }
     s
@@ -271,8 +290,14 @@ struct SavedItem {
     locked: bool,
     #[serde(default)]
     transform: Option<crate::core::transform::Transform>,
+    #[serde(default, skip_serializing_if = "is_normal")]
+    blend: crate::core::gpu::BlendMode,
     #[serde(default)]
     obs: Option<SavedObs>,
+}
+
+fn is_normal(b: &crate::core::gpu::BlendMode) -> bool {
+    *b == crate::core::gpu::BlendMode::Normal
 }
 
 #[derive(Serialize, Deserialize)]
@@ -324,6 +349,10 @@ impl ObsNextApp {
             ),
             scenes: self.compositor.scenes.iter().map(scene_to_saved).collect(),
             groups: self.compositor.groups.iter().map(scene_to_saved).collect(),
+            canvas: {
+                let (w, h) = crate::core::video::canvas();
+                Some([w, h])
+            },
         };
         serde_json::to_string_pretty(&saved).ok()
     }
@@ -391,6 +420,8 @@ impl ObsNextApp {
         for group in &saved.groups {
             self.compositor.groups.push(saved_to_scene(group));
         }
+        let [cw, ch] = saved.canvas.unwrap_or([1920, 1080]);
+        self.rescale_scenes((cw, ch));
         let find = |name: &Option<String>| {
             name.as_ref()
                 .and_then(|n| self.compositor.scenes.iter().position(|s| &s.name == n))

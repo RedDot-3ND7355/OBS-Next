@@ -72,7 +72,7 @@ mod imp {
     unsafe impl Send for VirtualCam {}
 
     impl VirtualCam {
-        pub fn start(width: u32, height: u32, fps: u32) -> Result<Self, String> {
+        pub fn start(width: u32, height: u32, fps: (u32, u32)) -> Result<Self, String> {
             let name: Vec<u16> = NAME.encode_utf16().chain(Some(0)).collect();
             let frame_size = (width * height * 3 / 2) as usize;
             let mut size = align32(std::mem::size_of::<QueueHeader>());
@@ -114,7 +114,7 @@ mod imp {
                     kind: 0, // video
                     cx: width,
                     cy: height,
-                    interval: 10_000_000 / fps.max(1) as u64,
+                    interval: 10_000_000 * fps.1.max(1) as u64 / fps.0.max(1) as u64,
                     reserved: [0; 8],
                 };
                 std::ptr::write_volatile(base as *mut QueueHeader, header);
@@ -167,7 +167,7 @@ mod imp {
 mod imp {
     pub struct VirtualCam;
     impl VirtualCam {
-        pub fn start(_w: u32, _h: u32, _fps: u32) -> Result<Self, String> {
+        pub fn start(_w: u32, _h: u32, _fps: (u32, u32)) -> Result<Self, String> {
             Err("The virtual camera is Windows-only for now".into())
         }
         pub fn push(&mut self, _nv12: &[u8], _ts: u64) {}

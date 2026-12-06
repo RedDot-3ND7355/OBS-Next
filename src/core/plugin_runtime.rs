@@ -76,6 +76,21 @@ struct Entry {
     /// Ring serial from the helper + our imported copy of it.
     ring: Option<(u32, Arc<SharedTextures>)>,
     error: Option<String>,
+    /// Scene items sharing this one OBS source (OBS shares a source across
+    /// scenes; so do we, so a webcam is opened once): `(item id, showing)`.
+    members: Vec<(u64, bool)>,
+    /// Filter ids of other members → this source's filter ids.
+    filter_alias: HashMap<u64, u64>,
+}
+
+impl Entry {
+    fn showing(&self) -> bool {
+        self.members.iter().any(|&(_, on)| on)
+    }
+
+    fn filter(&self, id: u64) -> u64 {
+        self.filter_alias.get(&id).copied().unwrap_or(id)
+    }
 }
 
 struct Proc {
@@ -90,8 +105,32 @@ struct Runtime {
     proc: Option<Proc>,
     status: RuntimeStatus,
     sources: HashMap<u64, Entry>,
+    /// Item id → id of the shared source in the helper (itself if first).
+    alias: HashMap<u64, u64>,
+    /// OBS transitions' scene feeds (outgoing, incoming), our duplicates.
+    feeds: Option<Arc<SharedTextures>>,
+    /// OBS transitions that finished since the app last asked.
+    transitions_ended: Vec<u64>,
     crashes: u32,
     epoch: u64,
+}
+
+impl Runtime {
+    /// The helper-side id behind an item id.
+    fn host(&self, id: u64) -> u64 {
+        self.alias.get(&id).copied().unwrap_or(id)
+    }
+
+    /// The helper-side ids behind an item id and one of its filters.
+    fn host_filter(&self, id: u64, filter: u64) -> (u64, u64) {
+        let h = self.host(id);
+        let f = self
+            .sources
+            .get(&h)
+            .map(|e| e.filter(filter))
+            .unwrap_or(filter);
+        (h, f)
+    }
 }
 
 fn rt() -> &'static Mutex<Runtime> {
@@ -102,6 +141,9 @@ fn rt() -> &'static Mutex<Runtime> {
             proc: None,
             status: RuntimeStatus::Off,
             sources: HashMap::new(),
+            alias: HashMap::new(),
+            feeds: None,
+            transitions_ended: Vec::new(),
             crashes: 0,
             epoch: 0,
         })
@@ -128,15 +170,60 @@ pub fn set_obs_dir(dir: Option<PathBuf>) {
     }
 }
 
+/// Textures to copy the outgoing / incoming scene into while an OBS
+/// transition runs (there once a transition source exists in the helper).
+pub fn transition_feeds() -> Option<Arc<SharedTextures>> {
+    rt().lock().ok()?.feeds.clone()
+}
+
+/// Start an OBS transition source (attached like any plugin source).
+pub fn start_transition(id: u64, duration_ms: u32) {
+    if let Ok(mut rt) = rt().lock() {
+        let id = rt.host(id);
+        send(&mut rt, &HostCmd::TransitionStart { id, duration_ms });
+    }
+}
+
+/// Did this OBS transition finish since the last call?
+pub fn take_transition_ended(id: u64) -> bool {
+    let Ok(mut rt) = rt().lock() else {
+        return false;
+    };
+    let id = rt.host(id);
+    let before = rt.transitions_ended.len();
+    rt.transitions_ended.retain(|&e| e != id);
+    before != rt.transitions_ended.len()
+}
+
+/// Video settings changed: restart the helper so libobs runs at the new
+/// canvas size and frame rate (sources come back by themselves).
+pub fn restart() {
+    let Ok(mut rt) = rt().lock() else { return };
+    rt.crashes = 0;
+    if let Some(mut p) = rt.proc.take() {
+        let _ = p.child.kill();
+    }
+    rt.feeds = None;
+    for e in rt.sources.values_mut() {
+        e.ring = None;
+        if let Ok(mut f) = e.frame.lock() {
+            f.shared = None;
+        }
+    }
+    if !rt.sources.is_empty() {
+        spawn(&mut rt);
+    }
+}
+
 /// Plugin sources that produce audio (their mixer channels are created
 /// automatically).
 pub fn sources_with_audio() -> Vec<u64> {
     rt().lock()
         .map(|rt| {
             rt.sources
-                .iter()
-                .filter(|(_, e)| e.has_audio)
-                .map(|(id, _)| *id)
+                .values()
+                .filter(|e| e.has_audio)
+                .flat_map(|e| e.members.iter().map(|&(id, _)| id))
                 .collect()
         })
         .unwrap_or_default()
@@ -211,6 +298,7 @@ pub fn status() -> RuntimeStatus {
 /// Why a plugin source isn't showing, if it failed.
 pub fn source_error(id: u64) -> Option<String> {
     let rt = rt().lock().ok()?;
+    let id = rt.host(id);
     if let RuntimeStatus::Failed(e) = &rt.status {
         if rt.sources.contains_key(&id) {
             return Some(e.clone());
@@ -232,6 +320,52 @@ pub fn attach(
     let Ok(mut rt) = rt().lock() else {
         return frame;
     };
+    // Started again without a stop: drop the old registration first.
+    if rt.alias.contains_key(&id) {
+        detach_locked(&mut rt, id);
+    }
+    // The same OBS source in another scene: share it.
+    let existing = rt.sources.iter().find_map(|(&h, e)| match &e.create {
+        HostCmd::Create {
+            type_id: t,
+            name: n,
+            ..
+        } if t == type_id && n == name => Some(h),
+        _ => None,
+    });
+    if let Some(h) = existing {
+        if h != id {
+            rt.alias.insert(id, h);
+            let Some(e) = rt.sources.get_mut(&h) else {
+                return frame;
+            };
+            let was = e.showing();
+            e.members.push((id, showing));
+            // Same filters in the same order (imported from one OBS source).
+            let pairs: Vec<(u64, u64)> = filters
+                .iter()
+                .zip(e.filters.iter())
+                .filter(|(a, b)| a.type_id == b.type_id)
+                .map(|(a, b)| (a.id, b.id))
+                .collect();
+            e.filter_alias.extend(pairs);
+            let now = e.showing();
+            if let HostCmd::Create { showing: s, .. } = &mut e.create {
+                *s = now;
+            }
+            let frame = e.frame.clone();
+            if now != was {
+                send(
+                    &mut rt,
+                    &HostCmd::Show {
+                        id: h,
+                        showing: now,
+                    },
+                );
+            }
+            return frame;
+        }
+    }
     let create = HostCmd::Create {
         id,
         type_id: type_id.to_string(),
@@ -249,8 +383,11 @@ pub fn attach(
             frame: frame.clone(),
             ring: None,
             error: None,
+            members: vec![(id, showing)],
+            filter_alias: HashMap::new(),
         },
     );
+    rt.alias.insert(id, id);
     if rt.proc.is_some() {
         send(&mut rt, &create);
         for f in &filters {
@@ -265,34 +402,57 @@ pub fn attach(
 /// Render only what's on screen: the helper skips hidden sources entirely.
 pub fn set_showing(id: u64, showing: bool) {
     let Ok(mut rt) = rt().lock() else { return };
-    if let Some(e) = rt.sources.get_mut(&id) {
-        if let HostCmd::Create { showing: s, .. } = &mut e.create {
-            *s = showing;
-        }
+    let h = rt.host(id);
+    let Some(e) = rt.sources.get_mut(&h) else {
+        return;
+    };
+    for m in e.members.iter_mut().filter(|m| m.0 == id) {
+        m.1 = showing;
     }
-    send(&mut rt, &HostCmd::Show { id, showing });
+    // Shown while any scene item using it is on screen.
+    let now = e.showing();
+    if let HostCmd::Create { showing: s, .. } = &mut e.create {
+        *s = now;
+    }
+    send(
+        &mut rt,
+        &HostCmd::Show {
+            id: h,
+            showing: now,
+        },
+    );
 }
 
 /// Ask for the settings UI of a source (`filter: None`) or one of its filters;
 /// read it with `sheet`.
 pub fn request_properties(id: u64, filter: Option<u64>) {
     if let Ok(mut rt) = rt().lock() {
+        let (id, filter) = match filter {
+            Some(f) => {
+                let (h, f) = rt.host_filter(id, f);
+                (h, Some(f))
+            }
+            None => (rt.host(id), None),
+        };
         send(&mut rt, &HostCmd::GetProperties { id, filter });
     }
 }
 
 pub fn sheet(id: u64, filter: Option<u64>) -> Option<Sheet> {
-    rt().lock()
-        .ok()?
-        .sources
-        .get(&id)?
-        .sheets
-        .get(&filter)
-        .cloned()
+    let rt = rt().lock().ok()?;
+    let e = rt.sources.get(&rt.host(id))?;
+    e.sheets.get(&filter.map(|f| e.filter(f))).cloned()
 }
 
 pub fn press_button(id: u64, filter: Option<u64>, name: &str) {
     if let Ok(mut rt) = rt().lock() {
+        let (id, filter) = match filter {
+            Some(f) => {
+                let (h, f) = rt.host_filter(id, f);
+                (h, Some(f))
+            }
+            None => (rt.host(id), None),
+        };
         send(
             &mut rt,
             &HostCmd::PressButton {
@@ -306,6 +466,7 @@ pub fn press_button(id: u64, filter: Option<u64>, name: &str) {
 
 pub fn add_filter(id: u64, spec: FilterSpec) {
     let Ok(mut rt) = rt().lock() else { return };
+    let id = rt.host(id);
     let cmd = spec.add_cmd(id);
     if let Some(e) = rt.sources.get_mut(&id) {
         e.filters.push(spec);
@@ -315,6 +476,7 @@ pub fn add_filter(id: u64, spec: FilterSpec) {
 
 pub fn remove_filter(id: u64, filter: u64) {
     let Ok(mut rt) = rt().lock() else { return };
+    let (id, filter) = rt.host_filter(id, filter);
     if let Some(e) = rt.sources.get_mut(&id) {
         e.filters.retain(|f| f.id != filter);
         e.sheets.remove(&Some(filter));
@@ -324,6 +486,7 @@ pub fn remove_filter(id: u64, filter: u64) {
 
 pub fn set_filter_enabled(id: u64, filter: u64, enabled: bool) {
     let Ok(mut rt) = rt().lock() else { return };
+    let (id, filter) = rt.host_filter(id, filter);
     if let Some(f) = rt
         .sources
         .get_mut(&id)
@@ -343,6 +506,7 @@ pub fn set_filter_enabled(id: u64, filter: u64, enabled: bool) {
 
 pub fn move_filter(id: u64, filter: u64, up: bool) {
     let Ok(mut rt) = rt().lock() else { return };
+    let (id, filter) = rt.host_filter(id, filter);
     if let Some(e) = rt.sources.get_mut(&id) {
         if let Some(pos) = e.filters.iter().position(|f| f.id == filter) {
             let to = if up {
@@ -361,6 +525,7 @@ pub fn move_filter(id: u64, filter: u64, up: bool) {
 /// Media sources: play/pause/restart/stop/next/previous.
 pub fn media(id: u64, action: &str) {
     if let Ok(mut rt) = rt().lock() {
+        let id = rt.host(id);
         send(
             &mut rt,
             &HostCmd::Media {
@@ -373,6 +538,7 @@ pub fn media(id: u64, action: &str) {
 
 pub fn update_filter(id: u64, filter: u64, settings: serde_json::Value) {
     let Ok(mut rt) = rt().lock() else { return };
+    let (id, filter) = rt.host_filter(id, filter);
     if let Some(f) = rt
         .sources
         .get_mut(&id)
@@ -392,6 +558,7 @@ pub fn update_filter(id: u64, filter: u64, settings: serde_json::Value) {
 
 pub fn update(id: u64, settings: serde_json::Value) {
     let Ok(mut rt) = rt().lock() else { return };
+    let id = rt.host(id);
     if let Some(e) = rt.sources.get_mut(&id) {
         if let HostCmd::Create { settings: s, .. } = &mut e.create {
             *s = settings.clone();
@@ -402,10 +569,33 @@ pub fn update(id: u64, settings: serde_json::Value) {
 
 pub fn detach(id: u64) {
     let Ok(mut rt) = rt().lock() else { return };
-    if rt.sources.remove(&id).is_none() {
+    detach_locked(&mut rt, id);
+}
+
+fn detach_locked(rt: &mut Runtime, id: u64) {
+    let h = rt.host(id);
+    rt.alias.remove(&id);
+    let Some(e) = rt.sources.get_mut(&h) else {
+        return;
+    };
+    e.members.retain(|m| m.0 != id);
+    if !e.members.is_empty() {
+        // Other scene items still use it: keep it, re-evaluate visibility.
+        let now = e.showing();
+        if let HostCmd::Create { showing: s, .. } = &mut e.create {
+            *s = now;
+        }
+        send(
+            rt,
+            &HostCmd::Show {
+                id: h,
+                showing: now,
+            },
+        );
         return;
     }
-    send(&mut rt, &HostCmd::Destroy { id });
+    rt.sources.remove(&h);
+    send(rt, &HostCmd::Destroy { id: h });
     if rt.sources.is_empty() {
         // Nothing left to render: free the helper (and its GPU memory).
         if let Some(p) = rt.proc.take() {
@@ -447,11 +637,8 @@ fn spawn(rt: &mut Runtime) {
             return;
         }
     };
-    let (w, h, fps) = (
-        super::gpu::CANVAS_W,
-        super::gpu::CANVAS_H,
-        super::ffmpeg::FPS,
-    );
+    let (w, h) = super::video::canvas();
+    let fps = super::video::fps_ceil();
     if let Some(port) = audio_port() {
         cmd.arg("--audio-port").arg(port.to_string());
     }
@@ -532,6 +719,7 @@ fn read_events(stdout: std::process::ChildStdout, process: isize, epoch: u64) {
             let _ = p.child.kill();
             p.child.wait().ok()
         });
+        rt.feeds = None;
         for e in rt.sources.values_mut() {
             e.ring = None;
             if let Ok(mut f) = e.frame.lock() {
@@ -588,6 +776,41 @@ fn handle_event(rt: &mut Runtime, event: HostEvent, process: isize) {
                         revision,
                     },
                 );
+            }
+        }
+        HostEvent::TransitionFeeds {
+            width,
+            height,
+            handles,
+        } => {
+            let mut ours = Vec::with_capacity(handles.len());
+            for h in handles {
+                match duplicate_handle(process, h) {
+                    Some(d) => ours.push(d),
+                    None => {
+                        drop(SharedTextures {
+                            generation: 0,
+                            width,
+                            height,
+                            handles: ours,
+                        });
+                        rt.feeds = None;
+                        return;
+                    }
+                }
+            }
+            rt.feeds = (ours.len() == 2).then(|| {
+                Arc::new(SharedTextures {
+                    generation: GENERATION.fetch_add(1, Ordering::Relaxed),
+                    width,
+                    height,
+                    handles: ours,
+                })
+            });
+        }
+        HostEvent::TransitionEnded { id } => {
+            if !rt.transitions_ended.contains(&id) {
+                rt.transitions_ended.push(id);
             }
         }
         HostEvent::SourceError { id, message } => {

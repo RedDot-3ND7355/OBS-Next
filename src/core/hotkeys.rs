@@ -207,6 +207,87 @@ mod platform {
     }
 }
 
+/// Windows virtual-key code for an OBS key name (`OBS_KEY_F1`,
+/// `OBS_KEY_NUM5`, `OBS_KEY_MOUSE4`…), as saved in OBS's hotkey bindings.
+pub fn vk_from_obs(name: &str) -> Option<u32> {
+    let k = name.strip_prefix("OBS_KEY_")?;
+    // Letters and digits.
+    if k.len() == 1 {
+        let c = k.as_bytes()[0];
+        if c.is_ascii_uppercase() || c.is_ascii_digit() {
+            return Some(c as u32);
+        }
+    }
+    // Function keys F1–F24.
+    if let Some(n) = k.strip_prefix('F').and_then(|n| n.parse::<u32>().ok()) {
+        if (1..=24).contains(&n) {
+            return Some(0x6F + n);
+        }
+    }
+    // Numpad digits.
+    if let Some(n) = k.strip_prefix("NUM").and_then(|n| n.parse::<u32>().ok()) {
+        if n <= 9 {
+            return Some(0x60 + n);
+        }
+    }
+    Some(match k {
+        "NUMASTERISK" => 0x6A,
+        "NUMPLUS" => 0x6B,
+        "NUMMINUS" => 0x6D,
+        "NUMPERIOD" | "NUMCOMMA" => 0x6E,
+        "NUMSLASH" => 0x6F,
+        "NUMLOCK" => 0x90,
+        "SPACE" => 0x20,
+        "RETURN" | "ENTER" | "NUMENTER" => 0x0D,
+        "ESCAPE" => 0x1B,
+        "TAB" => 0x09,
+        "BACKSPACE" => 0x08,
+        "INSERT" => 0x2D,
+        "DELETE" => 0x2E,
+        "HOME" => 0x24,
+        "END" => 0x23,
+        "PAGEUP" => 0x21,
+        "PAGEDOWN" => 0x22,
+        "LEFT" => 0x25,
+        "UP" => 0x26,
+        "RIGHT" => 0x27,
+        "DOWN" => 0x28,
+        "PAUSE" => 0x13,
+        "PRINT" => 0x2C,
+        "SCROLLLOCK" => 0x91,
+        "CAPSLOCK" => 0x14,
+        "MINUS" => 0xBD,
+        "EQUAL" | "PLUS" => 0xBB,
+        "BRACKETLEFT" => 0xDB,
+        "BRACKETRIGHT" => 0xDD,
+        "BACKSLASH" => 0xDC,
+        "SEMICOLON" => 0xBA,
+        "APOSTROPHE" => 0xDE,
+        "COMMA" => 0xBC,
+        "PERIOD" => 0xBE,
+        "SLASH" => 0xBF,
+        "ASCIITILDE" | "QUOTELEFT" => 0xC0,
+        // Left/right clicks would fire constantly: not imported.
+        "MOUSE3" => 0x04,
+        "MOUSE4" => 0x05,
+        "MOUSE5" => 0x06,
+        _ => return None,
+    })
+}
+
+/// A combo from one OBS binding (`{"key": "OBS_KEY_F1", "shift": true, …}`).
+pub fn combo_from_obs(binding: &serde_json::Value) -> Option<Combo> {
+    let vk = vk_from_obs(binding.get("key")?.as_str()?)?;
+    let flag = |k: &str| binding.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+    Some(Combo {
+        vk,
+        ctrl: flag("control"),
+        shift: flag("shift"),
+        alt: flag("alt"),
+        win: flag("command"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,5 +304,25 @@ mod tests {
         assert_eq!(vk_name(0x05), "Mouse 4");
         assert_eq!(vk_name(0x41), "A");
         assert_eq!(vk_name(0x63), "Num 3");
+    }
+
+    #[test]
+    fn obs_key_names() {
+        assert_eq!(vk_from_obs("OBS_KEY_A"), Some(0x41));
+        assert_eq!(vk_from_obs("OBS_KEY_7"), Some(0x37));
+        assert_eq!(vk_from_obs("OBS_KEY_F1"), Some(0x70));
+        assert_eq!(vk_from_obs("OBS_KEY_F24"), Some(0x87));
+        assert_eq!(vk_from_obs("OBS_KEY_NUM3"), Some(0x63));
+        assert_eq!(vk_from_obs("OBS_KEY_MOUSE4"), Some(0x05));
+        assert_eq!(vk_from_obs("OBS_KEY_MOUSE1"), None);
+        assert_eq!(vk_from_obs("OBS_KEY_NONE"), None);
+        let c = combo_from_obs(
+            &serde_json::json!({"key": "OBS_KEY_F9", "shift": true, "control": true}),
+        )
+        .unwrap();
+        assert_eq!(
+            (c.vk, c.ctrl, c.shift, c.alt, c.win),
+            (0x78, true, true, false, false)
+        );
     }
 }

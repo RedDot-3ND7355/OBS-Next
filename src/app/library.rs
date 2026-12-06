@@ -126,6 +126,7 @@ impl ObsNextApp {
     pub(super) fn write_profile(&self) -> Result<(), String> {
         let json = serde_json::to_string_pretty(&super::persist::SavedProfile {
             outputs: self.outputs.clone(),
+            video: Some(crate::core::video::current()),
         })
         .map_err(|e| e.to_string())?;
         write_atomic(&LibKind::Profile.path(&self.profile_name), &json)
@@ -141,6 +142,14 @@ impl ObsNextApp {
                 self.outputs = p.outputs;
                 self.outputs_draft = self.outputs.clone();
                 self.draft_dirty = false;
+                // Profiles saved before video settings existed keep the
+                // current ones.
+                if let Some(v) = p.video {
+                    self.video_draft = None;
+                    if let Err(e) = self.apply_video(v) {
+                        self.notify(format!("Video settings: {e}"));
+                    }
+                }
             }
             Err(e) => self.notify(format!(
                 "Couldn't read profile \"{}\": {e}",

@@ -52,8 +52,8 @@ on real hardware · `[ ]` planned
 - [x] Live plugin sources: rendered by libobs into shared textures used by
       OBS Next without copying; only on-screen sources run; the helper
       restarts automatically after a crash
-- [~] Built-in OBS plugins loaded by the helper itself (newer libobs loads
-      none on its own); a per-plugin load report goes into
+- [x] Built-in OBS plugins loaded by the helper itself, from OBS 33's
+      `core/<plugin>/` folders as well as the older `obs-plugins/64bit`; a per-plugin load report goes into
       `plugin-host.log` (Settings → Plugins → Open plugin log)
 - [x] Properties window generated from `obs_properties` (checkboxes,
       sliders, text, file/folder pickers, lists, colors, fonts, buttons, groups)
@@ -62,8 +62,10 @@ on real hardware · `[ ]` planned
       channels kept between runs
 - [x] Media controls (play, pause, restart, stop, next, previous)
 - [x] Clear error when a source's plugin didn't load
-- [~] Media (videos), browser, image, window/game capture, webcam and GDI+
-      text sources showing in the preview (depends on the item above)
+- [~] One shared OBS source per name across scenes, like OBS (a webcam is
+      opened once, a browser page runs once, audio isn't doubled)
+- [x] Media (videos), browser, image, window/game capture, webcam and GDI+
+      text sources showing in the preview
 
 ### 6. Outputs
 - [x] Multi-output model: Twitch, YouTube, Kick, custom RTMP, recording;
@@ -90,29 +92,52 @@ on real hardware · `[ ]` planned
 ## Next up
 
 ### A. Finish OBS compatibility (highest priority)
-- [ ] Confirm built-in plugins load; fix any that fail (`plugin-host.log`)
-- [ ] OBS transitions from plugins: stinger, swipe, slide, luma wipe, Move
+- [ ] Fix the remaining sources that still don't show (`plugin-host.log`)
+- [~] OBS transitions run in the plugin host (stinger, swipe, slide, luma
+      wipe, fade to color, plugin transitions like Move): OBS Next feeds both
+      scenes to the transition and shows its output on Program
+- [ ] Edit an OBS transition's settings in OBS Next (stinger file,
+      transition point, swipe direction…), and pick from all transitions
+      the plugin host offers, not only the imported one
+- [ ] Stinger audio in the mixer
 - [ ] Filters on scenes and groups, not just sources
 - [ ] Audio filters (noise suppression, gate, compressor, limiter, gain, VST)
       on mics and desktop audio, run in the plugin host
 - [ ] Encoders and outputs from plugins (x264, AV1/HEVC, WHIP, SRT) as an
-      option next to the built-in pipeline
+      option next to the built-in pipeline. Note: obs-ffmpeg and obs-nvenc
+      look for their GPU test programs (`obs-amf-test.exe`,
+      `obs-nvenc-test.exe`) next to the running program, so in the helper
+      they report no hardware encoders; fix before using OBS encoders
+- [ ] Look into "RTWQ setup failed (0xC00D3E85)" from audio capture sources
+      in the helper (they fall back to a slower audio thread)
 - [ ] Interacting with browser sources (click and type into them)
 - [ ] Check alpha on browser sources (premultiplied alpha may look dark
       at the edges)
 
 ### B. Complete the OBS importer
-- [ ] Profile import: video settings (resolution, FPS), audio devices,
-      recording format and path, advanced output settings
-- [ ] Hotkeys, transitions (and their durations), Studio Mode state
-- [ ] Audio monitoring, sync offset, balance, tracks per source
-- [ ] Item visibility, locks and blend modes; scene and group filters
-- [ ] Import report: what came over, what was changed, what's missing
+- [~] Profile import: video settings (base/output resolution, frame rate)
+- [~] Audio devices by device (OBS's Windows endpoint ids → device names),
+      not just the defaults; application audio capture kept as an OBS source
+- [~] Audio monitoring; volume/mute/monitoring of media & browser sources
+- [~] Transition (Fade/Cut + duration), Program/Preview scenes, Studio Mode
+- [~] Hotkeys: switch scene, show/hide item, mute/unmute, push-to-talk/-mute,
+      start/stop streaming & recording, Studio Mode, transition
+- [~] Import report: what came over and what didn't (and why)
+- [ ] Profile import: recording format, audio sample rate, stream delay,
+      reconnect settings (listed in the report until those features exist)
+- [ ] Sync offset, balance, tracks per source (needs area E); scene/group
+      filters (need A)
 
 ### C. Video and canvas
-- [ ] Choosable base and output resolution and FPS (now fixed at 1080p)
+- [~] Choosable base (canvas) and output (scaled) resolution and frame rate,
+      including 29.97/59.94; saved per profile; imported from OBS profiles;
+      scenes rescale with the canvas; locked while live
+- [ ] Better downscaling for software encoding (bicubic/Lanczos; hardware
+      encoding already scales on the GPU's video engine)
 - [ ] Downscale filter choice; color format, color space and range
-- [ ] Blend modes and scale filtering per item
+- [~] Blend modes per item (Normal, Additive, Subtract, Screen, Multiply,
+      Lighten, Darken), imported from OBS, set in Edit Transform
+- [ ] Scale filtering per item
 - [ ] Second canvas for vertical video (9:16), streamed and recorded separately
 
 ### D. Recording and streaming
@@ -170,5 +195,8 @@ on real hardware · `[ ]` planned
   source but hasn't been tried with Zoom/Discord yet.
 - Plugins that build Qt docks or windows (they need OBS Studio's main
   window) aren't supported, by design.
+- A source used in several scenes is shared; editing its settings from one
+  scene item applies to all of them right away, but the other items' saved
+  copies only catch up after they're edited too.
 - Remote-control screenshots aren't available yet (needs an image-encoding
   crate).

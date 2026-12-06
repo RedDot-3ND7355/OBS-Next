@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod audio_bus;
+pub mod audio_devices;
 pub mod capture;
 pub mod composite;
 pub mod encode;
@@ -18,6 +19,7 @@ pub mod output;
 pub mod plugin_host;
 pub mod plugin_runtime;
 pub mod transform;
+pub mod video;
 pub mod virtualcam;
 pub mod websocket;
 

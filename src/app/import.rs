@@ -1,6 +1,8 @@
-//! "Move from OBS Studio": one-click import of scene collections, audio
-//! devices and profiles (stream service, key, bitrate, encoder, recording
-//! folder), found automatically in OBS Studio's settings folder.
+//! "Move from OBS Studio": one-click import of scene collections (scenes,
+//! sources, filters, transition, hotkeys), audio devices (by device, with
+//! monitoring) and profiles (stream service, key, bitrate, encoder, recording
+//! folder, resolution, frame rate, hotkeys), found automatically in OBS
+//! Studio's settings folder. What can't come over is listed in a report.
 //!
 //! Source types OBS Next renders natively are mapped; everything else (plugin
 //! sources, text, colour, media…) is kept with its full OBS settings as an
@@ -35,6 +37,12 @@ pub(crate) struct ImportedItem {
     pub transform: Option<(Transform, Option<(f32, f32)>)>,
     /// A nested scene or a group instead of a source.
     pub container: Option<Container>,
+    /// Audio inputs/outputs: the device, resolved once when reading.
+    pub device: Option<AudioDevice>,
+    /// OBS "Audio Monitoring" (0 off, 1 monitor only, 2 monitor and output).
+    pub monitoring: u32,
+    /// Item blend mode (`blend_type`).
+    pub blend: crate::core::gpu::BlendMode,
 }
 
 #[derive(Clone, Debug)]
@@ -88,6 +96,8 @@ pub(crate) struct ImportedAudio {
     pub device: AudioDevice,
     pub volume: f32,
     pub muted: bool,
+    /// Heard in headphones (OBS "Audio Monitoring" on).
+    pub monitor: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -100,6 +110,20 @@ pub(crate) struct ImportSummary {
     pub nested: usize,
     /// OBS groups (their own little scenes).
     pub groups: Vec<ImportedScene>,
+    /// Scene transition and its duration (ms).
+    pub transition: Option<TransitionSettings>,
+    /// The OBS transition itself, for stinger/swipe/… (`kind == Obs`).
+    pub obs_transition: Option<ObsTransitionDef>,
+    /// Scenes on Program / Preview when OBS closed.
+    pub program: Option<String>,
+    pub preview: Option<String>,
+    /// Scene, source and mute hotkeys saved in the collection.
+    pub hotkeys: Vec<super::hotkeys::Binding>,
+    /// Plugin sources (media, browser…) with non-default volume, mute or
+    /// monitoring: their mixer channels are created up front with these.
+    pub plugin_audio: Vec<ImportedAudio>,
+    /// What can't come over, for the import report.
+    pub not_imported: Vec<String>,
 }
 
 /// How OBS Next will bring an OBS source type over.
@@ -110,15 +134,58 @@ enum Mapping {
     Obs,
 }
 
+/// OBS's own audio device sources (mic / desktop audio). Application audio
+/// capture is not one of them: it runs in the plugin host.
+fn is_audio_type(t: &str) -> bool {
+    !t.contains("process_output")
+        && (t.contains("wasapi")
+            || t.contains("pulse_")
+            || t.contains("coreaudio")
+            || t.contains("alsa")
+            || t.contains("jack_"))
+}
+
+/// The device an OBS audio source used: its Windows endpoint id is looked up
+/// to the device name the mixer knows; "default" stays the default device.
 fn obs_audio_device(type_id: &str, settings: &Value) -> AudioDevice {
-    // Device ids from OBS (WASAPI endpoint ids) don't match cpal's device
-    // names, so map to the defaults unless OBS used them already.
-    let _ = settings.get("device_id");
-    if type_id.contains("output") {
-        AudioDevice::DefaultOutput
-    } else {
-        AudioDevice::DefaultInput
+    let output = type_id.contains("output");
+    let id = settings
+        .get("device_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("default");
+    match crate::core::audio_devices::endpoint_name(id) {
+        Some(name) if output => AudioDevice::Output(name),
+        Some(name) => AudioDevice::Input(name),
+        None if output => AudioDevice::DefaultOutput,
+        None => AudioDevice::DefaultInput,
     }
+}
+
+fn blend_of(entry: &Value) -> crate::core::gpu::BlendMode {
+    entry
+        .get("blend_type")
+        .and_then(|v| v.as_str())
+        .map(crate::core::gpu::BlendMode::from_obs)
+        .unwrap_or_default()
+}
+
+fn monitoring_of(src: &Value) -> u32 {
+    src.get("monitoring_type")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32
+}
+
+/// Plugin sources that send their sound through OBS (and so get a mixer
+/// channel): media, cameras, app audio, and browsers / captures set to.
+fn plugin_has_audio(t: &str, settings: &Value) -> bool {
+    let flag = |k: &str| settings.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+    t.contains("ffmpeg_source")
+        || t.contains("vlc_source")
+        || t.contains("dshow_input")
+        || t.contains("process_output")
+        || t.contains("ndi_source")
+        || (t.contains("browser_source") && flag("reroute_audio"))
+        || ((t.contains("game_capture") || t.contains("window_capture")) && flag("capture_audio"))
 }
 
 fn map_item(item: &ImportedItem) -> Mapping {
@@ -133,8 +200,12 @@ fn map_item(item: &ImportedItem) -> Mapping {
     let name = item.name.clone();
     let has = |needle: &str| t.contains(needle);
 
-    if has("wasapi") || has("pulse_") || has("coreaudio") || has("alsa") || has("jack_") {
-        return Mapping::Audio(obs_audio_device(t, s));
+    if is_audio_type(t) {
+        return Mapping::Audio(item.device.clone().unwrap_or(if t.contains("output") {
+            AudioDevice::DefaultOutput
+        } else {
+            AudioDevice::DefaultInput
+        }));
     }
     if has("monitor_capture") || has("xshm") || has("screen_capture") || has("display_capture") {
         let index = s.get("monitor").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
@@ -244,6 +315,9 @@ pub(crate) fn parse_collection(path: &Path) -> Result<ImportSummary, String> {
                     filters: Vec::new(),
                     transform: item_transform(entry),
                     container: None,
+                    device: None,
+                    monitoring: 0,
+                    blend: blend_of(entry),
                 });
                 continue;
             };
@@ -260,6 +334,9 @@ pub(crate) fn parse_collection(path: &Path) -> Result<ImportSummary, String> {
                 filters: Vec::new(),
                 transform: item_transform(entry),
                 container: Some(c),
+                device: None,
+                monitoring: 0,
+                blend: blend_of(entry),
             };
             if t == "group" && depth < 8 {
                 // A real group: its items (in group space) + its size.
@@ -292,6 +369,10 @@ pub(crate) fn parse_collection(path: &Path) -> Result<ImportSummary, String> {
                         .and_then(|f| f.as_array())
                         .cloned()
                         .unwrap_or_default(),
+                    device: is_audio_type(&t)
+                        .then(|| obs_audio_device(&t, src.get("settings").unwrap_or(&Value::Null))),
+                    monitoring: monitoring_of(src),
+                    blend: blend_of(entry),
                     type_id: t,
                     visible,
                     locked,
@@ -351,28 +432,279 @@ pub(crate) fn parse_collection(path: &Path) -> Result<ImportSummary, String> {
                 device: obs_audio_device(&t, &settings),
                 volume: src.get("volume").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
                 muted: src.get("muted").and_then(|v| v.as_bool()).unwrap_or(false),
+                monitor: monitoring_of(src) != 0,
             });
         }
     }
     // Audio sources inside scenes become mixer channels too.
     for scene in &summary.scenes {
         for it in &scene.items {
-            if let Mapping::Audio(device) = map_item(it) {
-                if !summary.audio.iter().any(|a| a.name == it.name) {
-                    summary.audio.push(ImportedAudio {
-                        name: it.name.clone(),
-                        device,
-                        volume: it.volume,
-                        muted: it.muted,
-                    });
+            match map_item(it) {
+                Mapping::Audio(device) => {
+                    if !summary.audio.iter().any(|a| a.name == it.name) {
+                        summary.audio.push(ImportedAudio {
+                            name: it.name.clone(),
+                            device,
+                            volume: it.volume,
+                            muted: it.muted,
+                            monitor: it.monitoring != 0,
+                        });
+                    }
                 }
+                Mapping::Obs if it.container.is_none() => {
+                    let custom = it.volume != 1.0 || it.muted || it.monitoring != 0;
+                    if custom
+                        && plugin_has_audio(&it.type_id, &it.settings)
+                        && !summary.plugin_audio.iter().any(|a| a.name == it.name)
+                    {
+                        summary.plugin_audio.push(ImportedAudio {
+                            name: it.name.clone(),
+                            device: AudioDevice::Plugin(it.name.clone()),
+                            volume: it.volume,
+                            muted: it.muted,
+                            monitor: it.monitoring != 0,
+                        });
+                    }
+                }
+                _ => {}
             }
         }
     }
     if summary.scenes.is_empty() {
         return Err("No scenes found in this collection".into());
     }
+
+    // Transition, Program/Preview, hotkeys, and what can't come over.
+    let (transition, obs_transition) = read_transition(&json);
+    summary.transition = Some(transition);
+    summary.obs_transition = obs_transition;
+    let scene_name = |k: &str| {
+        json.get(k)
+            .and_then(|v| v.as_str())
+            .filter(|n| summary.scenes.iter().any(|s| s.name == *n))
+            .map(String::from)
+    };
+    summary.program = scene_name("current_program_scene").or_else(|| scene_name("current_scene"));
+    summary.preview = scene_name("current_preview_scene");
+    summary.hotkeys = collection_hotkeys(&json, &mut summary.not_imported);
+    collection_notes(&json, &mut summary.not_imported);
     Ok(summary)
+}
+
+/// OBS's current transition: Fade and Cut come over (with the duration);
+/// others fall back to Fade and are reported.
+fn read_transition(json: &Value) -> (TransitionSettings, Option<ObsTransitionDef>) {
+    let duration_ms = json
+        .get("transition_duration")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(300)
+        .clamp(50, 20_000) as u32;
+    let name = json
+        .get("current_transition")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Fade");
+    let entry = json
+        .get("transitions")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .find(|t| t.get("name").and_then(|n| n.as_str()) == Some(name));
+    let id = entry
+        .and_then(|t| t.get("id").and_then(|i| i.as_str()))
+        .unwrap_or(match name {
+            "Cut" => "cut_transition",
+            _ => "fade_transition",
+        });
+    match id {
+        "cut_transition" => (
+            TransitionSettings {
+                kind: TransitionKind::Cut,
+                duration_ms,
+            },
+            None,
+        ),
+        "fade_transition" => (
+            TransitionSettings {
+                kind: TransitionKind::Fade,
+                duration_ms,
+            },
+            None,
+        ),
+        // Stinger, swipe, slide, luma wipe, plugin transitions: run as OBS's
+        // own transition in the plugin host, with their settings.
+        other => (
+            TransitionSettings {
+                kind: TransitionKind::Obs,
+                duration_ms,
+            },
+            Some(ObsTransitionDef {
+                type_id: other.to_string(),
+                name: name.to_string(),
+                settings: entry
+                    .and_then(|t| t.get("settings"))
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({})),
+            }),
+        ),
+    }
+}
+
+/// Hotkeys stored with the collection's scenes and sources: switch scene,
+/// show/hide an item, mute/unmute, push-to-talk/-mute.
+fn collection_hotkeys(json: &Value, notes: &mut Vec<String>) -> Vec<super::hotkeys::Binding> {
+    use super::hotkeys::{Binding, HotkeyAction};
+    use crate::core::hotkeys::combo_from_obs;
+
+    let mut out: Vec<Binding> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut sources: Vec<&Value> = Vec::new();
+    for key in ["sources", "groups"] {
+        sources.extend(
+            json.get(key)
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten(),
+        );
+    }
+    if let Some(obj) = json.as_object() {
+        sources.extend(
+            obj.iter()
+                .filter(|(k, _)| {
+                    k.starts_with("DesktopAudioDevice") || k.starts_with("AuxAudioDevice")
+                })
+                .map(|(_, v)| v),
+        );
+    }
+    for src in sources {
+        let Some(name) = src.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(hotkeys) = src.get("hotkeys").and_then(|h| h.as_object()) else {
+            continue;
+        };
+        let is_scene = src.get("id").and_then(|v| v.as_str()) == Some("scene");
+        // Item ids → names, for show/hide hotkeys.
+        let item_name = |id: &str| {
+            src.get("settings")
+                .and_then(|s| s.get("items"))
+                .and_then(|i| i.as_array())
+                .into_iter()
+                .flatten()
+                .find(|it| it.get("id").map(|v| v.to_string()).as_deref() == Some(id))
+                .and_then(|it| it.get("name").and_then(|n| n.as_str()))
+                .map(String::from)
+        };
+        for (key, bindings) in hotkeys {
+            let Some(list) = bindings.as_array().filter(|l| !l.is_empty()) else {
+                continue;
+            };
+            let action = if is_scene {
+                if key == "OBSBasic.SelectScene" {
+                    Some(HotkeyAction::SwitchScene(name.to_string()))
+                } else if let Some(id) = key.strip_prefix("libobs.show_scene_item.") {
+                    item_name(id).map(|source| HotkeyAction::ShowSource {
+                        scene: name.to_string(),
+                        source,
+                    })
+                } else if let Some(id) = key.strip_prefix("libobs.hide_scene_item.") {
+                    item_name(id).map(|source| HotkeyAction::HideSource {
+                        scene: name.to_string(),
+                        source,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                match key.as_str() {
+                    "libobs.mute" => Some(HotkeyAction::Mute(name.to_string())),
+                    "libobs.unmute" => Some(HotkeyAction::Unmute(name.to_string())),
+                    "libobs.push-to-talk" => Some(HotkeyAction::PushToTalk(name.to_string())),
+                    "libobs.push-to-mute" => Some(HotkeyAction::PushToMute(name.to_string())),
+                    _ => None,
+                }
+            };
+            match action {
+                Some(action) => {
+                    for b in list {
+                        if let Some(combo) = combo_from_obs(b) {
+                            let binding = Binding {
+                                action: action.clone(),
+                                combo,
+                            };
+                            if !out.contains(&binding) {
+                                out.push(binding);
+                            }
+                        }
+                    }
+                }
+                None => skipped.push(format!("{name}: {key}")),
+            }
+        }
+    }
+    if !skipped.is_empty() {
+        notes.push(format!(
+            "{} source hotkey{} OBS Next has no action for yet ({})",
+            skipped.len(),
+            if skipped.len() == 1 { "" } else { "s" },
+            skipped
+                .iter()
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+                + if skipped.len() > 4 { ", …" } else { "" }
+        ));
+    }
+    out
+}
+
+/// Settings in the collection OBS Next can't use yet.
+fn collection_notes(json: &Value, notes: &mut Vec<String>) {
+    let mut scene_filters = Vec::new();
+    let mut sync = Vec::new();
+    let mut balance = Vec::new();
+    for src in json
+        .get("sources")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let name = src.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+        let id = src.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        if id == "scene" || id == "group" {
+            let has_filters = src
+                .get("filters")
+                .and_then(|f| f.as_array())
+                .is_some_and(|f| !f.is_empty());
+            if has_filters {
+                scene_filters.push(name.to_string());
+            }
+        } else {
+            if src.get("sync").and_then(|v| v.as_i64()).unwrap_or(0) != 0 {
+                sync.push(name.to_string());
+            }
+            let b = src.get("balance").and_then(|v| v.as_f64()).unwrap_or(0.5);
+            if (b - 0.5).abs() > 1e-3 {
+                balance.push(name.to_string());
+            }
+        }
+    }
+    let list = |v: &[String]| {
+        v.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+            + if v.len() > 4 { ", …" } else { "" }
+    };
+    if !scene_filters.is_empty() {
+        notes.push(format!(
+            "Filters on scenes/groups ({})",
+            list(&scene_filters)
+        ));
+    }
+    if !sync.is_empty() {
+        notes.push(format!("Audio sync offsets ({})", list(&sync)));
+    }
+    if !balance.is_empty() {
+        notes.push(format!("Audio balance ({})", list(&balance)));
+    }
 }
 
 // ---- Dialog state -------------------------------------------------------------
@@ -392,6 +724,59 @@ pub(crate) struct ImportState {
     want_scenes: bool,
     want_audio: bool,
     want_outputs: bool,
+    /// Shown after an import (kept when the dialog closes).
+    report: Option<ImportReport>,
+}
+
+pub(crate) struct ImportReport {
+    imported: Vec<String>,
+    skipped: Vec<String>,
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
+/// OBS frontend hotkeys (profile `[Hotkeys]`) → our actions; the OBS ids
+/// with no action yet are returned for the report.
+fn profile_hotkeys(raw: &[(String, Vec<Value>)]) -> (Vec<super::hotkeys::Binding>, Vec<String>) {
+    use super::hotkeys::{Binding, HotkeyAction};
+    let mut out = Vec::new();
+    let mut skipped = Vec::new();
+    for (id, bindings) in raw {
+        let action = match id.as_str() {
+            "OBSBasic.StartStreaming" => Some(HotkeyAction::StartStream),
+            "OBSBasic.StopStreaming" => Some(HotkeyAction::StopStream),
+            "OBSBasic.StartRecording" => Some(HotkeyAction::StartRecord),
+            "OBSBasic.StopRecording" => Some(HotkeyAction::StopRecord),
+            "OBSBasic.EnablePreviewProgram"
+            | "OBSBasic.DisablePreviewProgram"
+            | "OBSBasic.TogglePreviewProgram" => Some(HotkeyAction::ToggleStudioMode),
+            "OBSBasic.Transition" => Some(HotkeyAction::Transition),
+            _ => None,
+        };
+        match action {
+            Some(action) => {
+                for b in bindings {
+                    if let Some(combo) = crate::core::hotkeys::combo_from_obs(b) {
+                        let binding = Binding {
+                            action: action.clone(),
+                            combo,
+                        };
+                        if !out.contains(&binding) {
+                            out.push(binding);
+                        }
+                    }
+                }
+            }
+            None => skipped.push(id.trim_start_matches("OBSBasic.").to_string()),
+        }
+    }
+    (out, skipped)
 }
 
 impl ImportState {
@@ -461,6 +846,7 @@ fn mask_key(key: &str) -> String {
 
 impl ObsNextApp {
     pub(super) fn import_window(&mut self, ctx: &Context) {
+        self.import_report_window(ctx);
         if !self.show_import_dialog {
             return;
         }
@@ -612,6 +998,31 @@ impl ObsNextApp {
             self.import.want_outputs,
         );
         let mut done = Vec::new();
+        let mut report_skipped: Vec<String> = Vec::new();
+
+        // The profile's resolution and frame rate first, so imported scenes
+        // are laid out on the canvas they were made for.
+        if let (true, Some(v)) = (want_outputs, profile.as_ref().and_then(|p| p.video())) {
+            if self.is_streaming() || self.record_started.is_some() {
+                self.notify("Stop streaming and recording before importing video settings");
+            } else {
+                match self.apply_video(v) {
+                    Ok(()) => {
+                        let v = crate::core::video::current();
+                        let fps = crate::core::video::fps_label(v.fps_num, v.fps_den);
+                        done.push(if (v.base_w, v.base_h) == (v.out_w, v.out_h) {
+                            format!("video {}×{} @ {fps} fps", v.base_w, v.base_h)
+                        } else {
+                            format!(
+                                "video {}×{} canvas → {}×{} output @ {fps} fps",
+                                v.base_w, v.base_h, v.out_w, v.out_h
+                            )
+                        });
+                    }
+                    Err(e) => self.notify(format!("Video settings: {e}")),
+                }
+            }
+        }
 
         if let (true, Some(summary)) = (want_scenes, &summary) {
             // A new scene collection named after the OBS one (nothing is overwritten).
@@ -636,9 +1047,41 @@ impl ObsNextApp {
                 ]));
                 self.compositor.groups.push(g);
             }
-            self.preview_scene = self.compositor.program_scene;
+            // The scenes OBS had on Program / Preview, and Studio Mode.
+            let find = |n: &Option<String>, scenes: &[Scene]| {
+                n.as_ref()
+                    .and_then(|n| scenes.iter().position(|s| &s.name == n))
+            };
+            let program = find(&summary.program, &self.compositor.scenes);
+            let preview = find(&summary.preview, &self.compositor.scenes);
+            if let Some(i) = program {
+                self.compositor.set_program(i);
+                self.last_program = Some(self.compositor.scenes[i].name.clone());
+            }
+            self.transition_from = None;
+            self.preview_scene = preview.or(self.compositor.program_scene);
             self.selected_source = None;
+            if let Some(on) = obs_config::studio_mode() {
+                self.studio_mode = on;
+            }
             done.push(format!("{} scenes", summary.scenes.len()));
+
+            if let Some(t) = summary.transition {
+                self.transition = t;
+                done.push(match (&summary.obs_transition, t.kind) {
+                    (Some(def), TransitionKind::Obs) => {
+                        self.obs_transition = Some(def.clone());
+                        format!("\"{}\" transition (runs in the plugin host)", def.name)
+                    }
+                    (_, TransitionKind::Cut) => "Cut transition".to_string(),
+                    _ => format!("Fade transition ({} ms)", t.duration_ms),
+                });
+            }
+            let added = self.add_hotkeys(summary.hotkeys.iter().cloned());
+            if added > 0 {
+                done.push(format!("{added} scene/source hotkey{}", plural(added)));
+            }
+            report_skipped.extend(summary.not_imported.iter().cloned());
         }
 
         if let (true, Some(summary)) = (want_audio, &summary) {
@@ -646,15 +1089,50 @@ impl ObsNextApp {
                 self.mixer.sources = summary
                     .audio
                     .iter()
+                    .chain(&summary.plugin_audio)
                     .map(|a| {
                         let mut src = AudioSource::new(a.name.clone(), a.device.clone(), 0.0);
                         src.volume = a.volume.clamp(0.0, 1.0);
                         src.muted = a.muted;
+                        src.monitor = a.monitor;
                         src
                     })
                     .collect();
                 self.mixer_dirty = true;
-                done.push(format!("{} audio channels", summary.audio.len()));
+                let named = summary
+                    .audio
+                    .iter()
+                    .filter(|a| matches!(a.device, AudioDevice::Input(_) | AudioDevice::Output(_)))
+                    .count();
+                done.push(format!(
+                    "{} audio channel{}{}",
+                    summary.audio.len(),
+                    plural(summary.audio.len()),
+                    if named > 0 {
+                        format!(" ({named} on their own device)")
+                    } else {
+                        String::new()
+                    }
+                ));
+                let monitored = summary
+                    .audio
+                    .iter()
+                    .chain(&summary.plugin_audio)
+                    .filter(|a| a.monitor)
+                    .count();
+                if monitored > 0 {
+                    done.push(format!(
+                        "monitoring on {monitored} channel{}",
+                        plural(monitored)
+                    ));
+                }
+                if !summary.plugin_audio.is_empty() {
+                    done.push(format!(
+                        "volume/mute of {} media & browser source{}",
+                        summary.plugin_audio.len(),
+                        plural(summary.plugin_audio.len())
+                    ));
+                }
             }
         }
 
@@ -668,6 +1146,19 @@ impl ObsNextApp {
                 self.saved_profile_name = self.profile_name.clone();
                 self.apply_profile(p);
                 done.push(format!("profile \"{}\"", p.name));
+
+                let (bindings, skipped) = profile_hotkeys(&p.hotkeys);
+                let added = self.add_hotkeys(bindings.into_iter());
+                if added > 0 {
+                    done.push(format!("{added} stream/record hotkey{}", plural(added)));
+                }
+                if !skipped.is_empty() {
+                    report_skipped.push(format!(
+                        "Hotkeys OBS Next has no action for yet: {}",
+                        skipped.join(", ")
+                    ));
+                }
+                report_skipped.extend(p.not_imported.iter().cloned());
             }
         }
 
@@ -677,6 +1168,88 @@ impl ObsNextApp {
             self.notify("Nothing to import");
         } else {
             self.notify(format!("Imported {}", done.join(", ")));
+            self.import.report = Some(ImportReport {
+                imported: done,
+                skipped: report_skipped,
+            });
+        }
+    }
+
+    /// Add hotkey bindings, skipping exact duplicates. Returns how many were new.
+    fn add_hotkeys(&mut self, bindings: impl Iterator<Item = super::hotkeys::Binding>) -> usize {
+        let mut added = 0;
+        for b in bindings {
+            if !self.hotkeys.bindings.contains(&b) {
+                self.hotkeys.bindings.push(b);
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// What the last import brought over and what it couldn't.
+    fn import_report_window(&mut self, ctx: &Context) {
+        let Some(report) = &self.import.report else {
+            return;
+        };
+        let mut open = true;
+        let mut done = false;
+        egui::Window::new(RichText::new("Import report").font(font_sb(16.0)))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .pivot(Align2::CENTER_CENTER)
+            .default_pos(ctx.screen_rect().center())
+            .show(ctx, |ui| {
+                ui.set_width(560.0);
+                let max = (ctx.screen_rect().height() - 200.0).max(160.0);
+                egui::ScrollArea::vertical()
+                    .max_height(max)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("BROUGHT OVER")
+                                .font(font_sb(10.5))
+                                .color(MUTED),
+                        );
+                        ui.add_space(4.0);
+                        for line in &report.imported {
+                            ui.horizontal(|ui| {
+                                widgets::icon(ui, Icon::Check, 14.0, LIVE);
+                                ui.label(RichText::new(line).color(TEXT));
+                            });
+                        }
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new("NOT BROUGHT OVER YET")
+                                .font(font_sb(10.5))
+                                .color(MUTED),
+                        );
+                        ui.add_space(4.0);
+                        if report.skipped.is_empty() {
+                            ui.label(
+                                RichText::new("Nothing: everything came over.").color(TEXT_DIM),
+                            );
+                        }
+                        for line in &report.skipped {
+                            ui.label(RichText::new(format!("•  {line}")).color(TEXT_DIM));
+                        }
+                    });
+                ui.add_space(12.0);
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), 40.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        if widgets::action_button(ui, None, None, "Done", Tone::Primary, 38.0)
+                            .clicked()
+                        {
+                            done = true;
+                        }
+                    },
+                );
+            });
+        if done || !open {
+            self.import.report = None;
         }
     }
 
@@ -795,6 +1368,42 @@ fn summary_ui(ui: &mut Ui, summary: &ImportSummary) {
                     None,
                 );
             }
+            if !summary.hotkeys.is_empty() {
+                widgets::pill(
+                    ui,
+                    &format!("{} hotkeys", summary.hotkeys.len()),
+                    TEXT_DIM,
+                    SURFACE_HI,
+                    None,
+                );
+            }
+            if let Some(t) = summary.transition {
+                widgets::pill(
+                    ui,
+                    &format!(
+                        "{} {} ms",
+                        match (t.kind, &summary.obs_transition) {
+                            (TransitionKind::Obs, Some(d)) => d.name.as_str(),
+                            (TransitionKind::Cut, _) => "Cut",
+                            _ => "Fade",
+                        },
+                        t.duration_ms
+                    ),
+                    TEXT_DIM,
+                    SURFACE_HI,
+                    None,
+                );
+            }
+            if !summary.not_imported.is_empty() {
+                widgets::pill(
+                    ui,
+                    &format!("{} not supported yet", summary.not_imported.len()),
+                    MUTED,
+                    SURFACE_HI,
+                    None,
+                )
+                .on_hover_text(summary.not_imported.join("\n"));
+            }
         });
         ui.add_space(8.0);
         ui.scope(|ui| {
@@ -859,14 +1468,30 @@ fn profile_ui(ui: &mut Ui, p: &ProfileSettings) {
                 if let Some(path) = &p.recording_path {
                     row(ui, "Recordings", path.clone());
                 }
-                if let (Some((w, h)), fps) = (p.base_resolution, p.fps) {
+                if !p.hotkeys.is_empty() {
+                    row(ui, "Hotkeys", format!("{}", p.hotkeys.len()));
+                }
+                if let Some(v) = p.video() {
                     row(
                         ui,
-                        "Canvas",
-                        format!(
-                            "{w}×{h}{}",
-                            fps.map(|f| format!(" @ {f}")).unwrap_or_default()
-                        ),
+                        "Video",
+                        if (v.base_w, v.base_h) == (v.out_w, v.out_h) {
+                            format!(
+                                "{}×{} @ {} fps",
+                                v.base_w,
+                                v.base_h,
+                                crate::core::video::fps_label(v.fps_num, v.fps_den)
+                            )
+                        } else {
+                            format!(
+                                "{}×{} → {}×{} @ {} fps",
+                                v.base_w,
+                                v.base_h,
+                                v.out_w,
+                                v.out_h,
+                                crate::core::video::fps_label(v.fps_num, v.fps_den)
+                            )
+                        },
                     );
                 }
             });
@@ -937,6 +1562,7 @@ fn build_scene(scene: &ImportedScene, obs_canvas: Option<(f32, f32)>, rescale: b
         if let Some(last) = s.items.last_mut() {
             last.visible = it.visible;
             last.locked = it.locked;
+            last.blend = it.blend;
             if let Some((t, canvas)) = it.transform {
                 last.transform = Some(if rescale {
                     let (w, h) = canvas.or(obs_canvas).unwrap_or((1920.0, 1080.0));

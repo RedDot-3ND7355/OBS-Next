@@ -11,7 +11,12 @@ pub struct HwVideo {
 }
 
 impl HwVideo {
-    pub fn new(_luid: (u32, i32), _w: u32, _h: u32, _fps: u32) -> Result<Self, String> {
+    pub fn new(
+        _luid: (u32, i32),
+        _canvas: (u32, u32),
+        _output: (u32, u32),
+        _fps: (u32, u32),
+    ) -> Result<Self, String> {
         Err("hardware encoding via Media Foundation is Windows-only".into())
     }
 }

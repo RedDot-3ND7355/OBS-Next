@@ -138,9 +138,12 @@ impl ObsNextApp {
             };
             match live {
                 Some(tex) => {
+                    // Letterbox canvases that aren't 16:9 (vertical, ultrawide).
+                    p.rect_filled(thumb, 7.0, Color32::BLACK);
+                    let (cw, ch) = crate::core::video::canvas_f();
                     p.image(
                         tex,
-                        thumb,
+                        widgets::fit_aspect(thumb, cw / ch),
                         Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                         Color32::WHITE,
                     );
@@ -165,7 +168,8 @@ impl ObsNextApp {
                 let sub = widgets::elided(
                     ui,
                     &format!(
-                        "1080p60 · {n_src} source{}",
+                        "{} · {n_src} source{}",
+                        crate::core::video::current().label(),
                         if n_src == 1 { "" } else { "s" }
                     ),
                     font(12.0),

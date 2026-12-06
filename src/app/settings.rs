@@ -55,7 +55,7 @@ impl SettingsPage {
             SettingsPage::Stream => "Accounts and stream keys for your destinations.",
             SettingsPage::Output => "Configure where and how your stream is encoded and delivered.",
             SettingsPage::Audio => "Devices, sample rate and monitoring.",
-            SettingsPage::Video => "Scene transitions and canvas.",
+            SettingsPage::Video => "Resolution, frame rate and scene transitions.",
             SettingsPage::Hotkeys => "Global shortcuts: stream, record, scenes, audio and sources.",
             SettingsPage::Advanced => "Remote control (WebSocket) and other advanced options.",
 
@@ -904,6 +904,8 @@ impl ObsNextApp {
     // ---- Video page -----------------------------------------------------
 
     fn video_settings(&mut self, ui: &mut Ui) {
+        self.video_card(ui);
+        ui.add_space(16.0);
         let mut changed = false;
         settings_card(ui, "Scene transition", |ui| {
             ui.label(
@@ -918,9 +920,18 @@ impl ObsNextApp {
                 .show(ui, |ui| {
                     ui.label(RichText::new("Transition").color(TEXT_DIM));
                     ui.horizontal(|ui| {
-                        for (kind, label) in
-                            [(TransitionKind::Fade, "Fade"), (TransitionKind::Cut, "Cut")]
-                        {
+                        let obs_label = self
+                            .obs_transition
+                            .as_ref()
+                            .map(|d| format!("{} (OBS)", d.name));
+                        let mut kinds = vec![
+                            (TransitionKind::Fade, "Fade".to_string()),
+                            (TransitionKind::Cut, "Cut".to_string()),
+                        ];
+                        if let Some(label) = obs_label {
+                            kinds.push((TransitionKind::Obs, label));
+                        }
+                        for (kind, label) in kinds {
                             if ui
                                 .selectable_label(self.transition.kind == kind, label)
                                 .clicked()
@@ -931,7 +942,20 @@ impl ObsNextApp {
                         }
                     });
                     ui.end_row();
-                    if self.transition.kind == TransitionKind::Fade {
+                    if self.transition.kind == TransitionKind::Obs {
+                        let status = match (&self.obs_tr, self.obs_transition_ready()) {
+                            (_, Some(_)) => "Runs in the plugin host. Fixed-length transitions (stinger) use their own timing.".to_string(),
+                            (Some(t), None) => match crate::core::plugin_runtime::source_error(t.id) {
+                                Some(e) => format!("Can't run right now ({e}); a fade is used instead."),
+                                None => "Starting in the plugin host… a fade is used until it's ready.".to_string(),
+                            },
+                            (None, None) => "Needs OBS Studio's plugins (Settings → Plugins); a fade is used until then.".to_string(),
+                        };
+                        ui.label("");
+                        ui.label(RichText::new(status).color(TEXT_DIM));
+                        ui.end_row();
+                    }
+                    if matches!(self.transition.kind, TransitionKind::Fade | TransitionKind::Obs) {
                         ui.label(RichText::new("Duration").color(TEXT_DIM));
                         let r = ui.add(
                             egui::Slider::new(&mut self.transition.duration_ms, 50..=2000)
@@ -944,18 +968,7 @@ impl ObsNextApp {
                     }
                 });
         });
-        ui.add_space(16.0);
-        settings_card(ui, "Canvas", |ui| {
-            ui.label(
-                RichText::new(format!(
-                    "{}×{} at {} fps. Imported scenes are rescaled from their OBS canvas.",
-                    crate::core::gpu::CANVAS_W,
-                    crate::core::gpu::CANVAS_H,
-                    crate::core::ffmpeg::FPS
-                ))
-                .color(TEXT_DIM),
-            );
-        });
+
         if changed {
             self.save_settings_quietly();
         }

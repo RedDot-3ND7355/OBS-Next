@@ -1,13 +1,14 @@
 //! GPU compositor (wgpu).
 //!
-//! Renders scenes into 1920×1080 canvas textures on the same wgpu device that
+//! Renders scenes into canvas textures (Settings → Video base resolution) on the same wgpu device that
 //! egui uses. The canvases are registered as egui textures, so the Preview /
 //! Program panels and scene thumbnails display them with zero copies.
 //!
 //! While encoding, the Program canvas is also converted to **NV12 on the GPU**
-//! (BT.709, limited range — what H.264 encoders consume natively) and read
-//! back: 3.1 MB per frame instead of 8.3 MB of RGBA, and no CPU colour
-//! conversion in FFmpeg.
+//! at the output resolution (BT.709, limited range — what H.264 encoders
+//! consume natively; scaled in the same pass) and read back: 3.1 MB per
+//! 1080p frame instead of 8.3 MB of RGBA, and no CPU colour conversion in
+//! FFmpeg.
 //!
 //! The compositor owns only `wgpu::Device` / `wgpu::Queue` (both `Send`), so it
 //! runs on the engine's render thread, independent of the UI.
@@ -15,12 +16,11 @@
 use super::capture::{CapturedFrame, ADAPTER_LUID, GPU_INTEROP};
 use eframe::egui_wgpu::RenderState;
 use eframe::wgpu;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub const CANVAS_W: u32 = 1920;
-pub const CANVAS_H: u32 = 1080;
 /// sRGB format: sampling decodes to linear, writing re-encodes, so colours pass
 /// through untouched and blending happens in linear light.
 const CANVAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -29,12 +29,10 @@ const CANVAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const CANVAS_RAW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
 
-/// Size of one tightly packed NV12 frame.
-pub const NV12_FRAME_BYTES: usize = (CANVAS_W * CANVAS_H * 3 / 2) as usize;
 /// Row pitch for texture→buffer copies must be a multiple of 256.
-const PADDED_ROW: u32 = 2048;
-const Y_PLANE_BYTES: u64 = PADDED_ROW as u64 * CANVAS_H as u64;
-const UV_PLANE_BYTES: u64 = PADDED_ROW as u64 * (CANVAS_H / 2) as u64;
+fn padded_row(width: u32) -> u32 {
+    (width + 255) & !255
+}
 
 const COMPOSITE_SHADER: &str = r#"
 struct Quad {
@@ -147,9 +145,89 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         rgb = rgb * quad.mul.rgb + quad.add.rgb;
         c = vec4<f32>(pow(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2)), c.a);
     }
-    return vec4<f32>(c.rgb, a * quad.params.x);
+    let out_a = a * quad.params.x;
+    // Blend modes other than Normal use OBS's equations, which expect
+    // premultiplied colour.
+    if (quad.params.w > 0.5) {
+        return vec4<f32>(c.rgb * out_a, out_a);
+    }
+    return vec4<f32>(c.rgb, out_a);
 }
 "#;
+
+/// How a scene item mixes with what's under it (OBS's blend modes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Additive,
+    Subtract,
+    Screen,
+    Multiply,
+    Lighten,
+    Darken,
+}
+
+impl BlendMode {
+    pub const ALL: [BlendMode; 7] = [
+        BlendMode::Normal,
+        BlendMode::Additive,
+        BlendMode::Subtract,
+        BlendMode::Screen,
+        BlendMode::Multiply,
+        BlendMode::Lighten,
+        BlendMode::Darken,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BlendMode::Normal => "Normal",
+            BlendMode::Additive => "Additive",
+            BlendMode::Subtract => "Subtract",
+            BlendMode::Screen => "Screen",
+            BlendMode::Multiply => "Multiply",
+            BlendMode::Lighten => "Lighten",
+            BlendMode::Darken => "Darken",
+        }
+    }
+
+    /// OBS's `blend_type` value.
+    pub fn from_obs(s: &str) -> Self {
+        match s {
+            "additive" => BlendMode::Additive,
+            "subtract" => BlendMode::Subtract,
+            "screen" => BlendMode::Screen,
+            "multiply" => BlendMode::Multiply,
+            "lighten" => BlendMode::Lighten,
+            "darken" => BlendMode::Darken,
+            _ => BlendMode::Normal,
+        }
+    }
+
+    /// GPU blend state, matching OBS (premultiplied source; the canvas'
+    /// alpha always composites "over").
+    fn state(self) -> wgpu::BlendState {
+        use wgpu::{BlendComponent as C, BlendFactor as F, BlendOperation as O};
+        let comp = |src_factor, dst_factor, operation| C {
+            src_factor,
+            dst_factor,
+            operation,
+        };
+        let over = comp(F::One, F::OneMinusSrcAlpha, O::Add);
+        let color = match self {
+            BlendMode::Normal => return wgpu::BlendState::ALPHA_BLENDING,
+            BlendMode::Additive => comp(F::One, F::One, O::Add),
+            BlendMode::Subtract => comp(F::One, F::One, O::ReverseSubtract),
+            BlendMode::Screen => comp(F::One, F::OneMinusSrc, O::Add),
+            BlendMode::Multiply => comp(F::Dst, F::OneMinusSrcAlpha, O::Add),
+            // Min/max take no factors (they must be One).
+            BlendMode::Lighten => comp(F::One, F::One, O::Max),
+            BlendMode::Darken => comp(F::One, F::One, O::Min),
+        };
+        wgpu::BlendState { color, alpha: over }
+    }
+}
 
 /// RGB → NV12 (BT.709, limited range). The UV pass renders at half size; its
 /// pixel centres sit between four luma pixels, so one bilinear sample is the
@@ -210,6 +288,7 @@ pub struct PlanItem {
     /// Nested scenes / groups this item sits in, innermost first:
     /// (that item's transform, size of the scene/group it scales).
     pub parents: Vec<(super::transform::Transform, (u32, u32))>,
+    pub blend: BlendMode,
 }
 
 /// Scene transition in progress on Program.
@@ -240,6 +319,29 @@ pub struct RenderPlan {
     /// Studio mode only.
     pub preview: Option<Vec<PlanItem>>,
     pub transition: Option<TransitionPlan>,
+    /// An OBS transition (stinger, swipe…) running in the plugin host.
+    pub obs_transition: Option<ObsTransitionPlan>,
+}
+
+/// An OBS transition on Program: both scenes are drawn offscreen and copied
+/// into the plugin host's feed textures; Program shows what the transition
+/// renders from them (the outgoing scene until its first frame arrives).
+#[derive(Clone)]
+pub struct ObsTransitionPlan {
+    pub from: Vec<PlanItem>,
+    pub to: Vec<PlanItem>,
+    /// Feed textures: [outgoing, incoming].
+    pub feeds: Arc<super::capture::SharedTextures>,
+    /// The transition's own frame, once it has one for this transition.
+    pub output: Option<PlanItem>,
+}
+
+/// Where `draw` renders: a visible canvas, or one of the offscreen scenes
+/// for OBS transitions.
+#[derive(Clone, Copy)]
+enum Target {
+    Canvas(Canvas),
+    Feed(usize),
 }
 
 /// Uniform slot stride (wgpu's minimum dynamic-offset alignment).
@@ -295,7 +397,8 @@ struct Nv12Converter {
 pub struct GpuCompositor {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipeline: wgpu::RenderPipeline,
+    /// One per blend mode (`BlendMode::ALL` order).
+    pipelines: Vec<wgpu::RenderPipeline>,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     canvases: [CanvasTarget; 2],
@@ -312,11 +415,19 @@ pub struct GpuCompositor {
     /// Hardware-encoder canvas ring (opened from the encoder's D3D11 device):
     /// (generation, textures).
     hw_ring: Option<(u64, Vec<wgpu::Texture>)>,
+    /// OBS transitions: offscreen outgoing/incoming scenes, and the plugin
+    /// host's feed textures they're copied into: (generation, textures).
+    feed_canvases: Option<[CanvasTarget; 2]>,
+    feed_targets: Option<(u64, Vec<wgpu::Texture>)>,
     hw_counter: usize,
     /// Per-draw quads (dynamic offsets), so one source can be drawn with
     /// different transforms on Program, Preview and during transitions.
     draw_uniforms: wgpu::Buffer,
     draw_cursor: u64,
+    /// Canvas size (base resolution) these textures were made for.
+    base: (u32, u32),
+    /// NV12 / encoder size (output resolution).
+    out: (u32, u32),
 }
 
 impl GpuCompositor {
@@ -349,17 +460,22 @@ impl GpuCompositor {
             ],
         });
 
-        let pipeline = make_pipeline(
-            &device,
-            "compositor pipeline",
-            &layout,
-            &shader,
-            "vs_main",
-            "fs_main",
-            CANVAS_FORMAT,
-            wgpu::PrimitiveTopology::TriangleStrip,
-            Some(wgpu::BlendState::ALPHA_BLENDING),
-        );
+        let pipelines = BlendMode::ALL
+            .iter()
+            .map(|mode| {
+                make_pipeline(
+                    &device,
+                    "compositor pipeline",
+                    &layout,
+                    &shader,
+                    "vs_main",
+                    "fs_main",
+                    CANVAS_FORMAT,
+                    wgpu::PrimitiveTopology::TriangleStrip,
+                    Some(mode.state()),
+                )
+            })
+            .collect();
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("compositor sampler"),
@@ -368,9 +484,11 @@ impl GpuCompositor {
             ..Default::default()
         });
 
+        let base = super::video::canvas();
+        let out = super::video::output();
         let canvases = [
-            make_canvas(&device, "program canvas"),
-            make_canvas(&device, "preview canvas"),
+            make_canvas(&device, "program canvas", base),
+            make_canvas(&device, "preview canvas", base),
         ];
         let egui_ids = {
             let mut renderer = render_state.renderer.write();
@@ -392,6 +510,7 @@ impl GpuCompositor {
             &device,
             &canvases[Canvas::Program as usize].texture,
             &sampler,
+            out,
         );
 
         // Zero-copy capture needs wgpu on DX12 (to open D3D11 shared handles).
@@ -411,7 +530,7 @@ impl GpuCompositor {
         Self {
             device,
             queue,
-            pipeline,
+            pipelines,
             layout,
             sampler,
             canvases,
@@ -424,9 +543,21 @@ impl GpuCompositor {
             interop,
             hw_ring: None,
             hw_counter: 0,
+            feed_canvases: None,
+            feed_targets: None,
             draw_uniforms,
             draw_cursor: 0,
+            base,
+            out,
         }
+    }
+
+    /// Bytes per NV12 row in the readback buffer, and the Y plane's size.
+    fn readback_layout(&self) -> (u32, u64, u64) {
+        let row = padded_row(self.out.0);
+        let y = row as u64 * self.out.1 as u64;
+        let uv = row as u64 * (self.out.1 / 2) as u64;
+        (row, y, uv)
     }
 
     /// LUID of the GPU wgpu runs on (DX12 only), so the hardware encoder can
@@ -452,11 +583,16 @@ impl GpuCompositor {
         self.set_readback(encode);
         let hw_targets = hw_ring.and_then(|ring| self.ensure_hw_ring(ring));
 
+        let obs = plan.obs_transition.as_ref();
         let all = plan
             .program
             .iter()
             .chain(plan.preview.iter().flatten())
-            .chain(plan.transition.iter().flat_map(|t| t.from.iter()));
+            .chain(plan.transition.iter().flat_map(|t| t.from.iter()))
+            .chain(
+                obs.into_iter()
+                    .flat_map(|o| o.from.iter().chain(o.to.iter()).chain(o.output.iter())),
+            );
         for item in all.clone() {
             self.upload(item);
         }
@@ -476,10 +612,31 @@ impl GpuCompositor {
             .as_ref()
             .map(|t| (t.from.as_slice(), 1.0 - t.progress()))
             .filter(|(_, o)| *o > 0.0);
-        self.has_content[Canvas::Program as usize] =
-            self.draw(&mut encoder, Canvas::Program, &plan.program, fading);
+        // OBS transition: both scenes offscreen → the helper's feeds;
+        // Program shows the transition's output.
+        let feeds_ready = obs.is_some_and(|o| self.ensure_feeds(&o.feeds));
+        let mut fed = false;
+        let program_items: &[PlanItem] = match obs {
+            Some(o) if feeds_ready => {
+                self.draw(&mut encoder, Target::Feed(0), &o.from, None);
+                self.draw(&mut encoder, Target::Feed(1), &o.to, None);
+                self.copy_feeds(&mut encoder);
+                fed = true;
+                match &o.output {
+                    Some(out) => std::slice::from_ref(out),
+                    None => &o.from,
+                }
+            }
+            _ => &plan.program,
+        };
+        self.has_content[Canvas::Program as usize] = self.draw(
+            &mut encoder,
+            Target::Canvas(Canvas::Program),
+            program_items,
+            fading,
+        );
         self.has_content[Canvas::Preview as usize] = match &plan.preview {
-            Some(items) => self.draw(&mut encoder, Canvas::Preview, items, None),
+            Some(items) => self.draw(&mut encoder, Target::Canvas(Canvas::Preview), items, None),
             None => false,
         };
 
@@ -491,22 +648,18 @@ impl GpuCompositor {
                 .iter()
                 .position(|s| s.state.load(Ordering::Acquire) == SLOT_FREE)
             {
+                let (row, y_bytes, _) = self.readback_layout();
+                let (ow, oh) = self.out;
                 let slot = &mut self.readback[i];
-                copy_plane(
-                    &mut encoder,
-                    &self.nv12.y_tex,
-                    &slot.buffer,
-                    0,
-                    CANVAS_W,
-                    CANVAS_H,
-                );
+                copy_plane(&mut encoder, &self.nv12.y_tex, &slot.buffer, 0, ow, oh, row);
                 copy_plane(
                     &mut encoder,
                     &self.nv12.uv_tex,
                     &slot.buffer,
-                    Y_PLANE_BYTES,
-                    CANVAS_W / 2,
-                    CANVAS_H / 2,
+                    y_bytes,
+                    ow / 2,
+                    oh / 2,
+                    row,
                 );
                 slot.state.store(SLOT_PENDING, Ordering::Release);
                 self.readback_counter += 1;
@@ -536,8 +689,8 @@ impl GpuCompositor {
                         aspect: wgpu::TextureAspect::All,
                     },
                     wgpu::Extent3d {
-                        width: CANVAS_W,
-                        height: CANVAS_H,
+                        width: self.base.0,
+                        height: self.base.1,
                         depth_or_array_layers: 1,
                     },
                 );
@@ -547,9 +700,9 @@ impl GpuCompositor {
 
         self.queue.submit(Some(encoder.finish()));
 
-        if hw_slot.is_some() {
-            // The encoder reads the ring from another API (D3D11), so the copy
-            // must be complete before we hand over the slot.
+        if hw_slot.is_some() || fed {
+            // The encoder / plugin host read these from another API (D3D11),
+            // so the copies must be complete before they look.
             let _ = self.device.poll(wgpu::Maintain::Wait);
         }
 
@@ -576,6 +729,11 @@ impl GpuCompositor {
     /// Open the hardware encoder's ring (once per generation). Returns its size.
     fn ensure_hw_ring(&mut self, ring: &super::capture::SharedTextures) -> Option<usize> {
         if self.hw_ring.as_ref().map(|(g, _)| *g) != Some(ring.generation) {
+            // A ring made for another canvas size can't take our copy.
+            if (ring.width, ring.height) != self.base {
+                self.hw_ring = None;
+                return None;
+            }
             let interop = self.interop.as_ref()?;
             let opened: Result<Vec<_>, String> = ring
                 .handles
@@ -603,14 +761,85 @@ impl GpuCompositor {
         self.hw_ring.as_ref().map(|(_, t)| t.len())
     }
 
+    /// Offscreen scene canvases and the plugin host's feed textures (opened
+    /// once per generation). False if they can't be used.
+    fn ensure_feeds(&mut self, feeds: &super::capture::SharedTextures) -> bool {
+        if (feeds.width, feeds.height) != self.base || feeds.handles.len() != 2 {
+            return false;
+        }
+        if self.feed_targets.as_ref().map(|(g, _)| *g) != Some(feeds.generation) {
+            let Some(interop) = self.interop.as_ref() else {
+                return false;
+            };
+            let opened: Result<Vec<_>, String> = feeds
+                .handles
+                .iter()
+                .map(|&h| {
+                    interop.import(
+                        &self.device,
+                        h,
+                        feeds.width,
+                        feeds.height,
+                        CANVAS_RAW_FORMAT,
+                        wgpu::TextureUsages::COPY_DST,
+                    )
+                })
+                .collect();
+            match opened {
+                Ok(t) => self.feed_targets = Some((feeds.generation, t)),
+                Err(e) => {
+                    eprintln!("couldn't open the OBS transition feeds: {e}");
+                    self.feed_targets = None;
+                    return false;
+                }
+            }
+        }
+        if self.feed_canvases.is_none() {
+            self.feed_canvases = Some([
+                make_canvas(&self.device, "transition from", self.base),
+                make_canvas(&self.device, "transition to", self.base),
+            ]);
+        }
+        true
+    }
+
+    /// Copy the offscreen scenes into the feed textures.
+    fn copy_feeds(&self, encoder: &mut wgpu::CommandEncoder) {
+        let (Some(canvases), Some((_, targets))) = (&self.feed_canvases, &self.feed_targets) else {
+            return;
+        };
+        for (canvas, target) in canvases.iter().zip(targets) {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &canvas.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: self.base.0,
+                    height: self.base.1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+
     /// Readback buffers (~10 MB) exist only while encoding.
     fn set_readback(&mut self, on: bool) {
         if on && self.readback.is_empty() {
+            let (_, y_bytes, uv_bytes) = self.readback_layout();
             self.readback = (0..READBACK_SLOTS)
                 .map(|_| ReadbackSlot {
                     buffer: self.device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("nv12 readback"),
-                        size: Y_PLANE_BYTES + UV_PLANE_BYTES,
+                        size: y_bytes + uv_bytes,
                         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                         mapped_at_creation: false,
                     }),
@@ -636,21 +865,24 @@ impl GpuCompositor {
             .collect();
         ready.sort_by_key(|&i| self.readback[i].order);
 
+        let (row, y_bytes, _) = self.readback_layout();
+        let (ow, oh) = (self.out.0 as usize, self.out.1 as usize);
+        let row = row as usize;
         let mut newest = None;
         for i in ready {
             let slot = &self.readback[i];
             {
                 let view = slot.buffer.slice(..).get_mapped_range();
-                let mut out = Vec::with_capacity(NV12_FRAME_BYTES);
+                let mut out = Vec::with_capacity(ow * oh * 3 / 2);
                 // Strip the 256-byte row padding from both planes.
-                for y in 0..CANVAS_H as usize {
-                    let start = y * PADDED_ROW as usize;
-                    out.extend_from_slice(&view[start..start + CANVAS_W as usize]);
+                for y in 0..oh {
+                    let start = y * row;
+                    out.extend_from_slice(&view[start..start + ow]);
                 }
-                let uv_base = Y_PLANE_BYTES as usize;
-                for y in 0..(CANVAS_H / 2) as usize {
-                    let start = uv_base + y * PADDED_ROW as usize;
-                    out.extend_from_slice(&view[start..start + CANVAS_W as usize]);
+                let uv_base = y_bytes as usize;
+                for y in 0..oh / 2 {
+                    let start = uv_base + y * row;
+                    out.extend_from_slice(&view[start..start + ow]);
                 }
                 newest = Some(out);
             }
@@ -833,7 +1065,7 @@ impl GpuCompositor {
     fn draw(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        canvas: Canvas,
+        target: Target,
         items: &[PlanItem],
         overlay: Option<(&[PlanItem], f32)>,
     ) -> bool {
@@ -842,8 +1074,8 @@ impl GpuCompositor {
                 .into_iter()
                 .flat_map(|(list, o)| list.iter().map(move |it| (it, o))),
         );
-        // (source id, uniform offset)
-        let mut draws: Vec<(u64, u32)> = Vec::new();
+        // (source id, uniform offset, blend mode)
+        let mut draws: Vec<(u64, u32, BlendMode)> = Vec::new();
         let mut bytes: Vec<u8> = Vec::new();
         let first = self.draw_cursor;
         for (item, opacity) in layers {
@@ -881,7 +1113,7 @@ impl GpuCompositor {
                 opacity * fx.opacity,
                 if item.keep_alpha || keyed { 1.0 } else { 0.0 },
                 if fx.color { 1.0 } else { 0.0 },
-                0.0,
+                if item.blend == BlendMode::Normal { 0.0 } else { 1.0 },
                 fx.gamma, fx.contrast, fx.brightness, fx.saturation,
                 fx.hue, fx.sharpness, fx.key_mode as f32, 0.0,
                 fx.multiply[0], fx.multiply[1], fx.multiply[2], 0.0,
@@ -894,7 +1126,7 @@ impl GpuCompositor {
             let offset = self.draw_cursor * DRAW_STRIDE;
             bytes.resize(((self.draw_cursor - first) * DRAW_STRIDE) as usize, 0);
             bytes.extend(quad.iter().flat_map(|v| v.to_le_bytes()));
-            draws.push((item.id, offset as u32));
+            draws.push((item.id, offset as u32, item.blend));
             self.draw_cursor += 1;
         }
         if !bytes.is_empty() {
@@ -902,10 +1134,17 @@ impl GpuCompositor {
                 .write_buffer(&self.draw_uniforms, first * DRAW_STRIDE, &bytes);
         }
 
+        let view = match target {
+            Target::Canvas(c) => &self.canvases[c as usize].view,
+            Target::Feed(i) => match &self.feed_canvases {
+                Some(f) => &f[i.min(1)].view,
+                None => return false,
+            },
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("compositor pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.canvases[canvas as usize].view,
+                view,
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -916,8 +1155,13 @@ impl GpuCompositor {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        pass.set_pipeline(&self.pipeline);
-        for (id, offset) in &draws {
+        let mut current: Option<BlendMode> = None;
+        for (id, offset, blend) in &draws {
+            if current != Some(*blend) {
+                let i = BlendMode::ALL.iter().position(|m| m == blend).unwrap_or(0);
+                pass.set_pipeline(&self.pipelines[i]);
+                current = Some(*blend);
+            }
             if let Some(src) = self.sources.get(id) {
                 pass.set_bind_group(0, &src.bind_groups[src.active], &[*offset]);
                 pass.draw(0..4, 0..1);
@@ -928,7 +1172,13 @@ impl GpuCompositor {
 }
 
 impl Nv12Converter {
-    fn new(device: &wgpu::Device, program: &wgpu::Texture, sampler: &wgpu::Sampler) -> Self {
+    /// Planes at the output size: sampling the canvas scales it (bilinear).
+    fn new(
+        device: &wgpu::Device,
+        program: &wgpu::Texture,
+        sampler: &wgpu::Sampler,
+        (ow, oh): (u32, u32),
+    ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nv12 shader"),
             source: wgpu::ShaderSource::Wgsl(NV12_SHADER.into()),
@@ -975,13 +1225,8 @@ impl Nv12Converter {
             let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
             (tex, view)
         };
-        let (y_tex, y_view) = plane("nv12 Y", CANVAS_W, CANVAS_H, wgpu::TextureFormat::R8Unorm);
-        let (uv_tex, uv_view) = plane(
-            "nv12 UV",
-            CANVAS_W / 2,
-            CANVAS_H / 2,
-            wgpu::TextureFormat::Rg8Unorm,
-        );
+        let (y_tex, y_view) = plane("nv12 Y", ow, oh, wgpu::TextureFormat::R8Unorm);
+        let (uv_tex, uv_view) = plane("nv12 UV", ow / 2, oh / 2, wgpu::TextureFormat::Rg8Unorm);
 
         let y_pipeline = make_pipeline(
             device,
@@ -1045,12 +1290,12 @@ impl Nv12Converter {
 
 // ---- helpers ----------------------------------------------------------------
 
-fn make_canvas(device: &wgpu::Device, label: &str) -> CanvasTarget {
+fn make_canvas(device: &wgpu::Device, label: &str, (w, h): (u32, u32)) -> CanvasTarget {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
-            width: CANVAS_W,
-            height: CANVAS_H,
+            width: w,
+            height: h,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -1136,8 +1381,9 @@ fn make_pipeline(
     })
 }
 
-/// Copy one NV12 plane (`w` texels wide; 1 or 2 bytes each → `CANVAS_W` bytes
-/// per row either way) into the readback buffer at `offset`.
+/// Copy one NV12 plane (`w` texels wide; 1 or 2 bytes each → the output
+/// width in bytes either way) into the readback buffer at `offset`, rows
+/// `row` bytes apart.
 fn copy_plane(
     encoder: &mut wgpu::CommandEncoder,
     texture: &wgpu::Texture,
@@ -1145,6 +1391,7 @@ fn copy_plane(
     offset: u64,
     w: u32,
     h: u32,
+    row: u32,
 ) {
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
@@ -1157,7 +1404,7 @@ fn copy_plane(
             buffer,
             layout: wgpu::TexelCopyBufferLayout {
                 offset,
-                bytes_per_row: Some(PADDED_ROW),
+                bytes_per_row: Some(row),
                 rows_per_image: Some(h),
             },
         },

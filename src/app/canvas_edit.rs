@@ -4,7 +4,6 @@
 //! it), arrow keys nudge 1 px (Shift: 10 px). Locked items can't move.
 
 use super::*;
-use crate::core::gpu::{CANVAS_H, CANVAS_W};
 use crate::core::transform::{
     fit_transform, Bounds, Transform, ALIGN_BOTTOM, ALIGN_LEFT, ALIGN_RIGHT, ALIGN_TOP,
 };
@@ -74,17 +73,17 @@ impl ObsNextApp {
         };
         let to_canvas = |p: Pos2| -> [f32; 2] {
             [
-                (p.x - rect.left()) / rect.width() * CANVAS_W as f32,
-                (p.y - rect.top()) / rect.height() * CANVAS_H as f32,
+                (p.x - rect.left()) / rect.width() * crate::core::video::canvas_f().0,
+                (p.y - rect.top()) / rect.height() * crate::core::video::canvas_f().1,
             ]
         };
         let to_screen = |p: [f32; 2]| -> Pos2 {
             pos2(
-                rect.left() + p[0] / CANVAS_W as f32 * rect.width(),
-                rect.top() + p[1] / CANVAS_H as f32 * rect.height(),
+                rect.left() + p[0] / crate::core::video::canvas_f().0 * rect.width(),
+                rect.top() + p[1] / crate::core::video::canvas_f().1 * rect.height(),
             )
         };
-        let px_per_canvas = rect.width() / CANVAS_W as f32;
+        let px_per_canvas = rect.width() / crate::core::video::canvas_f().0;
 
         let resp = ui.interact(
             rect,
@@ -158,7 +157,7 @@ impl ObsNextApp {
             if d.scene == scene {
                 let p = to_canvas(m);
                 let snap = SNAP_PX / px_per_canvas;
-                let (cw, ch) = (CANVAS_W as f32, CANVAS_H as f32);
+                let (cw, ch) = crate::core::video::canvas_f();
                 let mut t = d.start;
                 match d.mode {
                     Mode::Move => {
@@ -428,7 +427,7 @@ impl ObsNextApp {
         );
         ui.label(RichText::new(&name).font(font_sb(13.0)).color(TEXT));
         ui.separator();
-        let (cw, ch) = (CANVAS_W as f32, CANVAS_H as f32);
+        let (cw, ch) = crate::core::video::canvas_f();
         let mut set: Option<Option<Transform>> = None;
 
         ui.add_enabled_ui(!locked, |ui| {
@@ -569,6 +568,8 @@ impl ObsNextApp {
             item.locked,
             item.source.is_plugin(),
         );
+        let blend_before = item.blend;
+        let mut blend = blend_before;
         let before = t;
         let mut open = true;
         let mut reset = false;
@@ -719,6 +720,16 @@ impl ObsNextApp {
                                 }
                             });
                             ui.end_row();
+
+                            label(ui, "Blend mode");
+                            egui::ComboBox::from_id_salt(("blend", id))
+                                .selected_text(blend.label())
+                                .show_ui(ui, |ui| {
+                                    for mode in crate::core::gpu::BlendMode::ALL {
+                                        ui.selectable_value(&mut blend, mode, mode.label());
+                                    }
+                                });
+                            ui.end_row();
                         });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -726,9 +737,10 @@ impl ObsNextApp {
                             reset = true;
                         }
                         ui.label(
-                            RichText::new(format!(
-                                "Source: {w}×{h} px · canvas {CANVAS_W}×{CANVAS_H}"
-                            ))
+                            RichText::new({
+                                let (cw, ch) = crate::core::video::canvas();
+                                format!("Source: {w}×{h} px · canvas {cw}×{ch}")
+                            })
                             .font(font(12.0))
                             .color(MUTED),
                         );
@@ -736,6 +748,11 @@ impl ObsNextApp {
                 });
             });
 
+        if blend != blend_before && !locked {
+            if let Some(item) = self.compositor.scenes[scene].items.get_mut(j) {
+                item.blend = blend;
+            }
+        }
         if reset {
             self.set_item_transform(scene, j, plugin.then(Transform::default));
         } else if t != before {

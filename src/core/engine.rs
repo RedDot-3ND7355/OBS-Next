@@ -11,7 +11,7 @@
 
 use super::audio::ChannelFeed;
 use super::audio_bus::AudioBus;
-use super::ffmpeg::{EncodeManager, SessionEnded, FPS};
+use super::ffmpeg::{EncodeManager, SessionEnded};
 use super::gpu::{Canvas, GpuCompositor, RenderPlan};
 use eframe::egui_wgpu::RenderState;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,6 +39,7 @@ pub struct Engine {
     audio: Arc<AudioBus>,
     egui_ids: [egui::TextureId; 2],
     render_state: RenderState,
+    ctx: egui::Context,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -59,21 +60,61 @@ impl Engine {
             vcam: Mutex::new(None),
         });
 
-        let thread = {
-            let shared = shared.clone();
-            std::thread::Builder::new()
-                .name("render".into())
-                .spawn(move || render_loop(compositor, shared, ctx))
-                .ok()
-        };
+        let thread = spawn_render(compositor, shared.clone(), ctx.clone());
 
         Self {
             shared,
             audio,
             egui_ids,
             render_state: render_state.clone(),
+            ctx,
             thread,
         }
+    }
+
+    /// Change the base/output resolution and frame rate. Refused while
+    /// streaming or recording (like OBS Studio). The render thread is
+    /// stopped, the canvases are made again at the new size, and it restarts;
+    /// the virtual camera, if on, comes back at the new size.
+    pub fn set_video(&mut self, v: super::video::VideoSettings) -> Result<(), String> {
+        let v = v.sanitized();
+        if v == super::video::current() {
+            return Ok(());
+        }
+        if self.encoders().is_active() {
+            return Err("Stop streaming and recording before changing video settings".into());
+        }
+        let vcam_was_on = lock(&self.shared.vcam).take().is_some();
+
+        self.shared.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        {
+            let mut renderer = self.render_state.renderer.write();
+            for id in &self.egui_ids {
+                renderer.free_texture(id);
+            }
+        }
+        for flag in &self.shared.has_content {
+            flag.store(false, Ordering::Relaxed);
+        }
+
+        super::video::store(v);
+        self.encoders().reset_hw();
+        let compositor = GpuCompositor::new(&self.render_state);
+        self.egui_ids = compositor.egui_ids;
+        self.shared.stop.store(false, Ordering::SeqCst);
+        self.thread = spawn_render(compositor, self.shared.clone(), self.ctx.clone());
+
+        if vcam_was_on {
+            // The new settings are in effect either way; a camera that can't
+            // come back is reported but doesn't undo them.
+            if let Err(e) = self.set_virtual_camera(true) {
+                eprintln!("virtual camera didn't restart: {e}");
+            }
+        }
+        Ok(())
     }
 
     /// What to draw from now on.
@@ -99,14 +140,15 @@ impl Engine {
         lock(&self.shared.encoders)
     }
 
-    /// Start/stop the virtual camera (Program at the canvas size and rate).
+    /// Start/stop the virtual camera (Program at the output size and rate).
     pub fn set_virtual_camera(&self, on: bool) -> Result<(), String> {
         let mut vcam = lock(&self.shared.vcam);
         if on && vcam.is_none() {
+            let (w, h) = super::video::output();
             *vcam = Some(super::virtualcam::VirtualCam::start(
-                super::gpu::CANVAS_W,
-                super::gpu::CANVAS_H,
-                FPS,
+                w,
+                h,
+                super::video::fps_frac(),
             )?);
         } else if !on {
             *vcam = None;
@@ -133,8 +175,20 @@ impl Drop for Engine {
     }
 }
 
+fn spawn_render(
+    compositor: GpuCompositor,
+    shared: Arc<Shared>,
+    ctx: egui::Context,
+) -> Option<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("render".into())
+        .spawn(move || render_loop(compositor, shared, ctx))
+        .ok()
+}
+
 fn render_loop(mut compositor: GpuCompositor, shared: Arc<Shared>, ctx: egui::Context) {
-    let period = Duration::from_secs_f64(1.0 / FPS as f64);
+    // Settings → Video frame rate (the thread restarts when it changes).
+    let period = Duration::from_secs_f64(1.0 / super::video::fps());
     let mut next = Instant::now();
     let started = Instant::now();
 
