@@ -16,6 +16,7 @@ mod hotkeys;
 mod import;
 mod library;
 mod mixer;
+mod obs_outputs;
 mod outputs;
 mod persist;
 mod preview;
@@ -114,8 +115,35 @@ pub(crate) struct ObsTransitionSource {
     def: ObsTransitionDef,
 }
 
+/// A scene or group with filters, attached in the plugin host as a scene
+/// feed (its image goes in, the filtered image comes back).
+pub(crate) struct ContainerFx {
+    id: u64,
+    frame: Arc<Mutex<crate::core::capture::CapturedFrame>>,
+    /// Size of its image (the scene canvas, or the group's own).
+    size: (u32, u32),
+    /// Filter ids it was attached with: another list (added, removed or
+    /// reordered filters) means attaching it again.
+    filter_ids: Vec<u64>,
+    showing: bool,
+}
+
+/// A mixer channel with audio filters, attached in the plugin host as an
+/// audio feed (its audio goes in, the filtered audio comes back).
+pub(crate) struct AudioFx {
+    id: u64,
+    feed: Arc<crate::core::audio::ChannelFeed>,
+    /// Filter ids it was attached with (another list: attach again).
+    filter_ids: Vec<u64>,
+}
+
 /// An OBS transition in progress.
 pub(crate) struct ObsTransitionRun {
+    /// Number sent with the start command; only its end counts.
+    run: u64,
+    /// Generation of the scene feeds it started with: new feeds mean the
+    /// plugin host restarted and this run is gone.
+    feeds_gen: u64,
     /// The start command goes out one frame after the scenes are fed.
     sent: bool,
     /// The transition's frame counter at the start: only newer frames are
@@ -191,8 +219,35 @@ pub struct ObsNextApp {
     transition: TransitionSettings,
     /// The OBS transition to use when `transition.kind` is `Obs`.
     obs_transition: Option<ObsTransitionDef>,
+    /// Other OBS transitions set up before (kept with their settings, so
+    /// switching type and back doesn't lose e.g. the stinger file).
+    obs_transition_stash: Vec<ObsTransitionDef>,
     obs_tr: Option<ObsTransitionSource>,
     obs_tr_run: Option<ObsTransitionRun>,
+    /// Scenes and groups with filters, by container key ("scene:Name" /
+    /// "group:Name").
+    container_fx: std::collections::HashMap<String, ContainerFx>,
+    /// Mixer channels with audio filters, by key ("audio:Name").
+    audio_fx: std::collections::HashMap<String, AudioFx>,
+    /// Groups whose sources are listed under them in the Sources panel.
+    expanded_groups: std::collections::HashSet<String>,
+    /// Interacting with a source on the canvas (browser: click and type).
+    interact: Option<canvas_edit::Interact>,
+    /// Outputs with OBS's encoders, run in the plugin host.
+    obs_pipeline: Option<obs_outputs::ObsPipeline>,
+    /// Properties sheet of the OBS transition (Settings → Video).
+    tr_props_window: Option<properties::PropsWindow>,
+    /// Settings of an output's OBS encoder (Settings → Output).
+    enc_props_window: Option<properties::EncoderPropsWindow>,
+    /// OBS transition settings edited but not written to settings.json yet.
+    tr_settings_dirty: Option<Instant>,
+    /// The plugin list was checked at startup (scanned in the background
+    /// when there's no up-to-date saved list).
+    startup_scan: bool,
+    /// When the last UI frame started (frame cap, see `update`).
+    last_frame: Option<Instant>,
+    /// Newest rendered canvas frame the UI has drawn.
+    canvas_seen: u64,
     /// Settings → Video edits not applied yet.
     video_draft: Option<crate::core::video::VideoSettings>,
     /// Program scene last frame (by name: indexes shift when scenes move).
@@ -258,6 +313,8 @@ pub struct ObsNextApp {
     plugin_host: PluginHost,
     /// OBS install to load libobs + plugins from (None = auto-detect).
     obs_dir_override: Option<PathBuf>,
+    /// Last `obs_dir` answer: (when, override it was for, result).
+    obs_dir_cache: std::cell::RefCell<Option<(Instant, Option<PathBuf>, Option<PathBuf>)>>,
 
     // --- Misc UI ---
     rename_buf: String,
@@ -346,8 +403,20 @@ impl ObsNextApp {
             transition: TransitionSettings::default(),
             video_draft: None,
             obs_transition: None,
+            obs_transition_stash: Vec::new(),
             obs_tr: None,
+            tr_props_window: None,
+            enc_props_window: None,
+            tr_settings_dirty: None,
+            startup_scan: false,
+            last_frame: None,
+            canvas_seen: 0,
             obs_tr_run: None,
+            container_fx: std::collections::HashMap::new(),
+            audio_fx: std::collections::HashMap::new(),
+            expanded_groups: std::collections::HashSet::new(),
+            interact: None,
+            obs_pipeline: None,
             last_program: None,
             transition_from: None,
             scenes_saved: String::new(),
@@ -382,6 +451,7 @@ impl ObsNextApp {
             remote: remote::Remote::default(),
             plugin_host: PluginHost::default(),
             obs_dir_override: None,
+            obs_dir_cache: std::cell::RefCell::new(None),
             rename_buf: String::new(),
             toast: None,
             clock: Instant::now(),
@@ -489,11 +559,29 @@ impl ObsNextApp {
     fn publish_plan(&self) {
         let Some(engine) = &self.engine else { return };
         let time = self.clock.elapsed().as_secs_f32();
+        // Scenes / groups with filters met while planning (drawn offscreen
+        // for the plugin host first).
+        let fx = std::cell::RefCell::new(Vec::new());
         let items = |idx: Option<usize>| -> Vec<PlanItem> {
             let mut out = Vec::new();
             if let Some(scene) = idx.and_then(|i| self.compositor.scenes.get(i)) {
-                let mut visiting = vec![format!("scene:{}", scene.name)];
-                self.plan_scene(scene, &mut Vec::new(), &mut visiting, time, &mut out);
+                let key = format!("scene:{}", scene.name);
+                let mut visiting = vec![key.clone()];
+                // A scene with filters: its filtered image, fit to the canvas.
+                match self.plan_filtered(&key, scene, &mut visiting, time, &fx) {
+                    Some((id, frame)) => out.push(PlanItem {
+                        id,
+                        frame,
+                        transform: None,
+                        keep_alpha: true,
+                        fx: Default::default(),
+                        parents: Vec::new(),
+                        blend: Default::default(),
+                    }),
+                    None => {
+                        self.plan_scene(scene, &mut Vec::new(), &mut visiting, time, &fx, &mut out)
+                    }
+                }
             }
             out
         };
@@ -537,17 +625,45 @@ impl ObsNextApp {
             }),
             _ => None,
         };
+        let name = |idx: Option<usize>| {
+            idx.and_then(|i| self.compositor.scenes.get(i))
+                .map(|s| s.name.clone())
+        };
+        let program_scene = name(self.compositor.program_scene);
+        let preview_scene = name(self.preview_scene).filter(|_| self.studio_mode);
+        // Thumbnails: the last frame each scene showed on Program / Preview.
+        let on_screen: Vec<&str> = [&program_scene, &preview_scene]
+            .into_iter()
+            .flatten()
+            .map(|s| s.as_str())
+            .collect();
+        let scenes: Vec<&str> = self
+            .compositor
+            .scenes
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        engine.sync_thumbnails(&on_screen, &scenes);
         engine.set_plan(RenderPlan {
             program: items(self.compositor.program_scene),
             preview: self.studio_mode.then(|| items(self.preview_scene)),
             transition,
             obs_transition,
+            program_scene,
+            preview_scene,
+            containers: fx.take(),
+            program_feed: self.program_feed(),
         });
         engine.set_audio_feeds(self.mixer.feeds());
     }
 
     fn canvas_texture(&self, canvas: Canvas) -> Option<egui::TextureId> {
         self.engine.as_ref().and_then(|e| e.output(canvas))
+    }
+
+    /// A scene's last-seen frame (scenes not on screen right now).
+    fn scene_thumbnail(&self, scene: &str) -> Option<egui::TextureId> {
+        self.engine.as_ref().and_then(|e| e.thumbnail(scene))
     }
 
     fn dropped_frames(&self) -> u64 {
@@ -559,20 +675,37 @@ impl ObsNextApp {
 
     /// OBS install used for plugins: the user's choice, else auto-detected.
     fn obs_dir(&self) -> Option<PathBuf> {
-        self.obs_dir_override
+        // Finding the install checks several folders on disk, and this is
+        // asked many times per frame: look again only every few seconds
+        // (or right away when the chosen folder changes).
+        if let Ok(cache) = self.obs_dir_cache.try_borrow() {
+            if let Some((at, over, dir)) = cache.as_ref() {
+                if *over == self.obs_dir_override && at.elapsed() < Duration::from_secs(5) {
+                    return dir.clone();
+                }
+            }
+        }
+        let dir = self
+            .obs_dir_override
             .as_deref()
             .and_then(crate::core::plugin_host::resolve_obs_dir)
-            .or_else(crate::core::plugin_host::find_obs_install)
+            .or_else(crate::core::plugin_host::find_obs_install);
+        if let Ok(mut cache) = self.obs_dir_cache.try_borrow_mut() {
+            *cache = Some((Instant::now(), self.obs_dir_override.clone(), dir.clone()));
+        }
+        dir
     }
 
     /// Visible items of a scene, bottom to top, expanding nested scenes and
     /// groups (with their transforms composed). `visiting` stops loops.
+    #[allow(clippy::type_complexity)]
     fn plan_scene(
         &self,
         scene: &Scene,
         parents: &mut Vec<(crate::core::transform::Transform, (u32, u32))>,
         visiting: &mut Vec<String>,
         time: f32,
+        fx: &std::cell::RefCell<Vec<crate::core::gpu::ContainerPlan>>,
         out: &mut Vec<PlanItem>,
     ) {
         use crate::core::capture::CaptureKind;
@@ -601,11 +734,25 @@ impl ObsNextApp {
                 let t = it
                     .transform
                     .unwrap_or_else(|| crate::core::transform::fit_transform(size.0, size.1));
-                parents.insert(0, (t, size));
-                visiting.push(key);
-                self.plan_scene(inner, parents, visiting, time, out);
+                visiting.push(key.clone());
+                // With filters: one image, filtered in the plugin host.
+                match self.plan_filtered(&key, inner, visiting, time, fx) {
+                    Some((id, frame)) => out.push(PlanItem {
+                        id,
+                        frame,
+                        transform: Some(t),
+                        keep_alpha: true,
+                        fx: Default::default(),
+                        parents: parents.clone(),
+                        blend: it.blend,
+                    }),
+                    None => {
+                        parents.insert(0, (t, size));
+                        self.plan_scene(inner, parents, visiting, time, fx, out);
+                        parents.remove(0);
+                    }
+                }
                 visiting.pop();
-                parents.remove(0);
                 continue;
             }
             if let Some(frame) = &it.source.latest_pixels {
@@ -622,6 +769,210 @@ impl ObsNextApp {
                     parents: parents.clone(),
                     blend: it.blend,
                 });
+            }
+        }
+    }
+
+    /// A scene or group with filters: plan its image for the plugin host
+    /// (once per frame) and return its filtered frame, once the host sends
+    /// one. `None`: draw it as is (no enabled filters, host not ready).
+    fn plan_filtered(
+        &self,
+        key: &str,
+        inner: &Scene,
+        visiting: &mut Vec<String>,
+        time: f32,
+        fx: &std::cell::RefCell<Vec<crate::core::gpu::ContainerPlan>>,
+    ) -> Option<(u64, Arc<Mutex<crate::core::capture::CapturedFrame>>)> {
+        if !inner.has_enabled_filters() {
+            return None;
+        }
+        let c = self.container_fx.get(key)?;
+        let feed = crate::core::plugin_runtime::feed_texture(c.id)?;
+        let planned = fx.borrow().iter().any(|p| p.id == c.id);
+        if !planned {
+            // Its items in its own space: a group that isn't canvas-sized is
+            // stretched over the canvas's clip space (= its whole image).
+            let (cw, ch) = crate::core::video::canvas();
+            let mut parents = Vec::new();
+            if c.size != (cw, ch) {
+                parents.push((
+                    crate::core::transform::Transform {
+                        scale: [
+                            cw as f32 / c.size.0.max(1) as f32,
+                            ch as f32 / c.size.1.max(1) as f32,
+                        ],
+                        ..Default::default()
+                    },
+                    c.size,
+                ));
+            }
+            let mut items = Vec::new();
+            self.plan_scene(inner, &mut parents, visiting, time, fx, &mut items);
+            fx.borrow_mut().push(crate::core::gpu::ContainerPlan {
+                id: c.id,
+                items,
+                size: c.size,
+                feed,
+            });
+        }
+        let ready = c.frame.lock().map(|f| f.shared.is_some()).unwrap_or(false);
+        ready.then(|| (c.id, c.frame.clone()))
+    }
+
+    /// Keep scenes and groups that have filters attached in the plugin host
+    /// (rendering only while on screen); attach again when their filter
+    /// list or size changes.
+    fn sync_container_fx(&mut self) {
+        use crate::core::plugin_runtime;
+        let on_air = self.on_air_containers();
+        let plugins = self.obs_dir().is_some();
+        // (key, name, size, filters, showing)
+        let mut wanted = Vec::new();
+        let containers = self
+            .compositor
+            .scenes
+            .iter()
+            .map(|s| (format!("scene:{}", s.name), s))
+            .chain(
+                self.compositor
+                    .groups
+                    .iter()
+                    .map(|g| (format!("group:{}", g.name), g)),
+            );
+        for (key, c) in containers {
+            if !plugins || c.filters.is_empty() {
+                continue;
+            }
+            let (w, h) = c.canvas();
+            let size = (w.clamp(1, 8192), h.clamp(1, 8192));
+            let showing = on_air.contains(&key) && c.has_enabled_filters();
+            wanted.push((key, c.name.clone(), size, c.filters.clone(), showing));
+        }
+        let mut keep = std::collections::HashSet::new();
+        for (key, name, size, filters, showing) in wanted {
+            let ids: Vec<u64> = filters.iter().map(|f| f.id).collect();
+            keep.insert(key.clone());
+            if let Some(c) = self.container_fx.get_mut(&key) {
+                if c.size == size && c.filter_ids == ids {
+                    if c.showing != showing {
+                        c.showing = showing;
+                        plugin_runtime::set_showing(c.id, showing);
+                    }
+                    continue;
+                }
+            }
+            // New, or other filters / size: a fresh feed (attached before the
+            // old one goes, so the plugin host keeps running).
+            static NEXT_ID: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1 << 61);
+            let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let frame = plugin_runtime::attach_feed(
+                id,
+                &name,
+                size,
+                showing,
+                filters.iter().map(|f| f.spec()).collect(),
+            );
+            let old = self.container_fx.insert(
+                key,
+                ContainerFx {
+                    id,
+                    frame,
+                    size,
+                    filter_ids: ids,
+                    showing,
+                },
+            );
+            if let Some(old) = old {
+                plugin_runtime::detach(old.id);
+            }
+        }
+        let gone: Vec<String> = self
+            .container_fx
+            .keys()
+            .filter(|k| !keep.contains(*k))
+            .cloned()
+            .collect();
+        for k in gone {
+            if let Some(c) = self.container_fx.remove(&k) {
+                plugin_runtime::detach(c.id);
+            }
+        }
+    }
+
+    /// Mixer channels (mics, desktop audio) with OBS audio filters: keep
+    /// their audio feeds attached in the plugin host, and route the audio
+    /// through them while a filter is enabled.
+    fn sync_audio_fx(&mut self) {
+        use crate::core::audio::{clear_fx, set_fx, AudioDevice};
+        use crate::core::plugin_runtime;
+        use std::sync::atomic::Ordering;
+        let plugins = self.obs_dir().is_some();
+        // (key, name, filters, feed, any filter enabled)
+        let mut wanted = Vec::new();
+        for s in &self.mixer.sources {
+            let device = !matches!(s.device, AudioDevice::None | AudioDevice::Plugin(_));
+            if !plugins || !device || s.filters.is_empty() {
+                continue;
+            }
+            let enabled = s.filters.iter().any(|f| f.enabled);
+            wanted.push((
+                format!("audio:{}", s.name),
+                s.name.clone(),
+                s.filters.clone(),
+                s.feed.clone(),
+                enabled,
+            ));
+        }
+        let mut keep = std::collections::HashSet::new();
+        for (key, name, filters, feed, enabled) in wanted {
+            keep.insert(key.clone());
+            let ids: Vec<u64> = filters.iter().map(|f| f.id).collect();
+            let same = self
+                .audio_fx
+                .get(&key)
+                .is_some_and(|a| a.filter_ids == ids && Arc::ptr_eq(&a.feed, &feed));
+            if !same {
+                static NEXT_ID: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1 << 60);
+                let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                plugin_runtime::attach_audio(id, &name, filters.iter().map(|f| f.spec()).collect());
+                let old = self.audio_fx.insert(
+                    key.clone(),
+                    AudioFx {
+                        id,
+                        feed: feed.clone(),
+                        filter_ids: ids,
+                    },
+                );
+                if let Some(old) = old {
+                    clear_fx(&old.feed, old.id);
+                    plugin_runtime::detach(old.id);
+                }
+            }
+            // Through the filters only while one of them is on.
+            if let Some(a) = self.audio_fx.get(&key) {
+                let want = if enabled { a.id } else { 0 };
+                if feed.fx_id.load(Ordering::Relaxed) != want {
+                    if enabled {
+                        set_fx(&feed, Some(a.id));
+                    } else {
+                        clear_fx(&feed, a.id);
+                    }
+                }
+            }
+        }
+        let gone: Vec<String> = self
+            .audio_fx
+            .keys()
+            .filter(|k| !keep.contains(*k))
+            .cloned()
+            .collect();
+        for k in gone {
+            if let Some(a) = self.audio_fx.remove(&k) {
+                clear_fx(&a.feed, a.id);
+                plugin_runtime::detach(a.id);
             }
         }
     }
@@ -684,11 +1035,16 @@ impl ObsNextApp {
             if let (Some(prev), Some(_)) = (previous, &current) {
                 self.obs_tr_run = None;
                 match self.obs_transition_ready() {
-                    Some((id, start_seq)) => {
-                        // A late "finished" from an earlier run mustn't end this one.
-                        crate::core::plugin_runtime::take_transition_ended(id);
+                    Some((id, start_seq, feeds_gen)) => {
+                        // Numbered, so a late "finished" from an earlier run
+                        // (switching scenes mid-transition) can't end this one.
+                        static RUNS: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(1);
+                        let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         crate::core::plugin_runtime::set_showing(id, true);
                         self.obs_tr_run = Some(ObsTransitionRun {
+                            run,
+                            feeds_gen,
                             sent: false,
                             start_seq,
                             started: Instant::now(),
@@ -714,16 +1070,24 @@ impl ObsNextApp {
             // OBS transition: started one frame after the scenes were fed,
             // over when the plugin host says so (or after a safety timeout).
             if !run.sent && run.started.elapsed() >= Duration::from_millis(30) {
-                crate::core::plugin_runtime::start_transition(t.id, self.transition.duration_ms);
+                crate::core::plugin_runtime::start_transition(
+                    t.id,
+                    self.transition.duration_ms,
+                    run.run,
+                );
                 run.sent = true;
             }
-            let ended = crate::core::plugin_runtime::take_transition_ended(t.id);
+            let ended = crate::core::plugin_runtime::take_transition_ended(t.id, run.run);
             let limit = Duration::from_secs(30).max(self.transition.duration() * 3);
             let back = self
                 .transition_from
                 .as_ref()
                 .is_some_and(|(name, _)| Some(name) == current.as_ref());
-            if ended || back || run.started.elapsed() > limit {
+            // The plugin host restarted (or crashed) mid-run: it won't
+            // finish this one, so cut to the new scene.
+            let lost = crate::core::plugin_runtime::transition_feeds().map(|f| f.generation)
+                != Some(run.feeds_gen);
+            if ended || back || lost || run.started.elapsed() > limit {
                 crate::core::plugin_runtime::set_showing(t.id, false);
                 self.obs_tr_run = None;
                 self.transition_from = None;
@@ -736,18 +1100,18 @@ impl ObsNextApp {
     }
 
     /// The OBS transition, if it's the chosen one and can run now:
-    /// (its runtime id, its frame counter).
-    fn obs_transition_ready(&self) -> Option<(u64, u64)> {
+    /// (its runtime id, its frame counter, the scene feeds' generation).
+    fn obs_transition_ready(&self) -> Option<(u64, u64, u64)> {
         if self.transition.kind != TransitionKind::Obs {
             return None;
         }
         let t = self.obs_tr.as_ref()?;
-        crate::core::plugin_runtime::transition_feeds()?;
+        let feeds = crate::core::plugin_runtime::transition_feeds()?;
         if crate::core::plugin_runtime::source_error(t.id).is_some() {
             return None;
         }
         let seq = t.frame.lock().map(|f| f.seq).unwrap_or(0);
-        Some((t.id, seq))
+        Some((t.id, seq, feeds.generation))
     }
 
     /// Keep the chosen OBS transition attached in the plugin host (and only
@@ -760,9 +1124,17 @@ impl ObsNextApp {
         if want.as_ref() == self.obs_tr.as_ref().map(|t| &t.def) {
             return;
         }
-        if let Some(t) = self.obs_tr.take() {
-            crate::core::plugin_runtime::detach(t.id);
+        // Only the settings changed (Properties sheet): update it in place.
+        if let (Some(w), Some(t)) = (&want, self.obs_tr.as_mut()) {
+            if w.type_id == t.def.type_id && w.name == t.def.name {
+                crate::core::plugin_runtime::update(t.id, w.settings.clone());
+                t.def.settings = w.settings.clone();
+                return;
+            }
         }
+        // Attach the new one before dropping the old, so the plugin host
+        // keeps running (it exits when its last source goes).
+        let old = self.obs_tr.take();
         if self.obs_tr_run.take().is_some() {
             self.transition_from = None;
         }
@@ -780,6 +1152,65 @@ impl ObsNextApp {
             );
             self.obs_tr = Some(ObsTransitionSource { id, frame, def });
         }
+        if let Some(t) = old {
+            crate::core::plugin_runtime::detach(t.id);
+        }
+    }
+
+    /// OBS transition types from the last plugin scan: (id, name). OBS's own
+    /// Cut and Fade are left out (OBS Next has its own).
+    pub(crate) fn obs_transition_types(&self) -> Vec<(String, String)> {
+        let crate::core::plugin_host::ScanState::Done(report) = self.plugin_host.state() else {
+            return Vec::new();
+        };
+        let mut v: Vec<(String, String)> = report
+            .transitions
+            .iter()
+            .filter(|t| !t.deprecated && t.id != "cut_transition" && t.id != "fade_transition")
+            .map(|t| (t.id.clone(), t.name.clone()))
+            .collect();
+        v.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        v
+    }
+
+    /// Make `def` the OBS transition; the previous one (and its settings)
+    /// is kept in the stash to come back to.
+    pub(crate) fn use_obs_transition(&mut self, def: ObsTransitionDef) {
+        if let Some(old) = self.obs_transition.take() {
+            if old.type_id != def.type_id || old.name != def.name {
+                self.obs_transition_stash
+                    .retain(|d| d.type_id != old.type_id);
+                self.obs_transition_stash.push(old);
+            }
+        }
+        self.obs_transition_stash
+            .retain(|d| d.type_id != def.type_id);
+        self.obs_transition = Some(def);
+        self.tr_props_window = None;
+    }
+
+    /// Settings → Video: switch to an OBS transition type (with the settings
+    /// it had last time, or the plugin's defaults).
+    pub(crate) fn choose_obs_transition(&mut self, type_id: &str, name: &str) {
+        self.transition.kind = TransitionKind::Obs;
+        if self
+            .obs_transition
+            .as_ref()
+            .is_some_and(|d| d.type_id == type_id)
+        {
+            return;
+        }
+        let def = self
+            .obs_transition_stash
+            .iter()
+            .find(|d| d.type_id == type_id)
+            .cloned()
+            .unwrap_or_else(|| ObsTransitionDef {
+                type_id: type_id.to_string(),
+                name: name.to_string(),
+                settings: serde_json::json!({}),
+            });
+        self.use_obs_transition(def);
     }
 
     /// Plugin sources live in the helper; only those on screen (Program, or
@@ -843,6 +1274,43 @@ impl ObsNextApp {
             }
             if with_audio.contains(&t.id) && !wanted.contains(&t.def.name) {
                 wanted.push(t.def.name.clone());
+            }
+        }
+        // Shown right now (visible items in what's on screen): like OBS, a
+        // hidden source's channel is silent and leaves the mixer (keeping
+        // its settings for when it's shown again).
+        let on_air = self.on_air_containers();
+        let mut live: Vec<&str> = Vec::new();
+        let containers = self
+            .compositor
+            .scenes
+            .iter()
+            .map(|s| (format!("scene:{}", s.name), s))
+            .chain(
+                self.compositor
+                    .groups
+                    .iter()
+                    .map(|g| (format!("group:{}", g.name), g)),
+            );
+        for (key, c) in containers {
+            if !on_air.contains(&key) {
+                continue;
+            }
+            for it in c
+                .items
+                .iter()
+                .filter(|it| it.visible && it.source.is_plugin())
+            {
+                live.push(it.source.name.as_str());
+            }
+        }
+        let transition = self.obs_tr.as_ref().map(|t| t.def.name.clone());
+        let live: Vec<String> = live.into_iter().map(String::from).collect();
+        for a in &mut self.mixer.sources {
+            if let AudioDevice::Plugin(n) = &a.device {
+                a.active = live.contains(n) || transition.as_ref() == Some(n);
+                // Applied here too: the mixer panel may not be open.
+                a.sync_gain();
             }
         }
         let before = self.mixer.sources.len();
@@ -949,6 +1417,7 @@ impl ObsNextApp {
             if let Some(e) = &self.engine {
                 e.encoders().stop(SessionKind::Stream);
             }
+            self.stop_obs_outputs(SessionKind::Stream);
             for o in self.outputs.iter_mut().filter(|o| o.service.is_stream()) {
                 o.stop();
             }
@@ -963,6 +1432,7 @@ impl ObsNextApp {
             if let Some(e) = &self.engine {
                 e.encoders().stop(SessionKind::Record);
             }
+            self.stop_obs_outputs(SessionKind::Record);
             for o in self.outputs.iter_mut().filter(|o| !o.service.is_stream()) {
                 o.stop();
             }
@@ -989,11 +1459,21 @@ impl ObsNextApp {
             return;
         }
 
+        // Outputs with OBS encoders run in the plugin host; the rest here.
+        let (obs, builtin): (Vec<&Output>, Vec<&Output>) = targets
+            .into_iter()
+            .partition(|o| o.encoder.obs_encoder().is_some());
+        let obs: Vec<Output> = obs.into_iter().cloned().collect();
         let Some(engine) = &self.engine else {
             self.notify("GPU engine unavailable — can't encode");
             return;
         };
-        let results = engine.encoders().start(kind, &targets);
+        let mut results = if builtin.is_empty() {
+            Vec::new()
+        } else {
+            engine.encoders().start(kind, &builtin)
+        };
+        results.extend(self.start_obs_outputs(kind, &obs));
         let mut ok = 0;
         let mut first_error = None;
         for (name, result) in results {
@@ -1003,6 +1483,10 @@ impl ObsNextApp {
             match result {
                 Ok(()) => {
                     let _ = o.start();
+                    // OBS encoders: live once the plugin host connects.
+                    if o.encoder.obs_encoder().is_some() {
+                        o.status = OutputStatus::Connecting;
+                    }
                     ok += 1;
                 }
                 Err(e) => {
@@ -1215,15 +1699,57 @@ impl eframe::App for ObsNextApp {
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // Frame cap: windows present without vsync (see main.rs), so input
+        // alone (a fast mouse sends ~1000 moves a second, window drags too)
+        // could redraw every window hundreds of times a second and starve
+        // the compositor of GPU time. At most one UI frame per canvas frame
+        // (60 fps or more); events in between are handled in the next one.
+        // Each UI frame waits for the next rendered canvas frame (if it
+        // hasn't come yet), so the preview advances evenly. Without the
+        // engine: a plain cap.
+        let fps = (crate::core::video::fps_ceil() as f64).max(60.0);
+        let min_frame = Duration::from_secs_f64(1.0 / fps);
+        match &self.engine {
+            Some(engine) => {
+                // At most a bit over one frame (the render thread may lag).
+                self.canvas_seen =
+                    engine.wait_frame(self.canvas_seen, min_frame + Duration::from_millis(4));
+            }
+            None => {
+                if let Some(last) = self.last_frame {
+                    let since = last.elapsed();
+                    if since < min_frame {
+                        std::thread::sleep(min_frame - since);
+                    }
+                }
+            }
+        }
+        self.last_frame = Some(Instant::now());
         self.paint_window_background(ctx);
         if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
             self.window_rects.insert(floating::WinId::Main, r);
         }
         self.drop_target = self.next_drop_target.take();
+        // No saved plugin list (first run, or the plugin host was rebuilt):
+        // scan in the background, so the transition and filter lists are
+        // ready without visiting Settings → Plugins. The helper is its own
+        // process, so the UI doesn't wait.
+        if !self.startup_scan {
+            self.startup_scan = true;
+            let idle = matches!(
+                self.plugin_host.state(),
+                crate::core::plugin_host::ScanState::Idle
+            );
+            if idle && self.obs_dir().is_some() {
+                self.scan_plugins(ctx);
+            }
+        }
         self.compositor.tick();
         self.sync_obs_transition();
         self.track_transition();
         self.sync_plugin_sources();
+        self.sync_container_fx();
+        self.sync_audio_fx();
         self.sync_plugin_audio();
         self.remote_tick(ctx);
         self.hotkeys_tick(ctx);
@@ -1231,6 +1757,7 @@ impl eframe::App for ObsNextApp {
         self.autosave_scenes(false);
         self.publish_plan();
         self.handle_ended_sessions();
+        self.poll_obs_outputs();
         // ~30 fps keeps meters and timers smooth.
         ctx.request_repaint_after(Duration::from_millis(33));
 
@@ -1238,6 +1765,8 @@ impl eframe::App for ObsNextApp {
         self.window_frame(ctx);
         self.import_window(ctx);
         self.properties_window(ctx);
+        self.transition_properties_window(ctx);
+        self.encoder_properties_window(ctx);
         self.transform_window(ctx);
         match self.view {
             View::Studio => self.studio_view(ctx),

@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Live samples of one channel for the encoder mix (see `core::audio_bus`).
@@ -27,10 +27,116 @@ pub struct ChannelFeed {
     /// Audio monitoring: also keep samples for the headphones output.
     pub monitor: AtomicBool,
     pub monitor_ring: Mutex<VecDeque<f32>>,
+    /// The device's own sample rate (`rate` is 48 kHz while filters run).
+    pub device_rate: AtomicU32,
+    /// OBS audio filters on this channel run in the plugin host: the id of
+    /// its audio feed there (0: no filters running).
+    pub fx_id: AtomicU64,
+    /// Peaks of the filtered audio (what the meter shows while filters run).
+    pub fx_peaks: [AtomicU32; 2],
+    /// When filtered audio last came back (`clock_ms`): without it for a
+    /// moment, the raw audio is used, so a channel never goes silent.
+    pub fx_seen: AtomicU64,
+    /// Sync offset: hold the audio back this long (ms) so it lines up with
+    /// slower video, e.g. a webcam (OBS's "Sync Offset").
+    pub delay_ms: AtomicU32,
+    /// Audio held back for the sync offset (interleaved stereo at `rate`).
+    pub delay_ring: Mutex<VecDeque<f32>>,
+}
+
+/// Longest sync offset (ms).
+pub const MAX_SYNC_MS: u32 = 2_000;
+
+/// Milliseconds since the first call (never 0).
+fn clock_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1
+}
+
+/// How long filtered audio may be missing before the raw audio is used.
+const FX_TIMEOUT_MS: u64 = 300;
+
+fn fx_routes() -> &'static Mutex<std::collections::HashMap<u64, Arc<ChannelFeed>>> {
+    static ROUTES: std::sync::OnceLock<Mutex<std::collections::HashMap<u64, Arc<ChannelFeed>>>> =
+        std::sync::OnceLock::new();
+    ROUTES.get_or_init(Default::default)
+}
+
+/// Route a channel's audio through its filters in the plugin host (`id`:
+/// its audio feed there), or back to raw (`None` / id 0).
+pub fn set_fx(feed: &Arc<ChannelFeed>, id: Option<u64>) {
+    let old = feed.fx_id.swap(id.unwrap_or(0), Ordering::Relaxed);
+    if let Ok(mut routes) = fx_routes().lock() {
+        if old != 0 {
+            routes.remove(&old);
+        }
+        if let Some(id) = id.filter(|&i| i != 0) {
+            routes.insert(id, feed.clone());
+        }
+    }
+}
+
+/// Stop routing a channel through the audio feed `id` (if it still is).
+pub fn clear_fx(feed: &Arc<ChannelFeed>, id: u64) {
+    let _ = feed
+        .fx_id
+        .compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed);
+    if let Ok(mut routes) = fx_routes().lock() {
+        routes.remove(&id);
+    }
+}
+
+/// Filtered audio back from the plugin host (interleaved stereo, 48 kHz).
+pub fn push_fx_audio(id: u64, interleaved: &[f32]) {
+    let Some(sink) = fx_routes().lock().ok().and_then(|r| r.get(&id).cloned()) else {
+        return;
+    };
+    if sink.fx_id.load(Ordering::Relaxed) != id {
+        return; // filters were turned off meanwhile
+    }
+    sink.fx_seen.store(clock_ms(), Ordering::Relaxed);
+    sink.rate.store(48_000, Ordering::Relaxed);
+    let stereo = interleaved.chunks_exact(2).map(|f| (f[0], f[1]));
+    let (mut l, mut r) = (0.0f32, 0.0f32);
+    for (a, b) in stereo.clone() {
+        l = l.max(a.abs());
+        r = r.max(b.abs());
+    }
+    sink.fx_peaks[0].fetch_max(l.to_bits(), Ordering::Relaxed);
+    sink.fx_peaks[1].fetch_max(r.to_bits(), Ordering::Relaxed);
+    sink.push(stereo);
 }
 
 impl ChannelFeed {
+    /// New audio for the encoder mix and monitoring, after the sync offset.
     pub(crate) fn push(&self, frames: impl Iterator<Item = (f32, f32)> + Clone) {
+        let delay = self.delay_ms.load(Ordering::Relaxed).min(MAX_SYNC_MS);
+        let Ok(mut held) = self.delay_ring.lock() else {
+            return self.push_now(frames);
+        };
+        if delay == 0 && held.is_empty() {
+            drop(held);
+            return self.push_now(frames);
+        }
+        for (l, r) in frames {
+            held.push_back(l);
+            held.push_back(r);
+        }
+        // Keep `delay` worth of audio back; the rest is due now.
+        let keep = (self.rate.load(Ordering::Relaxed) as u64 * delay as u64 / 1000) as usize * 2;
+        let due = held.len().saturating_sub(keep) & !1;
+        let out: Vec<f32> = held.drain(..due).collect();
+        drop(held);
+        if !out.is_empty() {
+            self.push_now(out.chunks_exact(2).map(|f| (f[0], f[1])));
+        }
+    }
+
+    fn push_now(&self, frames: impl Iterator<Item = (f32, f32)> + Clone) {
         if self.monitor.load(Ordering::Relaxed) {
             if let Ok(mut ring) = self.monitor_ring.lock() {
                 for (l, r) in frames.clone() {
@@ -124,6 +230,8 @@ pub struct MeterTap {
     status: Arc<Mutex<MeterStatus>>,
     /// Plugin source name, for `AudioDevice::Plugin` channels.
     plugin: Option<String>,
+    /// The channel's feed (its filtered audio has its own peaks).
+    feed: Arc<ChannelFeed>,
 }
 
 type PluginTap = (Arc<[AtomicU32; 2]>, Arc<ChannelFeed>);
@@ -153,7 +261,7 @@ impl MeterTap {
         if let AudioDevice::Plugin(name) = &device {
             feed.rate.store(48_000, Ordering::Relaxed);
             if let Ok(mut taps) = plugin_taps().lock() {
-                taps.insert(name.clone(), (peaks.clone(), feed));
+                taps.insert(name.clone(), (peaks.clone(), feed.clone()));
             }
             if let Ok(mut s) = status.lock() {
                 *s = MeterStatus::Running;
@@ -163,10 +271,11 @@ impl MeterTap {
                 stop,
                 status,
                 plugin: Some(name.clone()),
+                feed,
             };
         }
 
-        let (p, s, st, f) = (peaks.clone(), stop.clone(), status.clone(), feed);
+        let (p, s, st, f) = (peaks.clone(), stop.clone(), status.clone(), feed.clone());
         std::thread::Builder::new()
             .name("audio-meter".into())
             .spawn(move || {
@@ -183,15 +292,19 @@ impl MeterTap {
             stop,
             status,
             plugin: None,
+            feed,
         }
     }
 
-    /// Peak amplitudes (0.0 ..= 1.0+) since the previous call, then reset.
+    /// Peak amplitudes (0.0 ..= 1.0+) since the previous call, then reset
+    /// (raw and filtered audio: only one of them flows at a time).
     pub fn take_peaks(&self) -> [f32; 2] {
-        [
-            f32::from_bits(self.peaks[0].swap(0, Ordering::Relaxed)),
-            f32::from_bits(self.peaks[1].swap(0, Ordering::Relaxed)),
-        ]
+        let take = |k: usize| {
+            let raw = f32::from_bits(self.peaks[k].swap(0, Ordering::Relaxed));
+            let fx = f32::from_bits(self.feed.fx_peaks[k].swap(0, Ordering::Relaxed));
+            raw.max(fx)
+        };
+        [take(0), take(1)]
     }
 
     pub fn status(&self) -> MeterStatus {
@@ -235,6 +348,22 @@ fn feed<T: Copy>(
         let b = if channels > 1 { to_f32(frame[1]) } else { a };
         (a, b)
     });
+    // Filters in the plugin host: send the audio there; what comes back
+    // (`push_fx_audio`) is what this channel plays. Raw audio is used
+    // while nothing comes back (plugin host starting, a filter failing).
+    let fx = sink.fx_id.load(Ordering::Relaxed);
+    if fx != 0 {
+        let rate = sink.device_rate.load(Ordering::Relaxed);
+        let sent = super::plugin_runtime::send_audio(fx, rate, stereo.clone());
+        let alive = clock_ms().saturating_sub(sink.fx_seen.load(Ordering::Relaxed)) < FX_TIMEOUT_MS;
+        if sent && alive {
+            return;
+        }
+    }
+    let device_rate = sink.device_rate.load(Ordering::Relaxed);
+    if device_rate != 0 {
+        sink.rate.store(device_rate, Ordering::Relaxed);
+    }
     let (mut l, mut r) = (0.0f32, 0.0f32);
     for (a, b) in stereo.clone() {
         l = l.max(a.abs());
@@ -287,6 +416,8 @@ mod backend {
         .map_err(|e| e.to_string())?;
         let channels = config.channels() as usize;
         sink.rate.store(config.sample_rate().0, Ordering::Relaxed);
+        sink.device_rate
+            .store(config.sample_rate().0, Ordering::Relaxed);
         let stream_config = config.config();
         let err_fn = |e: cpal::StreamError| eprintln!("audio meter stream error: {e}");
 
@@ -451,6 +582,14 @@ pub struct AudioSource {
     pub muted: bool,
     /// Heard on the monitoring output (headphones).
     pub monitor: bool,
+    /// OBS audio filters (noise suppression, gate, compressor…), run in the
+    /// plugin host, in chain order.
+    pub filters: Vec<super::capture::ObsFilter>,
+    /// Sync offset in ms (0 ..= `MAX_SYNC_MS`): delays this channel.
+    pub sync_ms: u32,
+    /// In use: plugin sources' channels only while one of their items is
+    /// shown (like OBS); inactive channels are silent and not listed.
+    pub active: bool,
     meter: Option<MeterTap>,
     /// Samples for the encoder mix (shared with the device callback).
     pub feed: Arc<ChannelFeed>,
@@ -468,6 +607,9 @@ impl AudioSource {
             volume: db_to_lin(volume_db),
             muted: false,
             monitor: false,
+            filters: Vec::new(),
+            sync_ms: 0,
+            active: true,
             meter: None,
             feed: Arc::new(ChannelFeed::default()),
             display_db: [f32::NEG_INFINITY; 2],
@@ -498,10 +640,17 @@ impl AudioSource {
         }
     }
 
-    /// Publish volume/mute to the encoder mix.
+    /// Publish volume/mute (and the sync offset) to the encoder mix.
     pub fn sync_gain(&self) {
-        let gain = if self.muted { 0.0 } else { self.volume };
+        let gain = if self.muted || !self.active {
+            0.0
+        } else {
+            self.volume
+        };
         self.feed.gain.store(gain.to_bits(), Ordering::Relaxed);
+        self.feed
+            .delay_ms
+            .store(self.sync_ms.min(MAX_SYNC_MS), Ordering::Relaxed);
     }
 
     pub fn meter_status(&self) -> MeterStatus {

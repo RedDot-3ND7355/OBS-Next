@@ -32,6 +32,14 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // No vsync wait on present: floating panels are egui "immediate"
+    // viewports, presented one after another in each frame, so with vsync
+    // every extra window waited for another refresh (two windows: half the
+    // frame rate, stutter everywhere). Repaints are still paced by the app
+    // (render thread + 30 fps UI timer), and Windows composites these
+    // (transparent, windowed) surfaces itself, so there's no tearing.
+    wgpu_options.present_mode = eframe::wgpu::PresentMode::AutoNoVsync;
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("OBS Next")

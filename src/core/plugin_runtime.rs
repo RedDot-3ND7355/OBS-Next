@@ -11,7 +11,7 @@
 //! times if a plugin crashes it; OBS Next and its outputs keep running.
 
 use super::capture::{CapturedFrame, SharedTextures, GPU_INTEROP};
-use crate::plugin_protocol::{HostCmd, HostEvent};
+use crate::plugin_protocol::{HostCmd, HostEvent, OutputSpec, OutputState};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -81,6 +81,8 @@ struct Entry {
     members: Vec<(u64, bool)>,
     /// Filter ids of other members → this source's filter ids.
     filter_alias: HashMap<u64, u64>,
+    /// Scene feeds (`attach_feed`): the texture to copy the image into.
+    feed: Option<Arc<SharedTextures>>,
 }
 
 impl Entry {
@@ -109,8 +111,14 @@ struct Runtime {
     alias: HashMap<u64, u64>,
     /// OBS transitions' scene feeds (outgoing, incoming), our duplicates.
     feeds: Option<Arc<SharedTextures>>,
-    /// OBS transitions that finished since the app last asked.
-    transitions_ended: Vec<u64>,
+    /// OBS transitions that finished since the app last asked: (id, run).
+    transitions_ended: Vec<(u64, u64)>,
+    /// Outputs running in the helper (`start_output`), and their state
+    /// changes since the app last asked.
+    outputs: Vec<u64>,
+    output_events: Vec<(u64, OutputState)>,
+    /// Last `EncoderProperties` report: (encoder id, sheet).
+    encoder_sheet: Option<(String, Sheet)>,
     crashes: u32,
     epoch: u64,
 }
@@ -144,6 +152,9 @@ fn rt() -> &'static Mutex<Runtime> {
             alias: HashMap::new(),
             feeds: None,
             transitions_ended: Vec::new(),
+            outputs: Vec::new(),
+            output_events: Vec::new(),
+            encoder_sheet: None,
             crashes: 0,
             epoch: 0,
         })
@@ -177,22 +188,31 @@ pub fn transition_feeds() -> Option<Arc<SharedTextures>> {
 }
 
 /// Start an OBS transition source (attached like any plugin source).
-pub fn start_transition(id: u64, duration_ms: u32) {
+/// `run` numbers this start; `take_transition_ended` asks about it.
+pub fn start_transition(id: u64, duration_ms: u32, run: u64) {
     if let Ok(mut rt) = rt().lock() {
         let id = rt.host(id);
-        send(&mut rt, &HostCmd::TransitionStart { id, duration_ms });
+        send(
+            &mut rt,
+            &HostCmd::TransitionStart {
+                id,
+                duration_ms,
+                run,
+            },
+        );
     }
 }
 
-/// Did this OBS transition finish since the last call?
-pub fn take_transition_ended(id: u64) -> bool {
+/// Did run `run` of this OBS transition finish since the last call? Ends
+/// of other (earlier) runs are dropped.
+pub fn take_transition_ended(id: u64, run: u64) -> bool {
     let Ok(mut rt) = rt().lock() else {
         return false;
     };
     let id = rt.host(id);
-    let before = rt.transitions_ended.len();
-    rt.transitions_ended.retain(|&e| e != id);
-    before != rt.transitions_ended.len()
+    let ended = rt.transitions_ended.contains(&(id, run));
+    rt.transitions_ended.retain(|&(e, _)| e != id);
+    ended
 }
 
 /// Video settings changed: restart the helper so libobs runs at the new
@@ -206,13 +226,64 @@ pub fn restart() {
     rt.feeds = None;
     for e in rt.sources.values_mut() {
         e.ring = None;
+        e.feed = None;
         if let Ok(mut f) = e.frame.lock() {
             f.shared = None;
         }
     }
+    outputs_lost(&mut rt, "the plugin host restarted");
     if !rt.sources.is_empty() {
         spawn(&mut rt);
     }
+}
+
+/// The helper went away: its outputs ended.
+fn outputs_lost(rt: &mut Runtime, why: &str) {
+    for id in std::mem::take(&mut rt.outputs) {
+        rt.output_events.push((
+            id,
+            OutputState::Stopped {
+                error: Some(why.to_string()),
+            },
+        ));
+    }
+}
+
+/// Stream / record with OBS's encoders in the helper (answered with
+/// `take_output_events`).
+pub fn start_output(id: u64, spec: OutputSpec) {
+    if let Ok(mut rt) = rt().lock() {
+        if rt.proc.is_none() {
+            rt.output_events.push((
+                id,
+                OutputState::Stopped {
+                    error: Some("the plugin host isn't running".into()),
+                },
+            ));
+            return;
+        }
+        rt.outputs.push(id);
+        send(&mut rt, &HostCmd::OutputStart { id, spec });
+    }
+}
+
+pub fn stop_output(id: u64) {
+    if let Ok(mut rt) = rt().lock() {
+        send(&mut rt, &HostCmd::OutputStop { id });
+    }
+}
+
+/// Output state changes since the last call.
+pub fn take_output_events() -> Vec<(u64, OutputState)> {
+    rt().lock()
+        .map(|mut rt| std::mem::take(&mut rt.output_events))
+        .unwrap_or_default()
+}
+
+/// OBS Next's audio mix for outputs in the helper: send it with
+/// `send_audio(id, …)`.
+pub fn attach_program_audio(id: u64) {
+    attach_audio_feed(id, "OBS Next audio mix", true, Vec::new());
 }
 
 /// Plugin sources that produce audio (their mixer channels are created
@@ -231,7 +302,9 @@ pub fn sources_with_audio() -> Vec<u64> {
 
 /// Local socket the helper streams source audio to (binary, not the JSON
 /// pipe): per packet `u64 source id, u32 frames, frames × 2 f32` (LE,
-/// interleaved stereo, 48 kHz).
+/// interleaved stereo, 48 kHz). The other way, OBS Next sends channels
+/// with audio filters: `u64 audio feed id, u32 frames, u32 sample rate,
+/// frames × 2 f32`.
 fn audio_port() -> Option<u16> {
     static PORT: OnceLock<Option<u16>> = OnceLock::new();
     *PORT.get_or_init(|| {
@@ -241,12 +314,66 @@ fn audio_port() -> Option<u16> {
             .name("plugin-audio".into())
             .spawn(move || {
                 for stream in listener.incoming().flatten() {
+                    // The newest helper is the live one: audio for filters
+                    // goes to it.
+                    if let Ok(out) = stream.try_clone() {
+                        start_audio_writer(out);
+                    }
                     std::thread::spawn(move || read_audio(stream));
                 }
             })
             .ok()?;
         Some(port)
     })
+}
+
+/// Packets for the helper (channels with filters), written by one thread so
+/// audio callbacks never wait on the socket.
+fn audio_out() -> &'static Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>> {
+    static OUT: OnceLock<Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>> = OnceLock::new();
+    OUT.get_or_init(|| Mutex::new(None))
+}
+
+fn start_audio_writer(mut stream: std::net::TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+    if let Ok(mut out) = audio_out().lock() {
+        *out = Some(tx);
+    }
+    std::thread::Builder::new()
+        .name("plugin-audio-out".into())
+        .spawn(move || {
+            for pkt in rx {
+                if stream.write_all(&pkt).is_err() {
+                    break; // helper gone: senders see the channel closed
+                }
+            }
+        })
+        .ok();
+}
+
+/// Send a channel's audio (stereo frames at `rate`) through its filters in
+/// the plugin host. False if the helper can't take it now (no helper, or
+/// it's behind): the caller uses the raw audio.
+pub fn send_audio(id: u64, rate: u32, frames: impl Iterator<Item = (f32, f32)>) -> bool {
+    let mut pkt = Vec::with_capacity(16 + 4096);
+    pkt.extend_from_slice(&id.to_le_bytes());
+    pkt.extend_from_slice(&0u32.to_le_bytes()); // frame count, filled below
+    pkt.extend_from_slice(&rate.max(8_000).to_le_bytes());
+    let mut n: u32 = 0;
+    for (l, r) in frames {
+        pkt.extend_from_slice(&l.to_le_bytes());
+        pkt.extend_from_slice(&r.to_le_bytes());
+        n += 1;
+    }
+    if n == 0 || n > 48_000 {
+        return n == 0;
+    }
+    pkt[8..12].copy_from_slice(&n.to_le_bytes());
+    let Ok(out) = audio_out().lock() else {
+        return false;
+    };
+    out.as_ref().is_some_and(|tx| tx.try_send(pkt).is_ok())
 }
 
 fn read_audio(stream: std::net::TcpStream) {
@@ -256,7 +383,9 @@ fn read_audio(stream: std::net::TcpStream) {
     let mut head = [0u8; 12];
     let mut samples: Vec<f32> = Vec::new();
     let mut raw: Vec<u8> = Vec::new();
-    let mut names: HashMap<u64, String> = HashMap::new();
+    // Where each id's audio goes: a plugin source's mixer channel (by
+    // name), or `None` for a channel's filtered audio.
+    let mut names: HashMap<u64, Option<String>> = HashMap::new();
     while r.read_exact(&mut head).is_ok() {
         let id = u64::from_le_bytes(head[..8].try_into().unwrap_or_default());
         let frames = u32::from_le_bytes(head[8..].try_into().unwrap_or_default()) as usize;
@@ -278,13 +407,21 @@ fn read_audio(stream: std::net::TcpStream) {
             let Some(e) = rt.sources.get_mut(&id) else {
                 continue;
             };
-            e.has_audio = true;
-            if let HostCmd::Create { name, .. } = &e.create {
-                names.insert(id, name.clone());
+            match &e.create {
+                HostCmd::Create { name, .. } => {
+                    e.has_audio = true;
+                    names.insert(id, Some(name.clone()));
+                }
+                HostCmd::CreateAudio { .. } => {
+                    names.insert(id, None);
+                }
+                _ => {}
             }
         }
-        if let Some(name) = names.get(&id) {
-            super::audio::push_plugin_audio(name, &samples);
+        match names.get(&id) {
+            Some(Some(name)) => super::audio::push_plugin_audio(name, &samples),
+            Some(None) => super::audio::push_fx_audio(id, &samples),
+            None => {}
         }
     }
 }
@@ -385,18 +522,110 @@ pub fn attach(
             error: None,
             members: vec![(id, showing)],
             filter_alias: HashMap::new(),
+            feed: None,
         },
     );
     rt.alias.insert(id, id);
+    start_entry(&mut rt, id, &create, &filters);
+    frame
+}
+
+/// Send a new entry's commands (or start the helper, which gets them all).
+fn start_entry(rt: &mut Runtime, id: u64, create: &HostCmd, filters: &[FilterSpec]) {
     if rt.proc.is_some() {
-        send(&mut rt, &create);
-        for f in &filters {
-            send(&mut rt, &f.add_cmd(id));
+        send(rt, create);
+        for f in filters {
+            send(rt, &f.add_cmd(id));
         }
     } else if !matches!(rt.status, RuntimeStatus::Failed(_)) || rt.crashes == 0 {
-        spawn(&mut rt);
+        spawn(rt);
     }
+}
+
+/// A scene or group with filters: OBS Next copies its image into
+/// `feed_texture(id)`, the helper runs `filters` on it, and the result
+/// arrives in the returned slot like a plugin source's frames.
+pub fn attach_feed(
+    id: u64,
+    name: &str,
+    (width, height): (u32, u32),
+    showing: bool,
+    filters: Vec<FilterSpec>,
+) -> Arc<Mutex<CapturedFrame>> {
+    let frame = Arc::new(Mutex::new(CapturedFrame::default()));
+    let Ok(mut rt) = rt().lock() else {
+        return frame;
+    };
+    if rt.alias.contains_key(&id) {
+        detach_locked(&mut rt, id);
+    }
+    let create = HostCmd::CreateFeed {
+        id,
+        name: name.to_string(),
+        width,
+        height,
+        showing,
+    };
+    rt.sources.insert(
+        id,
+        Entry {
+            has_audio: false,
+            create: create.clone(),
+            filters: filters.clone(),
+            sheets: HashMap::new(),
+            frame: frame.clone(),
+            ring: None,
+            error: None,
+            members: vec![(id, showing)],
+            filter_alias: HashMap::new(),
+            feed: None,
+        },
+    );
+    rt.alias.insert(id, id);
+    start_entry(&mut rt, id, &create, &filters);
     frame
+}
+
+/// A mixer channel with audio filters: its audio goes through `filters`
+/// in the plugin host (`send_audio`) and comes back filtered
+/// (`audio::push_fx_audio`).
+pub fn attach_audio(id: u64, name: &str, filters: Vec<FilterSpec>) {
+    attach_audio_feed(id, name, false, filters);
+}
+
+fn attach_audio_feed(id: u64, name: &str, program: bool, filters: Vec<FilterSpec>) {
+    let Ok(mut rt) = rt().lock() else { return };
+    if rt.alias.contains_key(&id) {
+        detach_locked(&mut rt, id);
+    }
+    let create = HostCmd::CreateAudio {
+        id,
+        name: name.to_string(),
+        program,
+    };
+    rt.sources.insert(
+        id,
+        Entry {
+            has_audio: false,
+            create: create.clone(),
+            filters: filters.clone(),
+            sheets: HashMap::new(),
+            frame: Arc::new(Mutex::new(CapturedFrame::default())),
+            ring: None,
+            error: None,
+            members: vec![(id, false)],
+            filter_alias: HashMap::new(),
+            feed: None,
+        },
+    );
+    rt.alias.insert(id, id);
+    start_entry(&mut rt, id, &create, &filters);
+}
+
+/// Where to copy a scene feed's image (once the helper has made it).
+pub fn feed_texture(id: u64) -> Option<Arc<SharedTextures>> {
+    let rt = rt().lock().ok()?;
+    rt.sources.get(&rt.host(id))?.feed.clone()
 }
 
 /// Render only what's on screen: the helper skips hidden sources entirely.
@@ -411,8 +640,9 @@ pub fn set_showing(id: u64, showing: bool) {
     }
     // Shown while any scene item using it is on screen.
     let now = e.showing();
-    if let HostCmd::Create { showing: s, .. } = &mut e.create {
-        *s = now;
+    match &mut e.create {
+        HostCmd::Create { showing: s, .. } | HostCmd::CreateFeed { showing: s, .. } => *s = now,
+        _ => {}
     }
     send(
         &mut rt,
@@ -421,6 +651,39 @@ pub fn set_showing(id: u64, showing: bool) {
             showing: now,
         },
     );
+}
+
+/// Ask for the settings UI of the OBS encoder `encoder`, laid out for
+/// `settings`; read it with `encoder_sheet`. Starts the plugin host if it
+/// isn't running. Returns false if it can't run.
+pub fn request_encoder_properties(encoder: &str, settings: serde_json::Value) -> bool {
+    let Ok(mut rt) = rt().lock() else {
+        return false;
+    };
+    if rt.proc.is_none() {
+        if matches!(rt.status, RuntimeStatus::Failed(_)) && rt.crashes > 0 {
+            return false;
+        }
+        spawn(&mut rt);
+    }
+    if rt.proc.is_none() {
+        return false;
+    }
+    let cmd = HostCmd::EncoderProperties {
+        encoder: encoder.to_string(),
+        settings,
+    };
+    send(&mut rt, &cmd);
+    true
+}
+
+/// The newest settings UI received for the OBS encoder `encoder`.
+pub fn encoder_sheet(encoder: &str) -> Option<Sheet> {
+    let rt = rt().lock().ok()?;
+    match &rt.encoder_sheet {
+        Some((id, sheet)) if id == encoder => Some(sheet.clone()),
+        _ => None,
+    }
 }
 
 /// Ask for the settings UI of a source (`filter: None`) or one of its filters;
@@ -520,6 +783,14 @@ pub fn move_filter(id: u64, filter: u64, up: bool) {
         }
     }
     send(&mut rt, &HostCmd::MoveFilter { id, filter, up });
+}
+
+/// Mouse / keyboard input for an interactive source (browser…).
+pub fn interact(id: u64, event: crate::plugin_protocol::InteractEvent) {
+    if let Ok(mut rt) = rt().lock() {
+        let id = rt.host(id);
+        send(&mut rt, &HostCmd::Interact { id, event });
+    }
 }
 
 /// Media sources: play/pause/restart/stop/next/previous.
@@ -671,6 +942,7 @@ fn spawn(rt: &mut Runtime) {
     // Queue every source; the helper reads them once libobs is up.
     for (&id, e) in rt.sources.iter_mut() {
         e.ring = None;
+        e.feed = None;
         e.error = None;
         let cmds = std::iter::once(e.create.clone()).chain(e.filters.iter().map(|f| f.add_cmd(id)));
         for cmd in cmds {
@@ -722,10 +994,12 @@ fn read_events(stdout: std::process::ChildStdout, process: isize, epoch: u64) {
         rt.feeds = None;
         for e in rt.sources.values_mut() {
             e.ring = None;
+            e.feed = None;
             if let Ok(mut f) = e.frame.lock() {
                 f.shared = None;
             }
         }
+        outputs_lost(&mut rt, "the plugin host stopped");
         if rt.sources.is_empty() {
             rt.status = RuntimeStatus::Off;
             false
@@ -808,9 +1082,51 @@ fn handle_event(rt: &mut Runtime, event: HostEvent, process: isize) {
                 })
             });
         }
-        HostEvent::TransitionEnded { id } => {
-            if !rt.transitions_ended.contains(&id) {
-                rt.transitions_ended.push(id);
+        HostEvent::FeedTexture {
+            id,
+            width,
+            height,
+            handle,
+        } => {
+            let Some(e) = rt.sources.get_mut(&id) else {
+                return;
+            };
+            e.feed = duplicate_handle(process, handle).map(|h| {
+                Arc::new(SharedTextures {
+                    generation: GENERATION.fetch_add(1, Ordering::Relaxed),
+                    width,
+                    height,
+                    handles: vec![h],
+                })
+            });
+            if e.feed.is_none() {
+                e.error = Some("couldn't share the scene's GPU texture".into());
+            }
+        }
+        HostEvent::EncoderProperties {
+            encoder,
+            props,
+            settings,
+        } => {
+            let revision = rt.encoder_sheet.as_ref().map_or(0, |(_, s)| s.revision) + 1;
+            rt.encoder_sheet = Some((
+                encoder,
+                Sheet {
+                    props,
+                    settings,
+                    revision,
+                },
+            ));
+        }
+        HostEvent::OutputState { id, state } => {
+            if matches!(state, OutputState::Stopped { .. }) {
+                rt.outputs.retain(|&o| o != id);
+            }
+            rt.output_events.push((id, state));
+        }
+        HostEvent::TransitionEnded { id, run } => {
+            if !rt.transitions_ended.contains(&(id, run)) {
+                rt.transitions_ended.push((id, run));
             }
         }
         HostEvent::SourceError { id, message } => {

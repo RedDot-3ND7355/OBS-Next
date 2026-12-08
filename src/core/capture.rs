@@ -151,7 +151,7 @@ impl ObsFilter {
         }
     }
 
-    fn spec(&self) -> super::plugin_runtime::FilterSpec {
+    pub fn spec(&self) -> super::plugin_runtime::FilterSpec {
         super::plugin_runtime::FilterSpec {
             id: self.id,
             type_id: self.type_id.clone(),

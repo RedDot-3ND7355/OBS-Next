@@ -492,6 +492,7 @@ impl ObsNextApp {
         w: f32,
         action: &mut Option<RowAction>,
     ) {
+        let obs_encoders = self.obs_video_encoders();
         let (row, _) = ui.allocate_exact_size(vec2(w, 80.0), Sense::hover());
         let cell = |k: usize| {
             Rect::from_min_size(pos2(xs[k], row.top()), vec2(col_w(k) - 14.0, row.height()))
@@ -567,7 +568,13 @@ impl ObsNextApp {
                 .max_rect(c3)
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        if encoder_combo(&mut cell_ui, ("enc_combo", i), enc, c3.width().min(240.0)) {
+        if encoder_combo(
+            &mut cell_ui,
+            ("enc_combo", i),
+            enc,
+            c3.width().min(240.0),
+            &obs_encoders,
+        ) {
             changed = true;
         }
 
@@ -619,9 +626,15 @@ impl ObsNextApp {
 
     /// Inline editor shown under a row when its gear is active.
     fn output_editor(&mut self, ui: &mut Ui, i: usize, pad: f32) {
+        let obs_encoders = self.obs_video_encoders();
         let reveal = self.reveal_key == Some(i);
         let mut toggle_reveal = false;
         let mut changed = false;
+        let mut open_encoder_settings = false;
+        let video_out = {
+            let v = crate::core::video::current();
+            (v.out_w, v.out_h)
+        };
         let o = &mut self.outputs_draft[i];
 
         ui.horizontal(|ui| {
@@ -650,7 +663,7 @@ impl ObsNextApp {
                                     changed |= ui
                                         .add(
                                             egui::TextEdit::singleline(server)
-                                                .hint_text("rtmp://…")
+                                                .hint_text("rtmp://…, srt://… or https://… (WHIP)")
                                                 .desired_width(420.0),
                                         )
                                         .changed();
@@ -713,9 +726,105 @@ impl ObsNextApp {
                             ui.end_row();
 
                             ui.label(RichText::new("Encoder").color(TEXT_DIM));
-                            changed |=
-                                encoder_combo(ui, ("enc_combo_editor", i), &mut o.encoder, 240.0);
+                            ui.horizontal(|ui| {
+                                changed |= encoder_combo(
+                                    ui,
+                                    ("enc_combo_editor", i),
+                                    &mut o.encoder,
+                                    240.0,
+                                    &obs_encoders,
+                                );
+                                // OBS encoders: their own settings sheet.
+                                if o.encoder.obs_encoder().is_some()
+                                    && widgets::action_button(
+                                        ui,
+                                        Some(Icon::Sliders),
+                                        None,
+                                        "Encoder settings…",
+                                        Tone::Secondary,
+                                        32.0,
+                                    )
+                                    .clicked()
+                                {
+                                    open_encoder_settings = true;
+                                }
+                            });
                             ui.end_row();
+
+                            ui.label(RichText::new("Keyframe interval").color(TEXT_DIM));
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut o.encoder.keyint_sec)
+                                        .range(1..=20)
+                                        .speed(0.05)
+                                        .suffix(" s"),
+                                )
+                                .on_hover_text("Twitch and YouTube want 2 s")
+                                .changed();
+                            ui.end_row();
+
+                            ui.label(RichText::new("Audio bitrate").color(TEXT_DIM));
+                            egui::ComboBox::from_id_salt(("audio_bitrate", i))
+                                .width(120.0)
+                                .selected_text(format!("{} kbps", o.encoder.audio_bitrate))
+                                .show_ui(ui, |ui| {
+                                    for b in [64u32, 96, 128, 160, 192, 256, 320] {
+                                        changed |= ui
+                                            .selectable_value(
+                                                &mut o.encoder.audio_bitrate,
+                                                b,
+                                                format!("{b} kbps"),
+                                            )
+                                            .changed();
+                                    }
+                                });
+                            ui.end_row();
+
+                            // Own size: OBS encoders only (the built-in
+                            // pipeline encodes Settings → Video's size).
+                            if o.encoder.obs_encoder().is_some() {
+                                ui.label(RichText::new("Output size").color(TEXT_DIM));
+                                ui.horizontal(|ui| {
+                                    let mut own = o.encoder.scale.is_some();
+                                    if ui
+                                        .checkbox(&mut own, "Own size")
+                                        .on_hover_text("Off: Settings → Video's output size")
+                                        .changed()
+                                    {
+                                        o.encoder.scale = own.then_some(video_out);
+                                        changed = true;
+                                    }
+                                    match &mut o.encoder.scale {
+                                        Some((w, h)) => {
+                                            changed |= ui
+                                                .add(
+                                                    egui::DragValue::new(w)
+                                                        .range(16..=8192)
+                                                        .speed(2.0),
+                                                )
+                                                .changed();
+                                            ui.label("×");
+                                            changed |= ui
+                                                .add(
+                                                    egui::DragValue::new(h)
+                                                        .range(16..=8192)
+                                                        .speed(2.0),
+                                                )
+                                                .changed();
+                                        }
+                                        None => {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}×{}",
+                                                    video_out.0, video_out.1
+                                                ))
+                                                .color(MUTED),
+                                            );
+                                        }
+                                    }
+                                });
+                                ui.end_row();
+                            }
                         });
                 });
         });
@@ -726,6 +835,13 @@ impl ObsNextApp {
         }
         if changed {
             self.draft_dirty = true;
+        }
+        if open_encoder_settings {
+            let o = &self.outputs_draft[i];
+            if let Some(enc) = o.encoder.obs_encoder() {
+                self.enc_props_window =
+                    Some(super::properties::EncoderPropsWindow::new(i, &o.name, enc));
+            }
         }
     }
 
@@ -907,6 +1023,8 @@ impl ObsNextApp {
         self.video_card(ui);
         ui.add_space(16.0);
         let mut changed = false;
+        // Every transition the plugin host offers (from the last scan).
+        let types = self.obs_transition_types();
         settings_card(ui, "Scene transition", |ui| {
             ui.label(
                 RichText::new("Used whenever Program changes: scene list, Studio Mode, hotkeys or remote control.")
@@ -919,7 +1037,7 @@ impl ObsNextApp {
                 .min_col_width(140.0)
                 .show(ui, |ui| {
                     ui.label(RichText::new("Transition").color(TEXT_DIM));
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let obs_label = self
                             .obs_transition
                             .as_ref()
@@ -940,8 +1058,35 @@ impl ObsNextApp {
                                 changed = true;
                             }
                         }
+                        if !types.is_empty() {
+                            let current = self.obs_transition.as_ref().map(|d| d.type_id.clone());
+                            egui::ComboBox::from_id_salt("obs_transition_type")
+                                .width(190.0)
+                                .selected_text("Other OBS transition…")
+                                .show_ui(ui, |ui| {
+                                    for (tid, name) in &types {
+                                        let on = self.transition.kind == TransitionKind::Obs
+                                            && current.as_deref() == Some(tid.as_str());
+                                        if ui.selectable_label(on, name).clicked() {
+                                            self.choose_obs_transition(tid, name);
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                        }
                     });
                     ui.end_row();
+                    if types.is_empty() {
+                        ui.label("");
+                        ui.label(
+                            RichText::new(
+                                "Scan plugins (Settings → Plugins) to choose stinger, swipe, slide and other OBS transitions.",
+                            )
+                            .font(font(12.0))
+                            .color(MUTED),
+                        );
+                        ui.end_row();
+                    }
                     if self.transition.kind == TransitionKind::Obs {
                         let status = match (&self.obs_tr, self.obs_transition_ready()) {
                             (_, Some(_)) => "Runs in the plugin host. Fixed-length transitions (stinger) use their own timing.".to_string(),
@@ -954,6 +1099,26 @@ impl ObsNextApp {
                         ui.label("");
                         ui.label(RichText::new(status).color(TEXT_DIM));
                         ui.end_row();
+                        // Its own settings (stinger file, transition point,
+                        // swipe direction…), from the plugin.
+                        if let Some(t) = &self.obs_tr {
+                            let id = t.id;
+                            ui.label("");
+                            if widgets::action_button(
+                                ui,
+                                Some(Icon::Sliders),
+                                None,
+                                "Transition properties…",
+                                Tone::Secondary,
+                                32.0,
+                            )
+                            .clicked()
+                            {
+                                self.tr_props_window =
+                                    Some(super::properties::PropsWindow::new(id));
+                            }
+                            ui.end_row();
+                        }
                     }
                     if matches!(self.transition.kind, TransitionKind::Fade | TransitionKind::Obs) {
                         ui.label(RichText::new("Duration").color(TEXT_DIM));
@@ -1244,17 +1409,28 @@ fn kv_row(ui: &mut Ui, k: &str, v: &str) {
 }
 
 /// Encoder preset picker. Returns true when the selection changed.
+/// OBS Next's encoder presets, then OBS's own encoders from the plugin
+/// host (`obs`: (id, name); each output gets its own).
 fn encoder_combo(
     ui: &mut Ui,
     id: impl std::hash::Hash,
     enc: &mut crate::core::encode::EncoderSession,
     width: f32,
+    obs: &[(String, String)],
 ) -> bool {
     let mut changed = false;
+    let current = match enc.obs_encoder() {
+        Some(e) => obs
+            .iter()
+            .find(|(id, _)| id == e)
+            .map(|(_, n)| format!("OBS · {n}"))
+            .unwrap_or_else(|| enc.label()),
+        None => enc.label(),
+    };
     egui::ComboBox::from_id_salt(id)
         .width(width)
-        .height(260.0)
-        .selected_text(RichText::new(enc.label()).font(font(14.5)))
+        .height(320.0)
+        .selected_text(RichText::new(current).font(font(14.5)))
         .show_ui(ui, |ui| {
             for (mode, codec) in ENCODER_CHOICES {
                 let selected = enc.mode == mode && enc.codec == codec;
@@ -1263,6 +1439,22 @@ fn encoder_combo(
                     enc.mode = mode;
                     enc.codec = codec.to_string();
                     changed = true;
+                }
+            }
+            if !obs.is_empty() {
+                ui.separator();
+                ui.label(
+                    RichText::new("OBS ENCODERS (PLUGIN HOST)")
+                        .font(font_sb(10.5))
+                        .color(MUTED),
+                );
+                for (eid, name) in obs {
+                    let selected = enc.obs_encoder() == Some(eid.as_str());
+                    if ui.selectable_label(selected, name).clicked() && !selected {
+                        enc.mode = crate::core::encode::EncoderMode::Independent;
+                        enc.codec = format!("obs:{eid}");
+                        changed = true;
+                    }
                 }
             }
         });

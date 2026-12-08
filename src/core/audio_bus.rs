@@ -29,6 +29,10 @@ pub struct AudioBus {
     /// running alongside a new one. 0 = stopped.
     generation: AtomicU64,
     running_gen: AtomicU64,
+    /// OBS Next's FFmpeg sessions want the mix (`start` / `stop`).
+    encoding: std::sync::atomic::AtomicBool,
+    /// Other users (outputs in the plugin host): `hold` / `release`.
+    holds: std::sync::atomic::AtomicUsize,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -44,8 +48,39 @@ impl AudioBus {
         lock(&self.subscribers).push(tx);
     }
 
-    /// Start the mixer thread (no-op if already running).
+    /// Start the mixer thread for the encoders (no-op if already running).
     pub fn start(self: &Arc<Self>) {
+        self.encoding.store(true, Ordering::SeqCst);
+        self.run_thread();
+    }
+
+    /// The encoders are done; the mix keeps running while it's held.
+    pub fn stop(&self) {
+        self.encoding.store(false, Ordering::SeqCst);
+        if self.holds.load(Ordering::SeqCst) == 0 {
+            self.halt();
+        }
+    }
+
+    /// Keep the mix running for another user (see `subscribe`).
+    pub fn hold(self: &Arc<Self>) {
+        self.holds.fetch_add(1, Ordering::SeqCst);
+        self.run_thread();
+    }
+
+    pub fn release(&self) {
+        let before = self
+            .holds
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |h| {
+                Some(h.saturating_sub(1))
+            })
+            .unwrap_or(0);
+        if before <= 1 && !self.encoding.load(Ordering::SeqCst) {
+            self.halt();
+        }
+    }
+
+    fn run_thread(self: &Arc<Self>) {
         if self.running_gen.load(Ordering::SeqCst) != 0 {
             return;
         }
@@ -58,7 +93,7 @@ impl AudioBus {
             .ok();
     }
 
-    pub fn stop(&self) {
+    fn halt(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.running_gen.store(0, Ordering::SeqCst);
     }

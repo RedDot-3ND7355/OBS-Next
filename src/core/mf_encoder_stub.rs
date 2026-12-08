@@ -24,6 +24,7 @@ impl HwVideo {
 pub fn spawn_session(
     _hw: Arc<HwVideo>,
     _bitrate_kbps: u32,
+    _keyint_sec: u32,
     _out: Box<dyn Write + Send>,
     _on_first_input: Box<dyn FnOnce() + Send>,
 ) -> Result<SyncSender<usize>, String> {

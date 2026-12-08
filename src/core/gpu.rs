@@ -18,7 +18,7 @@ use eframe::egui_wgpu::RenderState;
 use eframe::wgpu;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// sRGB format: sampling decodes to linear, writing re-encodes, so colours pass
@@ -42,7 +42,7 @@ struct Quad {
     params: vec4<f32>, // x: opacity, y: 1 = use source alpha, z: 1 = color stage
     // Native filters (see core::native_filters):
     cc0: vec4<f32>,    // gamma exponent, contrast, brightness, saturation
-    cc1: vec4<f32>,    // hue (rad), sharpness, key mode (0/1/2), unused
+    cc1: vec4<f32>,    // hue (rad), sharpness, key mode (0/1/2), 1 = premultiplied
     mul: vec4<f32>,    // color multiply rgb
     add: vec4<f32>,    // color add rgb
     key0: vec4<f32>,   // key color rgb
@@ -94,6 +94,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         uv = lo + fract((in.uv - lo) / size + quad.scroll.xy) * size;
     }
     var c = textureSample(src_tex, src_samp, uv);
+    // Plugin host frames are premultiplied (like OBS's canvas): back to
+    // straight colour for the filters and blending below.
+    if (quad.cc1.w > 0.5 && c.a > 0.0) {
+        c = vec4<f32>(min(c.rgb / c.a, vec3<f32>(1.0)), c.a);
+    }
 
     // Sharpen (unsharp mask, 4 neighbours). Sampled unconditionally:
     // textureSample must stay in uniform control flow.
@@ -321,6 +326,17 @@ pub struct RenderPlan {
     pub transition: Option<TransitionPlan>,
     /// An OBS transition (stinger, swipe…) running in the plugin host.
     pub obs_transition: Option<ObsTransitionPlan>,
+    /// Scenes and groups with filters: drawn offscreen and copied to the
+    /// plugin host first (their filtered frames are items in the lists
+    /// above). Inner ones come before the ones containing them.
+    pub containers: Vec<ContainerPlan>,
+    /// Outputs with OBS's encoders run: copy Program into the plugin host's
+    /// Program feed (canvas-sized) every frame.
+    pub program_feed: Option<Arc<super::capture::SharedTextures>>,
+    /// Names of the scenes on Program / Preview (their thumbnails are
+    /// refreshed from `program` / `preview`).
+    pub program_scene: Option<String>,
+    pub preview_scene: Option<String>,
 }
 
 /// An OBS transition on Program: both scenes are drawn offscreen and copied
@@ -336,12 +352,70 @@ pub struct ObsTransitionPlan {
     pub output: Option<PlanItem>,
 }
 
-/// Where `draw` renders: a visible canvas, or one of the offscreen scenes
-/// for OBS transitions.
+/// A scene or group with filters: its items are drawn into an offscreen
+/// canvas of `size` and copied into the plugin host's feed texture, where
+/// OBS filters run on it.
+#[derive(Clone)]
+pub struct ContainerPlan {
+    /// The feed's id (keys its offscreen canvas).
+    pub id: u64,
+    pub items: Vec<PlanItem>,
+    pub size: (u32, u32),
+    pub feed: Arc<super::capture::SharedTextures>,
+}
+
+/// Offscreen canvas of a filtered scene/group and the feed texture it's
+/// copied into (opened once per feed generation).
+struct ContainerTarget {
+    generation: u64,
+    size: (u32, u32),
+    canvas: CanvasTarget,
+    feed: wgpu::Texture,
+}
+
+/// Where `draw` renders: a visible canvas, one of the offscreen scenes
+/// for OBS transitions, or a scene thumbnail.
 #[derive(Clone, Copy)]
-enum Target {
+enum Target<'a> {
     Canvas(Canvas),
     Feed(usize),
+    View(&'a wgpu::TextureView),
+    /// Like `View`, but cleared to transparent (a scene with filters is
+    /// see-through where it has nothing, like in OBS).
+    Clear(&'a wgpu::TextureView),
+}
+
+/// Width of scene thumbnails (height follows the canvas aspect).
+pub const THUMB_WIDTH: u32 = 384;
+
+/// A scene thumbnail texture (made on the UI thread, drawn by the render
+/// thread while its scene is on Program or Preview).
+pub struct Thumbnail {
+    _texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
+    pub egui_id: egui::TextureId,
+    /// Drawn at least once (until then the card shows a placeholder).
+    pub drawn: AtomicBool,
+}
+
+impl Thumbnail {
+    /// Make one at the canvas aspect and register it with egui.
+    pub fn new(render_state: &RenderState) -> Self {
+        let (cw, ch) = super::video::canvas();
+        let h = ((THUMB_WIDTH as u64 * ch.max(1) as u64) / cw.max(1) as u64).clamp(1, 4096) as u32;
+        let target = make_canvas(&render_state.device, "scene thumbnail", (THUMB_WIDTH, h));
+        let egui_id = render_state.renderer.write().register_native_texture(
+            &render_state.device,
+            &target.view,
+            wgpu::FilterMode::Linear,
+        );
+        Self {
+            _texture: target.texture,
+            view: target.view,
+            egui_id,
+            drawn: AtomicBool::new(false),
+        }
+    }
 }
 
 /// Uniform slot stride (wgpu's minimum dynamic-offset alignment).
@@ -418,6 +492,10 @@ pub struct GpuCompositor {
     /// OBS transitions: offscreen outgoing/incoming scenes, and the plugin
     /// host's feed textures they're copied into: (generation, textures).
     feed_canvases: Option<[CanvasTarget; 2]>,
+    /// Scenes / groups with filters, by feed id.
+    container_targets: HashMap<u64, ContainerTarget>,
+    /// The plugin host's Program feed, opened: (generation, texture).
+    program_feed: Option<(u64, wgpu::Texture)>,
     feed_targets: Option<(u64, Vec<wgpu::Texture>)>,
     hw_counter: usize,
     /// Per-draw quads (dynamic offsets), so one source can be drawn with
@@ -545,6 +623,8 @@ impl GpuCompositor {
             hw_counter: 0,
             feed_canvases: None,
             feed_targets: None,
+            container_targets: HashMap::new(),
+            program_feed: None,
             draw_uniforms,
             draw_cursor: 0,
             base,
@@ -589,6 +669,7 @@ impl GpuCompositor {
             .iter()
             .chain(plan.preview.iter().flatten())
             .chain(plan.transition.iter().flat_map(|t| t.from.iter()))
+            .chain(plan.containers.iter().flat_map(|c| c.items.iter()))
             .chain(
                 obs.into_iter()
                     .flat_map(|o| o.from.iter().chain(o.to.iter()).chain(o.output.iter())),
@@ -615,7 +696,7 @@ impl GpuCompositor {
         // OBS transition: both scenes offscreen → the helper's feeds;
         // Program shows the transition's output.
         let feeds_ready = obs.is_some_and(|o| self.ensure_feeds(&o.feeds));
-        let mut fed = false;
+        let mut fed = self.draw_containers(&mut encoder, &plan.containers);
         let program_items: &[PlanItem] = match obs {
             Some(o) if feeds_ready => {
                 self.draw(&mut encoder, Target::Feed(0), &o.from, None);
@@ -666,6 +747,11 @@ impl GpuCompositor {
                 slot.order = self.readback_counter;
                 mapping = Some(i);
             }
+        }
+
+        // Outputs in the plugin host: Program into its feed.
+        if self.copy_program_feed(&mut encoder, plan.program_feed.as_deref()) {
+            fed = true;
         }
 
         // Hardware encoder: GPU copy of the canvas into the shared ring.
@@ -726,6 +812,25 @@ impl GpuCompositor {
         hw_slot
     }
 
+    /// Redraw scene thumbnails from the items of the last `render` (their
+    /// sources are already uploaded). Each clip-space quad lands at the
+    /// same place on the smaller target. Marks the ones drawn.
+    pub fn draw_thumbnails(&mut self, jobs: &[(&Thumbnail, &[PlanItem])]) {
+        if jobs.is_empty() {
+            return;
+        }
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("scene thumbnails"),
+            });
+        for (thumb, items) in jobs {
+            self.draw(&mut encoder, Target::View(&thumb.view), items, None);
+            thumb.drawn.store(true, Ordering::Relaxed);
+        }
+        self.queue.submit(Some(encoder.finish()));
+    }
+
     /// Open the hardware encoder's ring (once per generation). Returns its size.
     fn ensure_hw_ring(&mut self, ring: &super::capture::SharedTextures) -> Option<usize> {
         if self.hw_ring.as_ref().map(|(g, _)| *g) != Some(ring.generation) {
@@ -759,6 +864,144 @@ impl GpuCompositor {
             }
         }
         self.hw_ring.as_ref().map(|(_, t)| t.len())
+    }
+
+    /// Copy the Program canvas into the plugin host's Program feed (opened
+    /// once per generation). True if copied.
+    fn copy_program_feed(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        feed: Option<&super::capture::SharedTextures>,
+    ) -> bool {
+        let Some(feed) = feed else {
+            self.program_feed = None;
+            return false;
+        };
+        if (feed.width, feed.height) != self.base || feed.handles.len() != 1 {
+            return false;
+        }
+        if self.program_feed.as_ref().map(|(g, _)| *g) != Some(feed.generation) {
+            let Some(interop) = self.interop.as_ref() else {
+                return false;
+            };
+            match interop.import(
+                &self.device,
+                feed.handles[0],
+                feed.width,
+                feed.height,
+                CANVAS_RAW_FORMAT,
+                wgpu::TextureUsages::COPY_DST,
+            ) {
+                Ok(t) => self.program_feed = Some((feed.generation, t)),
+                Err(e) => {
+                    eprintln!("couldn't open the Program feed: {e}");
+                    self.program_feed = None;
+                    return false;
+                }
+            }
+        }
+        let Some((_, target)) = &self.program_feed else {
+            return false;
+        };
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.canvases[Canvas::Program as usize].texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: self.base.0,
+                height: self.base.1,
+                depth_or_array_layers: 1,
+            },
+        );
+        true
+    }
+
+    /// Scenes / groups with filters: draw each offscreen and copy it into
+    /// its feed texture in the plugin host. True if any was copied (the
+    /// helper reads them through D3D11, so the frame must be waited for).
+    fn draw_containers(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        containers: &[ContainerPlan],
+    ) -> bool {
+        // Taken out while drawing (`draw` borrows `self`).
+        let mut targets = std::mem::take(&mut self.container_targets);
+        targets.retain(|id, _| containers.iter().any(|c| c.id == *id));
+        let mut copied = false;
+        for c in containers {
+            let feed = &c.feed;
+            if (feed.width, feed.height) != c.size || feed.handles.len() != 1 {
+                continue;
+            }
+            let stale = targets.get(&c.id).map_or(true, |t| {
+                t.generation != feed.generation || t.size != c.size
+            });
+            if stale {
+                targets.remove(&c.id);
+                let Some(interop) = self.interop.as_ref() else {
+                    continue;
+                };
+                match interop.import(
+                    &self.device,
+                    feed.handles[0],
+                    feed.width,
+                    feed.height,
+                    CANVAS_RAW_FORMAT,
+                    wgpu::TextureUsages::COPY_DST,
+                ) {
+                    Ok(tex) => {
+                        targets.insert(
+                            c.id,
+                            ContainerTarget {
+                                generation: feed.generation,
+                                size: c.size,
+                                canvas: make_canvas(&self.device, "filtered scene", c.size),
+                                feed: tex,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("couldn't open a scene feed: {e}");
+                        continue;
+                    }
+                }
+            }
+            let Some(t) = targets.get(&c.id) else {
+                continue;
+            };
+            self.draw(encoder, Target::Clear(&t.canvas.view), &c.items, None);
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &t.canvas.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &t.feed,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: c.size.0,
+                    height: c.size.1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            copied = true;
+        }
+        self.container_targets = targets;
+        copied
     }
 
     /// Offscreen scene canvases and the plugin host's feed textures (opened
@@ -1115,7 +1358,8 @@ impl GpuCompositor {
                 if fx.color { 1.0 } else { 0.0 },
                 if item.blend == BlendMode::Normal { 0.0 } else { 1.0 },
                 fx.gamma, fx.contrast, fx.brightness, fx.saturation,
-                fx.hue, fx.sharpness, fx.key_mode as f32, 0.0,
+                fx.hue, fx.sharpness, fx.key_mode as f32,
+                if item.keep_alpha { 1.0 } else { 0.0 },
                 fx.multiply[0], fx.multiply[1], fx.multiply[2], 0.0,
                 fx.add[0], fx.add[1], fx.add[2], 0.0,
                 fx.key_color[0], fx.key_color[1], fx.key_color[2], 0.0,
@@ -1140,6 +1384,11 @@ impl GpuCompositor {
                 Some(f) => &f[i.min(1)].view,
                 None => return false,
             },
+            Target::View(v) | Target::Clear(v) => v,
+        };
+        let clear = match target {
+            Target::Clear(_) => wgpu::Color::TRANSPARENT,
+            _ => wgpu::Color::BLACK,
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("compositor pass"),
@@ -1147,7 +1396,7 @@ impl GpuCompositor {
                 view,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    load: wgpu::LoadOp::Clear(clear),
                     store: wgpu::StoreOp::Store,
                 },
             })],

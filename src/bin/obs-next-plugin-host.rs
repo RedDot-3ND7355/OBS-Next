@@ -18,7 +18,7 @@
 #[path = "../plugin_protocol.rs"]
 mod plugin_protocol;
 
-use plugin_protocol::{HostReport, ModuleInfo, TypeInfo};
+use plugin_protocol::{EncoderInfo, HostReport, ModuleInfo, TypeInfo};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -36,6 +36,11 @@ const UI_ONLY_MODULES: &[&str] = &[
 const OBS_SOURCE_VIDEO: u32 = 1 << 0;
 const OBS_SOURCE_AUDIO: u32 = 1 << 1;
 const OBS_SOURCE_DEPRECATED: u32 = 1 << 8;
+/// Takes mouse / keyboard input (OBS's Interact window).
+const OBS_SOURCE_INTERACTION: u32 = 1 << 5;
+/// Obsolete or disabled types (e.g. the first Noise Suppression): OBS hides
+/// them from its menus (they still load for old scenes).
+const OBS_SOURCE_CAP_DISABLED: u32 = 1 << 10;
 
 #[repr(C)]
 struct ModuleFailureInfo {
@@ -144,6 +149,12 @@ struct Obs {
     module_file: unsafe extern "C" fn(*mut ObsModule) -> *const c_char,
     module_description: unsafe extern "C" fn(*mut ObsModule) -> *const c_char,
     module_binary_path: unsafe extern "C" fn(*mut ObsModule) -> *const c_char,
+    // Encoders (optional: only for the list).
+    enum_encoders: Option<unsafe extern "C" fn(usize, *mut *const c_char) -> bool>,
+    encoder_codec: Option<unsafe extern "C" fn(*const c_char) -> *const c_char>,
+    encoder_type: Option<unsafe extern "C" fn(*const c_char) -> i32>,
+    encoder_name: Option<unsafe extern "C" fn(*const c_char) -> *const c_char>,
+    encoder_caps: Option<unsafe extern "C" fn(*const c_char) -> u32>,
 }
 
 impl Obs {
@@ -181,6 +192,11 @@ impl Obs {
             module_file: sym(&lib, "obs_get_module_file_name")?,
             module_description: sym(&lib, "obs_get_module_description")?,
             module_binary_path: sym(&lib, "obs_get_module_binary_path")?,
+            enum_encoders: sym(&lib, "obs_enum_encoder_types").ok(),
+            encoder_codec: sym(&lib, "obs_get_encoder_codec").ok(),
+            encoder_type: sym(&lib, "obs_get_encoder_type").ok(),
+            encoder_name: sym(&lib, "obs_encoder_get_display_name").ok(),
+            encoder_caps: sym(&lib, "obs_get_encoder_caps").ok(),
             _lib: lib,
         })
     }
@@ -252,10 +268,90 @@ unsafe fn enum_types(
             id: id_str,
             video: flags & OBS_SOURCE_VIDEO != 0,
             audio: flags & OBS_SOURCE_AUDIO != 0,
-            deprecated: flags & OBS_SOURCE_DEPRECATED != 0,
+            deprecated: flags & (OBS_SOURCE_DEPRECATED | OBS_SOURCE_CAP_DISABLED) != 0,
+            interactive: flags & OBS_SOURCE_INTERACTION != 0,
         });
     }
     out
+}
+
+/// OBS encoders: (id, display name, codec, video?).
+unsafe fn enum_encoders(obs: &Obs) -> Vec<EncoderInfo> {
+    let (Some(f), Some(codec), Some(kind), Some(name)) = (
+        obs.enum_encoders,
+        obs.encoder_codec,
+        obs.encoder_type,
+        obs.encoder_name,
+    ) else {
+        return Vec::new();
+    };
+    // enum obs_encoder_type: OBS_ENCODER_AUDIO = 0, OBS_ENCODER_VIDEO = 1.
+    const OBS_ENCODER_VIDEO: i32 = 1;
+    // obs-encoder.h: types OBS Studio doesn't list (old versions, and
+    // fallbacks it picks by itself, like AMF's non-texture encoder).
+    const OBS_ENCODER_CAP_DEPRECATED: u32 = 1 << 0;
+    const OBS_ENCODER_CAP_INTERNAL: u32 = 1 << 3;
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    loop {
+        let mut id: *const c_char = std::ptr::null();
+        if !f(idx, &mut id) {
+            break;
+        }
+        idx += 1;
+        if id.is_null() {
+            continue;
+        }
+        let id_str = cstr(id);
+        let display = cstr(name(id));
+        out.push(EncoderInfo {
+            name: if display.is_empty() {
+                id_str.clone()
+            } else {
+                display
+            },
+            codec: cstr(codec(id)),
+            video: kind(id) == OBS_ENCODER_VIDEO,
+            hidden: obs.encoder_caps.is_some_and(|caps| {
+                caps(id) & (OBS_ENCODER_CAP_DEPRECATED | OBS_ENCODER_CAP_INTERNAL) != 0
+            }),
+            id: id_str,
+        });
+    }
+    out
+}
+
+/// Programs OBS's plugins start from *the running program's folder*:
+/// the NVENC / AMF / QSV GPU tests (`obs-nvenc-test.exe`…; without them
+/// those encoders report no hardware) and the recording / SRT muxer
+/// (`obs-ffmpeg-mux.exe`; without it OBS's file and SRT outputs fail with
+/// "Unable to start the recording helper process"). Copy them next to the
+/// helper from the OBS install. (Their DLLs are found through PATH and the
+/// working folder, both OBS's.)
+fn copy_obs_programs(obs_dir: &Path) {
+    let Some(here) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf))
+    else {
+        return;
+    };
+    for name in [
+        "obs-nvenc-test.exe",
+        "obs-amf-test.exe",
+        "obs-qsv-test.exe",
+        "obs-ffmpeg-mux.exe",
+    ] {
+        let from = obs_dir.join(name);
+        let to = here.join(name);
+        let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).ok();
+        if size(&from).is_some() && size(&from) != size(&to) {
+            if let Err(e) = std::fs::copy(&from, &to) {
+                log_line(&format!(
+                    "obs-next: couldn't copy {name} next to the helper: {e}"
+                ));
+            }
+        }
+    }
 }
 
 struct EnumCtx<'a> {
@@ -314,6 +410,7 @@ fn run(obs_dir: &Path, cfg: &live::Config) -> HostReport {
         report.inputs = enum_types(&obs, obs.enum_inputs);
         report.filters = enum_types(&obs, obs.enum_filters);
         report.transitions = enum_types(&obs, obs.enum_transitions);
+        report.encoders = enum_encoders(&obs);
 
         // Note: no obs_shutdown(). Some plugins misbehave on unload; the
         // process exits right after reporting, which frees everything anyway.
@@ -662,6 +759,8 @@ fn main() {
             Some(dir) => {
                 let _ = std::env::set_current_dir(&dir);
                 add_dll_dir(&dir);
+                start_rtwq();
+                copy_obs_programs(&dir);
                 live::serve(&dir, live)
             }
             None => {
@@ -677,6 +776,7 @@ fn main() {
         Some(dir) => {
             let _ = std::env::set_current_dir(&dir);
             add_dll_dir(&dir);
+            copy_obs_programs(&dir);
             run(&dir, &live)
         }
         None => HostReport {
@@ -690,6 +790,26 @@ fn main() {
     let _ = out.flush();
     // Exit without running plugin/libobs destructors.
     std::process::exit(0);
+}
+
+/// Start Windows' real-time work queues, as OBS Studio's `main` does:
+/// win-wasapi audio capture sources use them ("RTWQ setup failed
+/// (0xC00D3E85)" and a slower capture thread otherwise). Kept loaded for
+/// the life of the process.
+fn start_rtwq() {
+    #[cfg(windows)]
+    unsafe {
+        let Ok(lib) = libloading::Library::new("RTWorkQ.dll") else {
+            return; // older Windows: sources use their own thread
+        };
+        if let Ok(startup) = lib.get::<unsafe extern "system" fn() -> i32>(b"RtwqStartup\0") {
+            let hr = startup();
+            if hr < 0 {
+                log_line(&format!("obs-next: RtwqStartup failed (0x{hr:08X})"));
+            }
+        }
+        std::mem::forget(lib);
+    }
 }
 
 /// Live mode: OBS sources rendered into textures shared with OBS Next.
@@ -787,6 +907,8 @@ mod live {
     const GS_CLEAR_COLOR: u32 = 1;
     const GS_BLEND_ZERO: i32 = 0;
     const GS_BLEND_ONE: i32 = 1;
+    const GS_BLEND_SRCALPHA: i32 = 4;
+    const GS_BLEND_INVSRCALPHA: i32 = 5;
 
     type P = *mut c_void;
     type DrawCb = unsafe extern "C" fn(P, u32, u32);
@@ -822,6 +944,8 @@ mod live {
         blend_push: unsafe extern "C" fn(),
         blend_pop: unsafe extern "C" fn(),
         blend_function: unsafe extern "C" fn(i32, i32),
+        /// Colour and alpha factors set apart (OBS's own compositing).
+        blend_function_separate: Option<unsafe extern "C" fn(i32, i32, i32, i32)>,
         props: PropsApi,
         add_audio_cb: unsafe extern "C" fn(P, AudioCb, P),
         remove_audio_cb: unsafe extern "C" fn(P, AudioCb, P),
@@ -830,17 +954,33 @@ mod live {
         transition_set: Option<unsafe extern "C" fn(P, P)>,
         transition_start: Option<unsafe extern "C" fn(P, i32, u32, P) -> bool>,
         transition_set_size: Option<unsafe extern "C" fn(P, u32, u32)>,
-        signal_handler: Option<unsafe extern "C" fn(P) -> P>,
-        signal_connect: Option<unsafe extern "C" fn(P, Cs, SignalCb, P)>,
         register_source: Option<unsafe extern "C" fn(*const SourceInfo, usize)>,
         data_get_int: Option<unsafe extern "C" fn(P, Cs) -> i64>,
         source_draw: Option<unsafe extern "C" fn(P, i32, i32, u32, u32, bool)>,
         texture_open_nt: Option<unsafe extern "C" fn(u32) -> P>,
         transition_time: Option<unsafe extern "C" fn(P) -> f32>,
         transition_force_stop: Option<unsafe extern "C" fn(P)>,
+        // Transition audio: libobs only mixes a transition's sound (stinger
+        // audio) when it's an output channel's source; the mix is read back
+        // with an audio output callback.
+        set_output_source: Option<unsafe extern "C" fn(u32, P)>,
+        /// Frees scene feed textures (filters on scenes and groups).
+        texture_destroy: Option<unsafe extern "C" fn(P)>,
+        /// Outputs with OBS's encoders (see `start_output`).
+        out: OutputApi,
+        /// Audio filters on OBS Next's mixer channels: their audio goes into
+        /// an audio feed source (timestamped with libobs's clock).
+        source_output_audio: Option<unsafe extern "C" fn(P, *const SourceAudio)>,
+        // Interact (browser sources…).
+        send_mouse_click: Option<unsafe extern "C" fn(P, *const MouseEvent, i32, bool, u32)>,
+        send_mouse_move: Option<unsafe extern "C" fn(P, *const MouseEvent, bool)>,
+        send_mouse_wheel: Option<unsafe extern "C" fn(P, *const MouseEvent, i32, i32)>,
+        send_focus: Option<unsafe extern "C" fn(P, bool)>,
+        send_key_click: Option<unsafe extern "C" fn(P, *const KeyEvent, bool)>,
+        gettime_ns: Option<unsafe extern "C" fn() -> u64>,
+        get_audio: Option<unsafe extern "C" fn() -> P>,
+        audio_output_connect: Option<unsafe extern "C" fn(P, usize, P, MixCb, P) -> bool>,
     }
-
-    type SignalCb = unsafe extern "C" fn(P, P);
 
     /// The start of libobs's `struct obs_source_info`, up to `video_render`
     /// (`obs_register_source_s` takes the size, so the rest stays zero).
@@ -870,11 +1010,242 @@ mod live {
     const OBS_SOURCE_VIDEO: u32 = 1;
     const OBS_TRANSITION_MODE_AUTO: i32 = 0;
     const FEED_TYPE: &[u8] = b"obs_next_scene_feed\0";
+    const OBS_SOURCE_AUDIO: u32 = 2;
+    const AUDIO_FEED_TYPE: &[u8] = b"obs_next_audio_feed\0";
+    const AUDIO_FORMAT_FLOAT: i32 = 4;
+
+    /// `struct obs_mouse_event` (obs-interaction.h).
+    #[repr(C)]
+    struct MouseEvent {
+        modifiers: u32,
+        x: i32,
+        y: i32,
+    }
+
+    /// `struct obs_key_event` (obs-interaction.h).
+    #[repr(C)]
+    struct KeyEvent {
+        modifiers: u32,
+        text: *mut c_char,
+        native_modifiers: u32,
+        native_scancode: u32,
+        native_vkey: u32,
+    }
+
+    /// Mouse / keyboard input for an interactive source.
+    unsafe fn interact(st: &State, id: u64, event: plugin_protocol::InteractEvent) {
+        use plugin_protocol::InteractEvent as E;
+        let api = &st.api;
+        let Ok(map) = st.sources.lock() else { return };
+        let Some(source) = map.get(&id).map(|s| s.source) else {
+            return;
+        };
+        let mouse = |x: i32, y: i32, modifiers: u32| MouseEvent { modifiers, x, y };
+        match event {
+            E::Move {
+                x,
+                y,
+                modifiers,
+                leave,
+            } => {
+                if let Some(f) = api.send_mouse_move {
+                    f(source, &mouse(x, y, modifiers), leave);
+                }
+            }
+            E::Click {
+                x,
+                y,
+                modifiers,
+                button,
+                up,
+                clicks,
+            } => {
+                if let Some(f) = api.send_mouse_click {
+                    f(
+                        source,
+                        &mouse(x, y, modifiers),
+                        button.clamp(0, 2),
+                        up,
+                        clicks.max(1),
+                    );
+                }
+            }
+            E::Wheel {
+                x,
+                y,
+                modifiers,
+                dx,
+                dy,
+            } => {
+                if let Some(f) = api.send_mouse_wheel {
+                    f(source, &mouse(x, y, modifiers), dx, dy);
+                }
+            }
+            E::Key {
+                modifiers,
+                text,
+                vkey,
+                up,
+            } => {
+                let Some(f) = api.send_key_click else { return };
+                let text = CString::new(text).unwrap_or_default();
+                let key = KeyEvent {
+                    modifiers,
+                    // libobs only reads it (copied by the browser source).
+                    text: text.as_ptr() as *mut c_char,
+                    native_modifiers: 0,
+                    native_scancode: 0,
+                    native_vkey: vkey,
+                };
+                f(source, &key, up);
+            }
+            E::Focus { on } => {
+                if let Some(f) = api.send_focus {
+                    f(source, on);
+                }
+            }
+        }
+    }
+
+    /// `struct obs_source_audio` (obs.h).
+    #[repr(C)]
+    struct SourceAudio {
+        data: [*const u8; 8],
+        frames: u32,
+        speakers: i32,
+        format: i32,
+        samples_per_sec: u32,
+        timestamp: u64,
+    }
+
+    // ---- Audio feeds: filters on OBS Next's mixer channels ----------------
+    //
+    // An audio-only source per channel with filters. OBS Next streams the
+    // channel's audio in (audio socket); libobs runs the filters as it does
+    // for any audio source, and the capture callback (`on_audio`) sends the
+    // result back.
+
+    /// Audio feeds by OBS Next id (the socket reader looks them up).
+    fn audio_feeds() -> &'static Mutex<HashMap<u64, usize>> {
+        static MAP: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    unsafe extern "C" fn audio_feed_name(_: P) -> Cs {
+        b"OBS Next audio channel\0".as_ptr() as Cs
+    }
+    unsafe extern "C" fn audio_feed_create(_settings: P, _source: P) -> P {
+        // libobs wants non-null data; there's no state.
+        Box::into_raw(Box::new(0u8)) as P
+    }
+    unsafe extern "C" fn audio_feed_destroy(data: P) {
+        if !data.is_null() {
+            drop(Box::from_raw(data as *mut u8));
+        }
+    }
+
+    unsafe fn register_audio_feed_type(api: &Api) {
+        let (Some(register), Some(_), Some(_)) =
+            (api.register_source, api.source_output_audio, api.gettime_ns)
+        else {
+            log_line("obs-next: audio filters unavailable (libobs lacks a needed function)");
+            return;
+        };
+        let info = SourceInfo {
+            id: AUDIO_FEED_TYPE.as_ptr() as Cs,
+            kind: OBS_SOURCE_TYPE_INPUT,
+            output_flags: OBS_SOURCE_AUDIO,
+            get_name: Some(audio_feed_name),
+            create: Some(audio_feed_create),
+            destroy: Some(audio_feed_destroy),
+            get_width: None,
+            get_height: None,
+            get_defaults: None,
+            get_properties: None,
+            update: None,
+            activate: None,
+            deactivate: None,
+            show: None,
+            hide: None,
+            video_tick: None,
+            video_render: None,
+        };
+        register(&info, std::mem::size_of::<SourceInfo>());
+    }
+
+    type OutputAudio = unsafe extern "C" fn(P, *const SourceAudio);
+
+    /// Channel audio from OBS Next (`u64 id, u32 frames, u32 rate, frames × 2
+    /// f32`) into its audio feed, which runs the filters.
+    fn read_channel_audio(
+        stream: std::net::TcpStream,
+        output: OutputAudio,
+        now: unsafe extern "C" fn() -> u64,
+    ) {
+        use std::io::Read;
+        let mut r = std::io::BufReader::new(stream);
+        let mut head = [0u8; 16];
+        let mut samples: Vec<f32> = Vec::new();
+        while r.read_exact(&mut head).is_ok() {
+            let id = u64::from_le_bytes(head[..8].try_into().unwrap_or_default());
+            let frames = u32::from_le_bytes(head[8..12].try_into().unwrap_or_default());
+            let rate = u32::from_le_bytes(head[12..].try_into().unwrap_or_default());
+            if frames == 0 || frames > 48_000 {
+                return; // corrupt stream
+            }
+            samples.resize(frames as usize * 2, 0.0);
+            // Read straight into the f32 buffer (little-endian, like x86).
+            let bytes = unsafe {
+                std::slice::from_raw_parts_mut(samples.as_mut_ptr() as *mut u8, samples.len() * 4)
+            };
+            if r.read_exact(bytes).is_err() {
+                return;
+            }
+            // Held while libobs filters it, so the source can't be released
+            // meanwhile (`Destroy` removes it from the map first).
+            let Ok(feeds) = audio_feeds().lock() else {
+                return;
+            };
+            let Some(&source) = feeds.get(&id) else {
+                continue;
+            };
+            let mut data = [std::ptr::null::<u8>(); 8];
+            data[0] = samples.as_ptr() as *const u8;
+            let audio = SourceAudio {
+                data,
+                frames,
+                speakers: SPEAKERS_STEREO,
+                format: AUDIO_FORMAT_FLOAT,
+                samples_per_sec: rate.max(8_000),
+                timestamp: unsafe { now() },
+            };
+            unsafe { output(source as P, &audio) };
+        }
+    }
 
     // ---- Scene feeds: what OBS transitions see as their two scenes -------
     //
     // A tiny source type that draws a texture OBS Next fills with the
-    // outgoing (slot 0) or incoming (slot 1) scene.
+    // outgoing (slot 0) or incoming (slot 1) scene. Other slots are scenes
+    // and groups with filters (slot = the feed's OBS Next id, see
+    // `HostCmd::CreateFeed`): their textures and sizes are in `feed_map`.
+
+    /// Scene feeds for filters: slot → (libobs texture, width, height).
+    fn feed_map() -> &'static Mutex<HashMap<u64, (usize, u32, u32)>> {
+        static MAP: OnceLock<Mutex<HashMap<u64, (usize, u32, u32)>>> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// A feed's texture and size: the transition slots (0, 1) or a filter feed.
+    fn feed_slot(slot: u64) -> Option<(P, u32, u32)> {
+        if slot < 2 {
+            let size = FEED_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+            let tex = FEED_TEX[slot as usize].load(std::sync::atomic::Ordering::Acquire);
+            return Some((tex, (size >> 32) as u32, size as u32));
+        }
+        let map = feed_map().lock().ok()?;
+        map.get(&slot).map(|&(t, w, h)| (t as P, w, h))
+    }
 
     static FEED_TEX: [std::sync::atomic::AtomicPtr<c_void>; 2] = [
         std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
@@ -883,6 +1254,13 @@ mod live {
     static FEED_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static FEED_DRAW: OnceLock<unsafe extern "C" fn(P, i32, i32, u32, u32, bool)> = OnceLock::new();
     static FEED_GET_INT: OnceLock<unsafe extern "C" fn(P, Cs) -> i64> = OnceLock::new();
+    /// Blend state push / set / pop, for drawing premultiplied feeds.
+    #[allow(clippy::type_complexity)]
+    static FEED_BLEND: OnceLock<(
+        unsafe extern "C" fn(),
+        unsafe extern "C" fn(i32, i32),
+        unsafe extern "C" fn(),
+    )> = OnceLock::new();
 
     unsafe extern "C" fn feed_name(_: P) -> Cs {
         b"OBS Next scene\0".as_ptr() as Cs
@@ -892,29 +1270,48 @@ mod live {
             .get()
             .map(|get| get(settings, b"slot\0".as_ptr() as Cs))
             .unwrap_or(0)
-            .clamp(0, 1) as usize;
+            .max(0) as u64;
         Box::into_raw(Box::new(slot)) as P
     }
     unsafe extern "C" fn feed_destroy(data: P) {
         if !data.is_null() {
-            drop(Box::from_raw(data as *mut usize));
+            drop(Box::from_raw(data as *mut u64));
         }
     }
-    unsafe extern "C" fn feed_width(_: P) -> u32 {
-        (FEED_SIZE.load(std::sync::atomic::Ordering::Relaxed) >> 32) as u32
+    unsafe extern "C" fn feed_width(data: P) -> u32 {
+        if data.is_null() {
+            return 0;
+        }
+        feed_slot(*(data as *const u64)).map_or(0, |(_, w, _)| w)
     }
-    unsafe extern "C" fn feed_height(_: P) -> u32 {
-        FEED_SIZE.load(std::sync::atomic::Ordering::Relaxed) as u32
+    unsafe extern "C" fn feed_height(data: P) -> u32 {
+        if data.is_null() {
+            return 0;
+        }
+        feed_slot(*(data as *const u64)).map_or(0, |(_, _, h)| h)
     }
     /// Called inside libobs's default effect: draw the slot's texture.
     unsafe extern "C" fn feed_render(data: P, _effect: P) {
         if data.is_null() {
             return;
         }
-        let slot = *(data as *const usize);
-        let tex = FEED_TEX[slot].load(std::sync::atomic::Ordering::Acquire);
-        if let (false, Some(draw)) = (tex.is_null(), FEED_DRAW.get()) {
-            draw(tex, 0, 0, 0, 0, false);
+        let slot = *(data as *const u64);
+        let Some((tex, _, _)) = feed_slot(slot) else {
+            return;
+        };
+        let (false, Some(draw)) = (tex.is_null(), FEED_DRAW.get()) else {
+            return;
+        };
+        // Scenes / groups with filters: OBS Next's image is already
+        // premultiplied, so it's drawn as such (not multiplied again).
+        match (slot >= 2, FEED_BLEND.get()) {
+            (true, Some(&(push, func, pop))) => {
+                push();
+                func(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+                draw(tex, 0, 0, 0, 0, false);
+                pop();
+            }
+            _ => draw(tex, 0, 0, 0, 0, false),
         }
     }
 
@@ -928,6 +1325,7 @@ mod live {
         };
         let _ = FEED_DRAW.set(draw);
         let _ = FEED_GET_INT.set(get_int);
+        let _ = FEED_BLEND.set((api.blend_push, api.blend_function, api.blend_pop));
         let info = SourceInfo {
             id: FEED_TYPE.as_ptr() as Cs,
             kind: OBS_SOURCE_TYPE_INPUT,
@@ -1026,13 +1424,6 @@ mod live {
         Some(sources)
     }
 
-    /// libobs signal: an OBS transition finished.
-    unsafe extern "C" fn on_transition_stop(data: P, _calldata: P) {
-        emit(&HostEvent::TransitionEnded {
-            id: data as usize as u64,
-        });
-    }
-
     /// `struct audio_data` (planar float, as set by `obs_reset_audio`).
     #[repr(C)]
     struct AudioData {
@@ -1045,11 +1436,15 @@ mod live {
     static AUDIO_TX: OnceLock<mpsc::SyncSender<Vec<u8>>> = OnceLock::new();
 
     /// Stream source audio to OBS Next (dropped, never blocking, if it lags).
-    fn start_audio(port: u16) {
+    fn start_audio(port: u16, input: Option<(OutputAudio, unsafe extern "C" fn() -> u64)>) {
         let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
             return;
         };
         let _ = stream.set_nodelay(true);
+        // The other direction: mixer channels with audio filters.
+        if let (Some((output, now)), Ok(input)) = (input, stream.try_clone()) {
+            std::thread::spawn(move || read_channel_audio(input, output, now));
+        }
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(256);
         let _ = AUDIO_TX.set(tx);
         std::thread::spawn(move || {
@@ -1084,6 +1479,40 @@ mod live {
             pkt.extend_from_slice(&(*r.add(i)).to_le_bytes());
         }
         let _ = tx.try_send(pkt);
+    }
+
+    /// `audio_output_callback_t` (audio-io.h).
+    type MixCb = unsafe extern "C" fn(P, usize, *const AudioData);
+
+    /// Output channel the running OBS transition is put on (its audio is
+    /// mixed only there). Nothing else in the helper uses output channels.
+    const TRANSITION_CHANNEL: u32 = 0;
+    /// OBS Next id of the transition whose sound is being mixed (0: none).
+    static TRANSITION_AUDIO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// libobs audio thread: the output mix, which holds only the running
+    /// transition's sound; sent like a source's audio, under its id.
+    unsafe extern "C" fn on_mix(_param: P, mix_idx: usize, audio: *const AudioData) {
+        let id = TRANSITION_AUDIO.load(std::sync::atomic::Ordering::Relaxed);
+        if mix_idx != 0 || id == 0 {
+            return;
+        }
+        on_audio(id as usize as P, std::ptr::null_mut(), audio, false);
+    }
+
+    /// Put an OBS transition on (or take it off) the output channel, so
+    /// libobs mixes its sound while it runs.
+    unsafe fn transition_audio(api: &Api, id: u64, source: P, on: bool) {
+        let Some(set) = api.set_output_source else {
+            return;
+        };
+        if on {
+            set(TRANSITION_CHANNEL, source);
+            TRANSITION_AUDIO.store(id, std::sync::atomic::Ordering::Relaxed);
+        } else if TRANSITION_AUDIO.load(std::sync::atomic::Ordering::Relaxed) == id {
+            TRANSITION_AUDIO.store(0, std::sync::atomic::Ordering::Relaxed);
+            set(TRANSITION_CHANNEL, std::ptr::null_mut());
+        }
     }
 
     type Cs = *const c_char;
@@ -1241,6 +1670,7 @@ mod live {
                 blend_push: sym(&lib, "gs_blend_state_push")?,
                 blend_pop: sym(&lib, "gs_blend_state_pop")?,
                 blend_function: sym(&lib, "gs_blend_function")?,
+                blend_function_separate: sym(&lib, "gs_blend_function_separate").ok(),
                 props: PropsApi::load(&lib)?,
                 add_audio_cb: sym(&lib, "obs_source_add_audio_capture_callback")?,
                 remove_audio_cb: sym(&lib, "obs_source_remove_audio_capture_callback")?,
@@ -1248,14 +1678,24 @@ mod live {
                 transition_set: sym(&lib, "obs_transition_set").ok(),
                 transition_start: sym(&lib, "obs_transition_start").ok(),
                 transition_set_size: sym(&lib, "obs_transition_set_size").ok(),
-                signal_handler: sym(&lib, "obs_source_get_signal_handler").ok(),
-                signal_connect: sym(&lib, "signal_handler_connect").ok(),
                 register_source: sym(&lib, "obs_register_source_s").ok(),
                 data_get_int: sym(&lib, "obs_data_get_int").ok(),
                 source_draw: sym(&lib, "obs_source_draw").ok(),
                 texture_open_nt: sym(&lib, "gs_texture_open_nt_shared").ok(),
                 transition_time: sym(&lib, "obs_transition_get_time").ok(),
                 transition_force_stop: sym(&lib, "obs_transition_force_stop").ok(),
+                set_output_source: sym(&lib, "obs_set_output_source").ok(),
+                texture_destroy: sym(&lib, "gs_texture_destroy").ok(),
+                out: OutputApi::load(&lib),
+                source_output_audio: sym(&lib, "obs_source_output_audio").ok(),
+                send_mouse_click: sym(&lib, "obs_source_send_mouse_click").ok(),
+                send_mouse_move: sym(&lib, "obs_source_send_mouse_move").ok(),
+                send_mouse_wheel: sym(&lib, "obs_source_send_mouse_wheel").ok(),
+                send_focus: sym(&lib, "obs_source_send_focus").ok(),
+                send_key_click: sym(&lib, "obs_source_send_key_click").ok(),
+                gettime_ns: sym(&lib, "os_gettime_ns").ok(),
+                get_audio: sym(&lib, "obs_get_audio").ok(),
+                audio_output_connect: sym(&lib, "audio_output_connect").ok(),
             };
             std::mem::forget(lib);
             Ok(api)
@@ -1275,8 +1715,15 @@ mod live {
         pending: bool,
         /// OBS filters on this source, in chain order: (OBS Next id, filter).
         filters: Vec<(u64, P)>,
+        /// An OBS transition source (its own show/hide handling).
+        is_transition: bool,
         /// An OBS transition currently running (started by OBS Next).
         transitioning: bool,
+        /// OBS Next's number for the current run (echoed when it ends).
+        run: u64,
+        /// Scene feeds (filters on scenes and groups): the shared texture
+        /// OBS Next fills, and libobs's handle on it.
+        feed: Option<(gpu::FeedTexture, usize)>,
     }
     unsafe impl Send for Live {}
 
@@ -1286,6 +1733,8 @@ mod live {
         /// Canvas size libobs runs at (transitions render at it).
         canvas: (u32, u32),
         feeds: Mutex<Option<Feeds>>,
+        /// Outputs run with OBS's encoders, by OBS Next id.
+        outputs: Mutex<HashMap<u64, OutputSession>>,
     }
 
     /// Runs on libobs's graphics thread once per frame.
@@ -1312,6 +1761,12 @@ mod live {
                     ring: s.ring_serial,
                     slot: s.last,
                 });
+            }
+            // An OBS transition only renders while running: before its start
+            // command arrives, the scene feeds may still hold the previous
+            // run's scenes (that showed as a flash of the next scene).
+            if s.is_transition && !s.transitioning {
+                continue;
             }
 
             let (w, h) = ((api.width)(s.source), (api.height)(s.source));
@@ -1354,7 +1809,20 @@ mod live {
             (api.clear)(GS_CLEAR_COLOR, &zero, 0.0, 0);
             (api.ortho)(0.0, w as f32, 0.0, h as f32, -100.0, 100.0);
             (api.blend_push)();
-            (api.blend_function)(GS_BLEND_ONE, GS_BLEND_ZERO);
+            // Like OBS drawing a source onto a transparent canvas, so every
+            // frame comes out premultiplied: sources drawing straight alpha
+            // get multiplied here, those that already draw premultiplied
+            // (browser sources) set their own blend. OBS Next un-premultiplies
+            // plugin frames (`keep_alpha` items) when compositing.
+            match api.blend_function_separate {
+                Some(separate) => separate(
+                    GS_BLEND_SRCALPHA,
+                    GS_BLEND_INVSRCALPHA,
+                    GS_BLEND_ONE,
+                    GS_BLEND_INVSRCALPHA,
+                ),
+                None => (api.blend_function)(GS_BLEND_ONE, GS_BLEND_ZERO),
+            }
             (api.video_render)(s.source);
             (api.blend_pop)();
             (api.texrender_end)(s.texrender);
@@ -1382,7 +1850,7 @@ mod live {
                         if let Some(stop) = api.transition_force_stop {
                             stop(s.source);
                         }
-                        emit(&HostEvent::TransitionEnded { id });
+                        emit(&HostEvent::TransitionEnded { id, run: s.run });
                     }
                 }
             }
@@ -1413,6 +1881,7 @@ mod live {
         let module = CString::new(dir.join("libobs-d3d11.dll").to_string_lossy().as_bytes())
             .map_err(|e| e.to_string())?;
         let module: &'static CString = Box::leak(Box::new(module));
+        let _ = GRAPHICS_MODULE.set(module.as_ptr() as usize);
         let mut video = VideoInfo {
             graphics_module: module.as_ptr(),
             fps_num: cfg.fps.max(1),
@@ -1469,11 +1938,35 @@ mod live {
                 sources: Mutex::new(HashMap::new()),
                 canvas: (cfg.width.max(1), cfg.height.max(1)),
                 feeds: Mutex::new(None),
+                outputs: Mutex::new(HashMap::new()),
             }));
+            // Watches outputs (connected, reconnecting, ended) and frees
+            // them once stopped.
+            let st_addr = state as *const State as usize;
+            std::thread::spawn(move || {
+                let st = &*(st_addr as *const State);
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    watch_outputs(st);
+                }
+            });
             register_feed_type(&state.api);
+            register_audio_feed_type(&state.api);
             (state.api.add_draw)(draw, state as *const State as P);
             if let Some(port) = cfg.audio_port {
-                start_audio(port);
+                let input = state.api.source_output_audio.zip(state.api.gettime_ns);
+                start_audio(port, input);
+                // Transition sound comes from libobs's output mix.
+                if let (Some(get), Some(connect)) =
+                    (state.api.get_audio, state.api.audio_output_connect)
+                {
+                    let audio = get();
+                    if audio.is_null()
+                        || !connect(audio, 0, std::ptr::null_mut(), on_mix, std::ptr::null_mut())
+                    {
+                        log_line("obs-next: transition audio unavailable (no audio output)");
+                    }
+                }
             }
             emit(&HostEvent::Ready {
                 obs_version: version,
@@ -1516,6 +2009,722 @@ mod live {
         };
         let c = CString::new(json).unwrap_or_else(|_| CString::new("{}").unwrap());
         (api.data_from_json)(c.as_ptr())
+    }
+
+    /// A scene feed with its own texture (filters on a scene or group): OBS
+    /// Next copies the image in, filters run on it, frames go back as usual.
+    unsafe fn create_feed(st: &State, id: u64, name: &str, w: u32, h: u32, showing: bool) {
+        let api = &st.api;
+        let fail = |message: String| {
+            log_line(&format!("obs-next: scene feed {id} -> FAILED ({message})"));
+            emit(&HostEvent::SourceError { id, message });
+        };
+        let (Some(open), true) = (api.texture_open_nt, api.register_source.is_some()) else {
+            return fail("this OBS version can't share textures".into());
+        };
+        let (w, h) = (w.clamp(1, 8192), h.clamp(1, 8192));
+        (api.enter_graphics)();
+        let made = gpu::FeedTexture::new((api.device_obj)(), w, h).and_then(|t| {
+            let tex = open(t.handle as u32);
+            if tex.is_null() {
+                Err("libobs couldn't open the feed texture".to_string())
+            } else {
+                Ok((t, tex))
+            }
+        });
+        if let Ok((_, tex)) = &made {
+            if let Ok(mut map) = feed_map().lock() {
+                map.insert(id, (*tex as usize, w, h));
+            }
+        }
+        (api.leave_graphics)();
+        let (texture, tex) = match made {
+            Ok(m) => m,
+            Err(e) => return fail(e),
+        };
+        let data = settings_data(api, &serde_json::json!({ "slot": id }));
+        let cname = CString::new(name).unwrap_or_default();
+        let source = (api.source_create)(
+            FEED_TYPE.as_ptr() as Cs,
+            cname.as_ptr(),
+            data,
+            std::ptr::null_mut(),
+        );
+        if !data.is_null() {
+            (api.data_release)(data);
+        }
+        if source.is_null() {
+            (api.enter_graphics)();
+            if let Ok(mut map) = feed_map().lock() {
+                map.remove(&id);
+            }
+            if let Some(destroy) = api.texture_destroy {
+                destroy(tex);
+            }
+            (api.leave_graphics)();
+            return fail("couldn't create the feed source".into());
+        }
+        log_line(&format!("obs-next: scene feed {id} ({w}x{h}) -> ok"));
+        emit(&HostEvent::FeedTexture {
+            id,
+            width: w,
+            height: h,
+            handle: texture.handle,
+        });
+        if showing {
+            set_showing(api, source, true);
+        }
+        if let Ok(mut map) = st.sources.lock() {
+            map.insert(
+                id,
+                Live {
+                    source,
+                    texrender: std::ptr::null_mut(),
+                    ring: None,
+                    ring_serial: 0,
+                    showing,
+                    last: 0,
+                    pending: false,
+                    filters: Vec::new(),
+                    is_transition: false,
+                    transitioning: false,
+                    run: 0,
+                    feed: Some((texture, tex as usize)),
+                },
+            );
+        }
+    }
+
+    // ---- Outputs with OBS's encoders ------------------------------------
+    //
+    // A private view shows the Program feed (OBS Next's Program, copied in
+    // every frame) at the output size; OBS's encoder and output (RTMP, SRT,
+    // WHIP, recording) take their video from it and their audio from
+    // libobs's track 2, which holds OBS Next's audio mix (program audio
+    // feed on an output channel).
+
+    /// Output channel of the program audio feed (0 is the transition's).
+    const PROGRAM_AUDIO_CHANNEL: u32 = 2;
+    /// OBS Next id of the program audio feed (0: none).
+    static PROGRAM_AUDIO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// libobs graphics module path (`reset_av`), reused for output views.
+    static GRAPHICS_MODULE: OnceLock<usize> = OnceLock::new();
+
+    /// libobs functions for outputs (all optional: older libobs lack some,
+    /// and the rest of the helper works without them).
+    struct OutputApi {
+        view_create: Option<unsafe extern "C" fn() -> P>,
+        view_destroy: Option<unsafe extern "C" fn(P)>,
+        view_set_source: Option<unsafe extern "C" fn(P, u32, P)>,
+        view_add2: Option<unsafe extern "C" fn(P, *mut VideoInfo) -> P>,
+        view_remove: Option<unsafe extern "C" fn(P)>,
+        video_encoder_create: Option<unsafe extern "C" fn(Cs, Cs, P, P) -> P>,
+        audio_encoder_create: Option<unsafe extern "C" fn(Cs, Cs, P, usize, P) -> P>,
+        encoder_release: Option<unsafe extern "C" fn(P)>,
+        encoder_set_video: Option<unsafe extern "C" fn(P, P)>,
+        encoder_set_audio: Option<unsafe extern "C" fn(P, P)>,
+        output_create: Option<unsafe extern "C" fn(Cs, Cs, P, P) -> P>,
+        output_release: Option<unsafe extern "C" fn(P)>,
+        output_start: Option<unsafe extern "C" fn(P) -> bool>,
+        output_stop: Option<unsafe extern "C" fn(P)>,
+        output_active: Option<unsafe extern "C" fn(P) -> bool>,
+        output_reconnecting: Option<unsafe extern "C" fn(P) -> bool>,
+        output_set_video_encoder: Option<unsafe extern "C" fn(P, P)>,
+        output_set_audio_encoder: Option<unsafe extern "C" fn(P, P, usize)>,
+        output_set_service: Option<unsafe extern "C" fn(P, P)>,
+        output_last_error: Option<unsafe extern "C" fn(P) -> Cs>,
+        output_signals: Option<unsafe extern "C" fn(P) -> P>,
+        signal_connect: Option<unsafe extern "C" fn(P, Cs, SignalCallback, P)>,
+        signal_disconnect: Option<unsafe extern "C" fn(P, Cs, SignalCallback, P)>,
+        encoder_properties: Option<unsafe extern "C" fn(Cs) -> P>,
+        encoder_defaults: Option<unsafe extern "C" fn(Cs) -> P>,
+        data_apply: Option<unsafe extern "C" fn(P, P)>,
+        service_create: Option<unsafe extern "C" fn(Cs, Cs, P, P) -> P>,
+        service_release: Option<unsafe extern "C" fn(P)>,
+        set_audio_mixers: Option<unsafe extern "C" fn(P, u32)>,
+        get_audio: Option<unsafe extern "C" fn() -> P>,
+    }
+
+    impl OutputApi {
+        unsafe fn load(lib: &libloading::Library) -> Self {
+            Self {
+                view_create: sym(lib, "obs_view_create").ok(),
+                view_destroy: sym(lib, "obs_view_destroy").ok(),
+                view_set_source: sym(lib, "obs_view_set_source").ok(),
+                view_add2: sym(lib, "obs_view_add2").ok(),
+                view_remove: sym(lib, "obs_view_remove").ok(),
+                video_encoder_create: sym(lib, "obs_video_encoder_create").ok(),
+                audio_encoder_create: sym(lib, "obs_audio_encoder_create").ok(),
+                encoder_release: sym(lib, "obs_encoder_release").ok(),
+                encoder_set_video: sym(lib, "obs_encoder_set_video").ok(),
+                encoder_set_audio: sym(lib, "obs_encoder_set_audio").ok(),
+                output_create: sym(lib, "obs_output_create").ok(),
+                output_release: sym(lib, "obs_output_release").ok(),
+                output_start: sym(lib, "obs_output_start").ok(),
+                output_stop: sym(lib, "obs_output_stop").ok(),
+                output_active: sym(lib, "obs_output_active").ok(),
+                output_reconnecting: sym(lib, "obs_output_reconnecting").ok(),
+                output_set_video_encoder: sym(lib, "obs_output_set_video_encoder").ok(),
+                output_set_audio_encoder: sym(lib, "obs_output_set_audio_encoder").ok(),
+                output_set_service: sym(lib, "obs_output_set_service").ok(),
+                output_last_error: sym(lib, "obs_output_get_last_error").ok(),
+                output_signals: sym(lib, "obs_output_get_signal_handler").ok(),
+                signal_connect: sym(lib, "signal_handler_connect").ok(),
+                signal_disconnect: sym(lib, "signal_handler_disconnect").ok(),
+                encoder_properties: sym(lib, "obs_get_encoder_properties").ok(),
+                encoder_defaults: sym(lib, "obs_encoder_defaults").ok(),
+                data_apply: sym(lib, "obs_data_apply").ok(),
+                service_create: sym(lib, "obs_service_create").ok(),
+                service_release: sym(lib, "obs_service_release").ok(),
+                set_audio_mixers: sym(lib, "obs_source_set_audio_mixers").ok(),
+                get_audio: sym(lib, "obs_get_audio").ok(),
+            }
+        }
+    }
+
+    /// One running output and everything it holds (null: not used).
+    struct OutputSession {
+        view: P,
+        video_encoder: P,
+        audio_encoder: P,
+        output: P,
+        service: P,
+        started: std::time::Instant,
+        /// Has been active (connected / writing).
+        was_active: bool,
+        /// Last state sent to OBS Next.
+        sent: Option<&'static str>,
+        /// Asked to stop (`OutputStop`), when.
+        stopping: Option<std::time::Instant>,
+        /// Connected without dropping since (live only after a few seconds).
+        steady_since: Option<std::time::Instant>,
+        /// Connects and drops, from the output's signals.
+        link: Option<std::sync::Arc<OutputLink>>,
+        /// Why we gave up on it (sent once it has stopped).
+        failure: Option<String>,
+    }
+    unsafe impl Send for OutputSession {}
+
+    /// `void (*signal_callback_t)(void *data, calldata_t *cd)`
+    type SignalCallback = unsafe extern "C" fn(P, P);
+
+    /// An output's connects and drops, counted by libobs signal callbacks
+    /// (polling can miss a connection that lasts half a second).
+    #[derive(Default)]
+    struct OutputLink {
+        /// Last time it connected ("start" / "reconnect_success").
+        connected: Mutex<Option<std::time::Instant>>,
+        /// Drops in a row that came soon after connecting.
+        quick_drops: std::sync::atomic::AtomicU32,
+    }
+
+    unsafe extern "C" fn on_output_connected(data: P, _cd: P) {
+        if let Some(link) = (data as *const OutputLink).as_ref() {
+            if let Ok(mut c) = link.connected.lock() {
+                *c = Some(std::time::Instant::now());
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_output_dropped(data: P, _cd: P) {
+        use std::sync::atomic::Ordering;
+        let Some(link) = (data as *const OutputLink).as_ref() else {
+            return;
+        };
+        // Retries that never connected don't count either way.
+        let connected = link.connected.lock().ok().and_then(|mut c| c.take());
+        match connected {
+            Some(t) if t.elapsed() < OUTPUT_QUICK_DROP => {
+                link.quick_drops.fetch_add(1, Ordering::SeqCst);
+            }
+            Some(_) => link.quick_drops.store(0, Ordering::SeqCst),
+            None => {}
+        }
+    }
+
+    const OUTPUT_LINK_SIGNALS: [(&[u8], SignalCallback); 3] = [
+        (b"start\0", on_output_connected),
+        (b"reconnect_success\0", on_output_connected),
+        (b"reconnect\0", on_output_dropped),
+    ];
+
+    /// Count the output's connects and drops (see `OutputLink`).
+    unsafe fn link_output(api: &OutputApi, o: &mut OutputSession) {
+        let (Some(handler), Some(connect)) = (api.output_signals, api.signal_connect) else {
+            return;
+        };
+        let sh = handler(o.output);
+        if sh.is_null() {
+            return;
+        }
+        let link = std::sync::Arc::new(OutputLink::default());
+        for (signal, cb) in OUTPUT_LINK_SIGNALS {
+            connect(
+                sh,
+                signal.as_ptr() as Cs,
+                cb,
+                std::sync::Arc::as_ptr(&link) as P,
+            );
+        }
+        o.link = Some(link);
+    }
+
+    /// Disconnect the callbacks before the link is freed.
+    unsafe fn unlink_output(api: &OutputApi, o: &OutputSession) {
+        let (Some(link), Some(handler), Some(disconnect)) =
+            (&o.link, api.output_signals, api.signal_disconnect)
+        else {
+            return;
+        };
+        let sh = handler(o.output);
+        if sh.is_null() {
+            return;
+        }
+        for (signal, cb) in OUTPUT_LINK_SIGNALS {
+            disconnect(
+                sh,
+                signal.as_ptr() as Cs,
+                cb,
+                std::sync::Arc::as_ptr(link) as P,
+            );
+        }
+    }
+
+    /// Connected this long without dropping = live.
+    const OUTPUT_STEADY: std::time::Duration = std::time::Duration::from_secs(3);
+    /// A drop sooner than this after connecting counts as refused.
+    const OUTPUT_QUICK_DROP: std::time::Duration = std::time::Duration::from_secs(10);
+    /// Give up after this many quick drops in a row.
+    const OUTPUT_MAX_QUICK_DROPS: u32 = 3;
+
+    /// Release whatever a session holds (output first, view last).
+    unsafe fn free_output(api: &OutputApi, o: &OutputSession) {
+        let call = |f: Option<unsafe extern "C" fn(P)>, p: P| {
+            if let (Some(f), false) = (f, p.is_null()) {
+                f(p);
+            }
+        };
+        if !o.output.is_null() {
+            unlink_output(api, o);
+        }
+        call(api.output_release, o.output);
+        call(api.service_release, o.service);
+        call(api.encoder_release, o.video_encoder);
+        call(api.encoder_release, o.audio_encoder);
+        if !o.view.is_null() {
+            call(api.view_remove, o.view);
+            if let Some(set) = api.view_set_source {
+                set(o.view, 0, std::ptr::null_mut());
+            }
+            call(api.view_destroy, o.view);
+        }
+    }
+
+    unsafe fn output_error(api: &OutputApi, output: P) -> Option<String> {
+        let f = api.output_last_error?;
+        if output.is_null() {
+            return None;
+        }
+        let e = cstr(f(output));
+        (!e.trim().is_empty()).then_some(e)
+    }
+
+    /// Build and start an output (see `HostCmd::OutputStart`).
+    unsafe fn start_output(st: &State, id: u64, spec: plugin_protocol::OutputSpec) {
+        use plugin_protocol::{OutputState, OutputTarget};
+        let api = &st.api.out;
+        let fail = |message: String| {
+            log_line(&format!("obs-next: output {id} -> FAILED ({message})"));
+            emit(&HostEvent::OutputState {
+                id,
+                state: OutputState::Stopped {
+                    error: Some(message),
+                },
+            });
+        };
+        let (
+            Some(view_create),
+            Some(view_set_source),
+            Some(view_add2),
+            Some(venc_create),
+            Some(aenc_create),
+            Some(set_video),
+            Some(set_audio),
+            Some(output_create),
+            Some(output_start),
+            Some(set_venc),
+            Some(set_aenc),
+            Some(get_audio),
+        ) = (
+            api.view_create,
+            api.view_set_source,
+            api.view_add2,
+            api.video_encoder_create,
+            api.audio_encoder_create,
+            api.encoder_set_video,
+            api.encoder_set_audio,
+            api.output_create,
+            api.output_start,
+            api.output_set_video_encoder,
+            api.output_set_audio_encoder,
+            api.get_audio,
+        )
+        else {
+            return fail("this OBS version can't run outputs here (needs OBS 30 or newer)".into());
+        };
+        if st
+            .outputs
+            .lock()
+            .map(|o| o.contains_key(&id))
+            .unwrap_or(false)
+        {
+            return fail("already running".into());
+        }
+        let Some(feed) = st
+            .sources
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&spec.feed).map(|s| s.source))
+        else {
+            return fail("Program isn't in the plugin host yet".into());
+        };
+        let name = |what: &str| CString::new(format!("OBS Next {what} {id}")).unwrap_or_default();
+        let mut o = OutputSession {
+            view: std::ptr::null_mut(),
+            video_encoder: std::ptr::null_mut(),
+            audio_encoder: std::ptr::null_mut(),
+            output: std::ptr::null_mut(),
+            service: std::ptr::null_mut(),
+            started: std::time::Instant::now(),
+            was_active: false,
+            sent: None,
+            stopping: None,
+            steady_since: None,
+            link: None,
+            failure: None,
+        };
+        // Built step by step; anything that fails frees what was made.
+        let built: Result<(), String> = (|| {
+            // Video: a view of the Program feed, scaled to the output size.
+            o.view = view_create();
+            if o.view.is_null() {
+                return Err("couldn't create a video view".into());
+            }
+            view_set_source(o.view, 0, feed);
+            let mut ovi = VideoInfo {
+                graphics_module: GRAPHICS_MODULE.get().map_or(std::ptr::null(), |&p| p as Cs),
+                fps_num: spec.fps_num.max(1),
+                fps_den: spec.fps_den.max(1),
+                base_width: st.canvas.0,
+                base_height: st.canvas.1,
+                output_width: spec.width.max(2) & !1,
+                output_height: spec.height.max(2) & !1,
+                output_format: VIDEO_FORMAT_NV12,
+                adapter: 0,
+                gpu_conversion: true,
+                colorspace: VIDEO_CS_709,
+                range: VIDEO_RANGE_PARTIAL,
+                scale_type: OBS_SCALE_BICUBIC,
+            };
+            let video = view_add2(o.view, &mut ovi);
+            if video.is_null() {
+                return Err("libobs couldn't make the output's video".into());
+            }
+
+            let vid = CString::new(spec.video_encoder.clone()).map_err(|e| e.to_string())?;
+            let data = settings_data(&st.api, &spec.video_settings);
+            o.video_encoder = venc_create(
+                vid.as_ptr(),
+                name("video").as_ptr(),
+                data,
+                std::ptr::null_mut(),
+            );
+            if !data.is_null() {
+                (st.api.data_release)(data);
+            }
+            if o.video_encoder.is_null() {
+                return Err(format!(
+                    "encoder \"{}\" isn't available",
+                    spec.video_encoder
+                ));
+            }
+            set_video(o.video_encoder, video);
+
+            let aid = CString::new(spec.audio_encoder.clone()).map_err(|e| e.to_string())?;
+            let data = settings_data(&st.api, &spec.audio_settings);
+            // Track 2 (mixer index 1): OBS Next's audio mix.
+            o.audio_encoder = aenc_create(
+                aid.as_ptr(),
+                name("audio").as_ptr(),
+                data,
+                1,
+                std::ptr::null_mut(),
+            );
+            if !data.is_null() {
+                (st.api.data_release)(data);
+            }
+            if o.audio_encoder.is_null() {
+                return Err(format!(
+                    "audio encoder \"{}\" isn't available",
+                    spec.audio_encoder
+                ));
+            }
+            set_audio(o.audio_encoder, get_audio());
+
+            // Output (+ service for streams).
+            let (output_id, output_settings, service) = match &spec.target {
+                OutputTarget::Rtmp { server, key } => (
+                    "rtmp_output",
+                    serde_json::json!({}),
+                    Some((
+                        "rtmp_custom",
+                        serde_json::json!({ "server": server, "key": key }),
+                    )),
+                ),
+                OutputTarget::Srt { url } => (
+                    "ffmpeg_mpegts_muxer",
+                    serde_json::json!({}),
+                    Some((
+                        "rtmp_custom",
+                        serde_json::json!({ "server": url, "key": "" }),
+                    )),
+                ),
+                OutputTarget::Whip { url, token } => (
+                    "whip_output",
+                    serde_json::json!({}),
+                    Some((
+                        "whip_custom",
+                        serde_json::json!({ "server": url, "bearer_token": token }),
+                    )),
+                ),
+                OutputTarget::File { path } => (
+                    "ffmpeg_muxer",
+                    serde_json::json!({ "path": path, "muxer_settings": "" }),
+                    None,
+                ),
+            };
+            let oid = CString::new(output_id).map_err(|e| e.to_string())?;
+            let data = settings_data(&st.api, &output_settings);
+            o.output = output_create(
+                oid.as_ptr(),
+                name("output").as_ptr(),
+                data,
+                std::ptr::null_mut(),
+            );
+            if !data.is_null() {
+                (st.api.data_release)(data);
+            }
+            if o.output.is_null() {
+                return Err(format!("output \"{output_id}\" isn't available"));
+            }
+            if let Some((service_id, settings)) = service {
+                let (Some(create), Some(set)) = (api.service_create, api.output_set_service) else {
+                    return Err("this OBS version has no streaming services".into());
+                };
+                let sid = CString::new(service_id).map_err(|e| e.to_string())?;
+                let data = settings_data(&st.api, &settings);
+                o.service = create(
+                    sid.as_ptr(),
+                    name("service").as_ptr(),
+                    data,
+                    std::ptr::null_mut(),
+                );
+                if !data.is_null() {
+                    (st.api.data_release)(data);
+                }
+                if o.service.is_null() {
+                    return Err(format!("service \"{service_id}\" isn't available"));
+                }
+                set(o.output, o.service);
+            }
+            set_venc(o.output, o.video_encoder);
+            set_aenc(o.output, o.audio_encoder, 0);
+            link_output(api, &mut o);
+            if !output_start(o.output) {
+                return Err(
+                    output_error(api, o.output).unwrap_or_else(|| "the output didn't start".into())
+                );
+            }
+            Ok(())
+        })();
+        match built {
+            Ok(()) => {
+                log_line(&format!(
+                    "obs-next: output {id} ({} → {output}) -> started",
+                    spec.video_encoder,
+                    output = match &spec.target {
+                        OutputTarget::Rtmp { .. } => "RTMP",
+                        OutputTarget::Srt { .. } => "SRT",
+                        OutputTarget::Whip { .. } => "WHIP",
+                        OutputTarget::File { .. } => "file",
+                    }
+                ));
+                if let Ok(mut outputs) = st.outputs.lock() {
+                    outputs.insert(id, o);
+                }
+            }
+            Err(e) => {
+                free_output(api, &o);
+                fail(e);
+            }
+        }
+    }
+
+    /// Every 500 ms: report state changes, and free outputs that ended.
+    unsafe fn watch_outputs(st: &State) {
+        use plugin_protocol::OutputState;
+        let api = &st.api.out;
+        let (Some(active), Some(reconnecting)) = (api.output_active, api.output_reconnecting)
+        else {
+            return;
+        };
+        let Ok(mut outputs) = st.outputs.lock() else {
+            return;
+        };
+        let mut ended: Vec<(u64, Option<String>)> = Vec::new();
+        for (&id, o) in outputs.iter_mut() {
+            let is_active = active(o.output);
+            if let Some(since) = o.stopping {
+                // Asked to stop: done once inactive (files are finalized).
+                if !is_active || since.elapsed() > std::time::Duration::from_secs(10) {
+                    ended.push((id, o.failure.take()));
+                }
+                continue;
+            }
+            if is_active {
+                o.was_active = true;
+                let now = std::time::Instant::now();
+                let state = if reconnecting(o.output) {
+                    o.steady_since = None;
+                    Some("reconnecting")
+                } else {
+                    // Streams: connected for a moment isn't live yet.
+                    let since = *o.steady_since.get_or_insert(now);
+                    if o.service.is_null() || since.elapsed() >= OUTPUT_STEADY {
+                        Some("live")
+                    } else {
+                        None // (re)connecting: keep what was sent
+                    }
+                };
+                // Dropped right after connecting, again and again: the
+                // server refuses what we send (codec, key…).
+                let quick_drops = o.link.as_ref().map_or(0, |l| {
+                    l.quick_drops.load(std::sync::atomic::Ordering::SeqCst)
+                });
+                if quick_drops >= OUTPUT_MAX_QUICK_DROPS {
+                    log_line(&format!(
+                        "obs-next: output {id} keeps dropping right after connecting; giving up"
+                    ));
+                    if let Some(stop) = api.output_stop {
+                        stop(o.output);
+                    }
+                    o.stopping = Some(now);
+                    o.failure = Some(
+                        "the server closed the connection right after connecting, 3 times in a \
+                         row. Check the stream key, and that the server takes this codec \
+                         (Twitch only takes H.264 over RTMP)"
+                            .to_string(),
+                    );
+                    continue;
+                }
+                let Some(state) = state else {
+                    continue;
+                };
+                if o.sent != Some(state) {
+                    o.sent = Some(state);
+                    emit(&HostEvent::OutputState {
+                        id,
+                        state: if state == "live" {
+                            OutputState::Live
+                        } else {
+                            OutputState::Reconnecting
+                        },
+                    });
+                }
+            } else if o.was_active || o.started.elapsed() > std::time::Duration::from_secs(20) {
+                // Ended by itself (disconnected for good, connection refused…).
+                let error =
+                    output_error(api, o.output).unwrap_or_else(|| "the output stopped".to_string());
+                ended.push((id, Some(error)));
+            }
+        }
+        for (id, error) in ended {
+            if let Some(o) = outputs.remove(&id) {
+                free_output(api, &o);
+                log_line(&format!(
+                    "obs-next: output {id} -> stopped{}",
+                    error
+                        .as_deref()
+                        .map(|e| format!(" ({e})"))
+                        .unwrap_or_default()
+                ));
+                emit(&HostEvent::OutputState {
+                    id,
+                    state: OutputState::Stopped { error },
+                });
+            }
+        }
+    }
+
+    /// An audio feed for a mixer channel's filters (see `read_channel_audio`).
+    unsafe fn create_audio_feed(st: &State, id: u64, name: &str, program: bool) {
+        let api = &st.api;
+        let cname = CString::new(name).unwrap_or_default();
+        let registered = !(api.type_display_name)(AUDIO_FEED_TYPE.as_ptr() as Cs).is_null();
+        let source = if registered {
+            (api.source_create)(
+                AUDIO_FEED_TYPE.as_ptr() as Cs,
+                cname.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } else {
+            std::ptr::null_mut()
+        };
+        if source.is_null() {
+            log_line(&format!("obs-next: audio feed {id} -> FAILED"));
+            emit(&HostEvent::SourceError {
+                id,
+                message: "this OBS version can't run audio filters here".into(),
+            });
+            return;
+        }
+        log_line(&format!("obs-next: audio feed {id} (\"{name}\") -> ok"));
+        if program {
+            // OBS Next's mix for outputs here: track 2 only, as an output
+            // channel (libobs mixes only those), never sent back.
+            if let Some(f) = api.out.set_audio_mixers {
+                f(source, 1 << 1);
+            }
+            if let Some(set) = api.set_output_source {
+                set(PROGRAM_AUDIO_CHANNEL, source);
+            }
+            PROGRAM_AUDIO.store(id, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            (api.add_audio_cb)(source, on_audio, id as usize as P);
+        }
+        if let Ok(mut map) = st.sources.lock() {
+            map.insert(
+                id,
+                Live {
+                    source,
+                    texrender: std::ptr::null_mut(),
+                    ring: None,
+                    ring_serial: 0,
+                    showing: false,
+                    last: 0,
+                    pending: false,
+                    filters: Vec::new(),
+                    is_transition: false,
+                    transitioning: false,
+                    run: 0,
+                    feed: None,
+                },
+            );
+        }
+        if let Ok(mut feeds) = audio_feeds().lock() {
+            feeds.insert(id, source as usize);
+        }
     }
 
     unsafe fn handle(st: &'static State, cmd: HostCmd) {
@@ -1562,30 +2771,28 @@ mod live {
                     });
                     return;
                 }
-                // OBS transitions: canvas-sized, fed OBS Next's two scenes,
-                // and they tell OBS Next when they're done.
-                if api.source_get_type.map(|f| f(source)) == Some(OBS_SOURCE_TYPE_TRANSITION) {
+                // OBS transitions: canvas-sized and fed OBS Next's two scenes;
+                // `draw` notices when they're done.
+                let is_transition =
+                    api.source_get_type.map(|f| f(source)) == Some(OBS_SOURCE_TYPE_TRANSITION);
+                if is_transition {
                     if let Some(f) = api.transition_set_size {
                         f(source, st.canvas.0, st.canvas.1);
+                    }
+                    // Its sound goes to OBS Next on track 1 (see `on_mix`);
+                    // outputs here use track 2 (OBS Next's whole mix).
+                    if let Some(f) = api.out.set_audio_mixers {
+                        f(source, 1 << 0);
                     }
                     if let (Some(feeds), Some(set)) = (ensure_feeds(st), api.transition_set) {
                         set(source, feeds[0]);
                     }
-                    if let (Some(handler), Some(connect)) = (api.signal_handler, api.signal_connect)
-                    {
-                        let h = handler(source);
-                        if !h.is_null() {
-                            connect(
-                                h,
-                                b"transition_stop\0".as_ptr() as Cs,
-                                on_transition_stop,
-                                id as usize as P,
-                            );
-                        }
-                    }
                 }
                 if showing {
                     set_showing(api, source, true);
+                    if is_transition {
+                        transition_audio(api, id, source, true);
+                    }
                 }
                 (api.add_audio_cb)(source, on_audio, id as usize as P);
                 if let Ok(mut map) = st.sources.lock() {
@@ -1600,15 +2807,45 @@ mod live {
                             last: 0,
                             pending: false,
                             filters: Vec::new(),
+                            is_transition,
                             transitioning: false,
+                            run: 0,
+                            feed: None,
                         },
                     );
                 }
             }
-            HostCmd::TransitionStart { id, duration_ms } => {
+            HostCmd::CreateFeed {
+                id,
+                name,
+                width,
+                height,
+                showing,
+            } => create_feed(st, id, &name, width, height, showing),
+            HostCmd::CreateAudio { id, name, program } => create_audio_feed(st, id, &name, program),
+            HostCmd::OutputStart { id, spec } => start_output(st, id, spec),
+            HostCmd::OutputStop { id } => {
+                if let Ok(mut outputs) = st.outputs.lock() {
+                    if let Some(o) = outputs.get_mut(&id) {
+                        if o.stopping.is_none() {
+                            if let Some(stop) = api.out.output_stop {
+                                stop(o.output);
+                            }
+                            o.stopping = Some(std::time::Instant::now());
+                        }
+                    }
+                }
+            }
+            HostCmd::Interact { id, event } => interact(st, id, event),
+            HostCmd::TransitionStart {
+                id,
+                duration_ms,
+                run,
+            } => {
                 let source = st.sources.lock().ok().and_then(|mut m| {
                     m.get_mut(&id).map(|s| {
                         s.transitioning = true;
+                        s.run = run;
                         s.source
                     })
                 });
@@ -1631,7 +2868,7 @@ mod live {
                             s.transitioning = false;
                         }
                     }
-                    emit(&HostEvent::TransitionEnded { id });
+                    emit(&HostEvent::TransitionEnded { id, run });
                 }
             }
             HostCmd::Show { id, showing } => {
@@ -1640,6 +2877,22 @@ mod live {
                         if s.showing != showing {
                             s.showing = showing;
                             set_showing(api, s.source, showing);
+                            if s.is_transition {
+                                // Back to "showing the outgoing scene": after
+                                // a run libobs leaves it on the incoming feed
+                                // (its audio side never ends here), which would
+                                // flash the next scene before the next start.
+                                s.transitioning = false;
+                                let feeds = st
+                                    .feeds
+                                    .lock()
+                                    .ok()
+                                    .and_then(|f| f.as_ref().map(|f| f.sources));
+                                if let (Some(feeds), Some(set)) = (feeds, api.transition_set) {
+                                    set(s.source, feeds[0]);
+                                }
+                                transition_audio(api, id, s.source, showing);
+                            }
                         }
                     }
                 }
@@ -1656,6 +2909,17 @@ mod live {
                 }
             }
             HostCmd::Destroy { id } => {
+                // Audio feeds: no more channel audio into it (waits for any
+                // packet being filtered right now).
+                if let Ok(mut feeds) = audio_feeds().lock() {
+                    feeds.remove(&id);
+                }
+                if PROGRAM_AUDIO.load(std::sync::atomic::Ordering::Relaxed) == id {
+                    PROGRAM_AUDIO.store(0, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(set) = api.set_output_source {
+                        set(PROGRAM_AUDIO_CHANNEL, std::ptr::null_mut());
+                    }
+                }
                 let removed = st.sources.lock().ok().and_then(|mut m| m.remove(&id));
                 if let Some(s) = removed {
                     for (_, f) in &s.filters {
@@ -1671,11 +2935,29 @@ mod live {
                     if s.showing {
                         set_showing(api, s.source, false);
                     }
+                    if s.is_transition {
+                        transition_audio(api, id, s.source, false);
+                    }
                     (api.remove_audio_cb)(s.source, on_audio, id as usize as P);
                     (api.source_release)(s.source);
+                    // A scene feed's texture goes once nothing draws it.
+                    if let Some((texture, tex)) = s.feed {
+                        (api.enter_graphics)();
+                        if let Ok(mut map) = feed_map().lock() {
+                            map.remove(&id);
+                        }
+                        if let Some(destroy) = api.texture_destroy {
+                            destroy(tex as P);
+                        }
+                        (api.leave_graphics)();
+                        drop(texture);
+                    }
                 }
             }
             HostCmd::GetProperties { id, filter } => send_properties(st, id, filter),
+            HostCmd::EncoderProperties { encoder, settings } => {
+                send_encoder_properties(st, &encoder, &settings)
+            }
             HostCmd::UpdateFilter {
                 id,
                 filter,
@@ -1845,6 +3127,56 @@ mod live {
             props: list,
             settings: serde_json::Value::Object(values),
         });
+    }
+
+    /// An OBS encoder type's settings UI, laid out for `settings` (OBS's
+    /// defaults under them), as `EncoderProperties`. No encoder is created.
+    unsafe fn send_encoder_properties(st: &State, encoder: &str, settings: &serde_json::Value) {
+        let pa = &st.api.props;
+        let out = &st.api.out;
+        let reply = |props: Vec<super::plugin_protocol::Prop>, values| {
+            emit(&HostEvent::EncoderProperties {
+                encoder: encoder.to_string(),
+                props,
+                settings: values,
+            });
+        };
+        let (Some(get_props), Some(defaults), Some(apply)) =
+            (out.encoder_properties, out.encoder_defaults, out.data_apply)
+        else {
+            reply(Vec::new(), settings.clone());
+            return;
+        };
+        let Ok(id) = CString::new(encoder) else {
+            reply(Vec::new(), settings.clone());
+            return;
+        };
+        // Defaults, then the saved values on top.
+        let data = defaults(id.as_ptr());
+        if data.is_null() {
+            log_line(&format!("obs-next: encoder \"{encoder}\" has no settings"));
+            reply(Vec::new(), settings.clone());
+            return;
+        }
+        let user = settings_data(&st.api, settings);
+        if !user.is_null() {
+            apply(data, user);
+            (st.api.data_release)(user);
+        }
+        let mut values: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&cstr((pa.data_json)(data))).unwrap_or_default();
+        let props = get_props(id.as_ptr());
+        let list = if props.is_null() {
+            Vec::new()
+        } else {
+            // "modified" callbacks: visibility follows the values.
+            (pa.apply_settings)(props, data);
+            let list = collect_props(&st.api, props, data, &mut values);
+            (pa.destroy)(props);
+            list
+        };
+        (st.api.data_release)(data);
+        reply(list, serde_json::Value::Object(values));
     }
 
     /// Walk a properties list; fill `values` with each property's current
@@ -2154,6 +3486,15 @@ mod live {
         pub struct FeedTexture {
             _texture: ID3D11Texture2D,
             pub handle: isize,
+        }
+
+        impl Drop for FeedTexture {
+            fn drop(&mut self) {
+                // OBS Next has its own duplicate of the handle.
+                unsafe {
+                    let _ = CloseHandle(HANDLE(self.handle as _));
+                }
+            }
         }
 
         impl FeedTexture {

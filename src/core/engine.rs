@@ -12,8 +12,9 @@
 use super::audio::ChannelFeed;
 use super::audio_bus::AudioBus;
 use super::ffmpeg::{EncodeManager, SessionEnded};
-use super::gpu::{Canvas, GpuCompositor, RenderPlan};
+use super::gpu::{Canvas, GpuCompositor, RenderPlan, Thumbnail};
 use eframe::egui_wgpu::RenderState;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -29,10 +30,20 @@ struct Shared {
     /// Sessions that ended on their own, for the UI to report.
     ended: Mutex<Vec<SessionEnded>>,
     has_content: [AtomicBool; 2],
+    /// Frames rendered so far, and a signal when one is done (the UI times
+    /// its frames to them, see `wait_frame`).
+    frames: Mutex<u64>,
+    frame_done: std::sync::Condvar,
     stop: AtomicBool,
     /// Virtual camera output (Program as a webcam), while on.
     vcam: Mutex<Option<super::virtualcam::VirtualCam>>,
+    /// Scene thumbnails by scene name: the last frame each scene showed on
+    /// Program or Preview (refreshed twice a second while it's there).
+    thumbs: Mutex<HashMap<String, Arc<Thumbnail>>>,
 }
+
+/// How often thumbnails of the scenes on screen are redrawn.
+const THUMB_INTERVAL: Duration = Duration::from_millis(500);
 
 pub struct Engine {
     shared: Arc<Shared>,
@@ -56,8 +67,11 @@ impl Engine {
             encoders: Mutex::new(encoders),
             ended: Mutex::new(Vec::new()),
             has_content: [AtomicBool::new(false), AtomicBool::new(false)],
+            frames: Mutex::new(0),
+            frame_done: std::sync::Condvar::new(),
             stop: AtomicBool::new(false),
             vcam: Mutex::new(None),
+            thumbs: Mutex::new(HashMap::new()),
         });
 
         let thread = spawn_render(compositor, shared.clone(), ctx.clone());
@@ -95,6 +109,10 @@ impl Engine {
             for id in &self.egui_ids {
                 renderer.free_texture(id);
             }
+            // Thumbnails follow the canvas aspect: start over.
+            for (_, t) in lock(&self.shared.thumbs).drain() {
+                renderer.free_texture(&t.egui_id);
+            }
         }
         for flag in &self.shared.has_content {
             flag.store(false, Ordering::Relaxed);
@@ -122,9 +140,33 @@ impl Engine {
         *lock(&self.shared.plan) = plan;
     }
 
+    /// The encoder audio mix (outputs in the plugin host take it too).
+    pub fn audio_bus(&self) -> Arc<AudioBus> {
+        self.audio.clone()
+    }
+
     /// Channels to include in the encoded audio.
     pub fn set_audio_feeds(&self, feeds: Vec<Arc<ChannelFeed>>) {
         self.audio.set_feeds(feeds);
+    }
+
+    /// Wait (at most `timeout`) until a frame newer than `seen` is rendered;
+    /// returns the newest frame number. The UI draws right after each
+    /// rendered frame, so the preview keeps an even pace however often
+    /// input asks for a redraw.
+    pub fn wait_frame(&self, seen: u64, timeout: Duration) -> u64 {
+        let frames = lock(&self.shared.frames);
+        if *frames != seen {
+            return *frames;
+        }
+        match self
+            .shared
+            .frame_done
+            .wait_timeout_while(frames, timeout, |n| *n == seen)
+        {
+            Ok((n, _)) => *n,
+            Err(e) => *e.into_inner().0,
+        }
     }
 
     /// egui texture for a canvas, or `None` if nothing was drawn into it.
@@ -133,6 +175,44 @@ impl Engine {
         self.shared.has_content[i]
             .load(Ordering::Relaxed)
             .then_some(self.egui_ids[i])
+    }
+
+    /// Keep thumbnails for exactly these scenes: make missing ones for
+    /// `on_screen` (Program / Preview), drop those of scenes that are gone.
+    pub fn sync_thumbnails(&self, on_screen: &[&str], scenes: &[&str]) {
+        let mut thumbs = lock(&self.shared.thumbs);
+        let gone: Vec<String> = thumbs
+            .keys()
+            .filter(|k| !scenes.contains(&k.as_str()))
+            .cloned()
+            .collect();
+        let missing: Vec<&str> = on_screen
+            .iter()
+            .copied()
+            .filter(|n| !thumbs.contains_key(*n))
+            .collect();
+        if !gone.is_empty() {
+            let mut renderer = self.render_state.renderer.write();
+            for k in gone {
+                if let Some(t) = thumbs.remove(&k) {
+                    renderer.free_texture(&t.egui_id);
+                }
+            }
+        }
+        for name in missing {
+            thumbs.insert(
+                name.to_string(),
+                Arc::new(Thumbnail::new(&self.render_state)),
+            );
+        }
+    }
+
+    /// A scene's thumbnail, once it has been drawn.
+    pub fn thumbnail(&self, scene: &str) -> Option<egui::TextureId> {
+        lock(&self.shared.thumbs)
+            .get(scene)
+            .filter(|t| t.drawn.load(Ordering::Relaxed))
+            .map(|t| t.egui_id)
     }
 
     /// Lock the encoders to start/stop sessions.
@@ -172,6 +252,9 @@ impl Drop for Engine {
         for id in &self.egui_ids {
             renderer.free_texture(id);
         }
+        for (_, t) in lock(&self.shared.thumbs).drain() {
+            renderer.free_texture(&t.egui_id);
+        }
     }
 }
 
@@ -191,6 +274,7 @@ fn render_loop(mut compositor: GpuCompositor, shared: Arc<Shared>, ctx: egui::Co
     let period = Duration::from_secs_f64(1.0 / super::video::fps());
     let mut next = Instant::now();
     let started = Instant::now();
+    let mut thumbs_at = Instant::now();
 
     while !shared.stop.load(Ordering::SeqCst) {
         let plan = lock(&shared.plan).clone();
@@ -204,6 +288,26 @@ fn render_loop(mut compositor: GpuCompositor, shared: Arc<Shared>, ctx: egui::Co
         let hw_slot = compositor.render(&plan, cpu_frames || vcam_on, hw_ring.as_deref());
         for (i, flag) in shared.has_content.iter().enumerate() {
             flag.store(compositor.has_content[i], Ordering::Relaxed);
+        }
+        // Thumbnails of the scenes on screen (cheap: small, twice a second).
+        if thumbs_at.elapsed() >= THUMB_INTERVAL {
+            thumbs_at = Instant::now();
+            let wanted = [
+                (plan.program_scene.as_deref(), Some(plan.program.as_slice())),
+                (plan.preview_scene.as_deref(), plan.preview.as_deref()),
+            ];
+            let found: Vec<(Arc<Thumbnail>, &[super::gpu::PlanItem])> = {
+                let thumbs = lock(&shared.thumbs);
+                wanted
+                    .iter()
+                    .filter_map(|(name, items)| Some((thumbs.get((*name)?)?.clone(), (*items)?)))
+                    .collect()
+            };
+            let jobs: Vec<(&Thumbnail, &[super::gpu::PlanItem])> = found
+                .iter()
+                .map(|(t, items)| (t.as_ref(), *items))
+                .collect();
+            compositor.draw_thumbnails(&jobs);
         }
 
         let mut frame = if cpu_frames || vcam_on {
@@ -237,6 +341,8 @@ fn render_loop(mut compositor: GpuCompositor, shared: Arc<Shared>, ctx: egui::Co
         }
 
         // New canvas content: let the UI repaint (no-op while minimized).
+        *lock(&shared.frames) += 1;
+        shared.frame_done.notify_all();
         ctx.request_repaint();
 
         next += period;

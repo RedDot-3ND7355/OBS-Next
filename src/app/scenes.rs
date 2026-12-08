@@ -14,6 +14,8 @@ enum SceneAction {
     MoveDown(usize),
     Delete(usize),
     Rename(usize, String),
+    /// Filters on the whole scene.
+    Filters(usize),
 }
 
 impl ObsNextApp {
@@ -136,6 +138,8 @@ impl ObsNextApp {
             } else {
                 None
             };
+            // Off screen: the last frame it showed (if it has been shown).
+            let live = live.or_else(|| self.scene_thumbnail(&name));
             match live {
                 Some(tex) => {
                     // Letterbox canvases that aren't 16:9 (vertical, ultrawide).
@@ -148,7 +152,17 @@ impl ObsNextApp {
                         Color32::WHITE,
                     );
                 }
-                _ => widgets::paint_scene_art(p, thumb, &name),
+                None => {
+                    // Not shown yet this session: nothing real to picture.
+                    p.rect_filled(thumb, 7.0, SUNKEN);
+                    p.text(
+                        thumb.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Not shown yet",
+                        font(10.5),
+                        MUTED,
+                    );
+                }
             }
             widgets::round_corners(p, thumb, 7.0, bg);
             p.rect_stroke(
@@ -226,6 +240,10 @@ impl ObsNextApp {
                 ui.close_menu();
             }
             ui.separator();
+            if ui.button("Filters…").clicked() {
+                *action = Some(SceneAction::Filters(i));
+                ui.close_menu();
+            }
             if ui.button("Duplicate").clicked() {
                 *action = Some(SceneAction::Duplicate(i));
                 ui.close_menu();
@@ -289,6 +307,10 @@ impl ObsNextApp {
                         self.preview_scene = Some(p + 1);
                     }
                 }
+            }
+            SceneAction::Filters(i) if i < len => {
+                let key = format!("scene:{}", self.compositor.scenes[i].name);
+                self.props_window = Some(super::properties::PropsWindow::container(key));
             }
             SceneAction::MoveUp(i) if i > 0 && i < len => self.swap_scenes(i, i - 1),
             SceneAction::MoveDown(i) if i + 1 < len => self.swap_scenes(i, i + 1),

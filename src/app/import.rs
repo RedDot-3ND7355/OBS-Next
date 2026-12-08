@@ -43,6 +43,15 @@ pub(crate) struct ImportedItem {
     pub monitoring: u32,
     /// Item blend mode (`blend_type`).
     pub blend: crate::core::gpu::BlendMode,
+    /// Audio sync offset (ms; OBS stores nanoseconds, can be negative —
+    /// only delays are kept).
+    pub sync_ms: u32,
+}
+
+/// A source's audio sync offset in ms (OBS: `sync`, in nanoseconds).
+fn sync_of(src: &Value) -> u32 {
+    let ns = src.get("sync").and_then(|v| v.as_i64()).unwrap_or(0);
+    (ns.max(0) / 1_000_000).min(crate::core::audio::MAX_SYNC_MS as i64) as u32
 }
 
 #[derive(Clone, Debug)]
@@ -88,6 +97,8 @@ pub(crate) struct ImportedScene {
     pub nested: Vec<String>,
     /// Groups: their canvas size in OBS (cx, cy).
     pub size: Option<[f32; 2]>,
+    /// OBS filters on the whole scene / group (raw entries).
+    pub filters: Vec<Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -98,6 +109,10 @@ pub(crate) struct ImportedAudio {
     pub muted: bool,
     /// Heard in headphones (OBS "Audio Monitoring" on).
     pub monitor: bool,
+    /// OBS audio filters on it (raw entries).
+    pub filters: Vec<Value>,
+    /// Sync offset (ms).
+    pub sync_ms: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -318,6 +333,7 @@ pub(crate) fn parse_collection(path: &Path) -> Result<ImportSummary, String> {
                     device: None,
                     monitoring: 0,
                     blend: blend_of(entry),
+                    sync_ms: 0,
                 });
                 continue;
             };
@@ -337,6 +353,7 @@ pub(crate) fn parse_collection(path: &Path) -> Result<ImportSummary, String> {
                 device: None,
                 monitoring: 0,
                 blend: blend_of(entry),
+                sync_ms: 0,
             };
             if t == "group" && depth < 8 {
                 // A real group: its items (in group space) + its size.
@@ -349,6 +366,7 @@ pub(crate) fn parse_collection(path: &Path) -> Result<ImportSummary, String> {
                         name: name.to_string(),
                         items: inner,
                         nested: Vec::new(),
+                        filters: raw_filters(src),
                         size: match (dim("cx"), dim("cy")) {
                             (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some([w as f32, h as f32]),
                             _ => None,
@@ -364,15 +382,12 @@ pub(crate) fn parse_collection(path: &Path) -> Result<ImportSummary, String> {
                     settings: src.get("settings").cloned().unwrap_or(Value::Null),
                     volume: src.get("volume").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
                     muted: src.get("muted").and_then(|v| v.as_bool()).unwrap_or(false),
-                    filters: src
-                        .get("filters")
-                        .and_then(|f| f.as_array())
-                        .cloned()
-                        .unwrap_or_default(),
+                    filters: raw_filters(src),
                     device: is_audio_type(&t)
                         .then(|| obs_audio_device(&t, src.get("settings").unwrap_or(&Value::Null))),
                     monitoring: monitoring_of(src),
                     blend: blend_of(entry),
+                    sync_ms: sync_of(src),
                     type_id: t,
                     visible,
                     locked,
@@ -405,6 +420,7 @@ pub(crate) fn parse_collection(path: &Path) -> Result<ImportSummary, String> {
         }
         summary.nested += nested.len();
         summary.scenes.push(ImportedScene {
+            filters: raw_filters(scene),
             name,
             items,
             nested,
@@ -433,6 +449,8 @@ pub(crate) fn parse_collection(path: &Path) -> Result<ImportSummary, String> {
                 volume: src.get("volume").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
                 muted: src.get("muted").and_then(|v| v.as_bool()).unwrap_or(false),
                 monitor: monitoring_of(src) != 0,
+                filters: raw_filters(src),
+                sync_ms: sync_of(src),
             });
         }
     }
@@ -448,11 +466,14 @@ pub(crate) fn parse_collection(path: &Path) -> Result<ImportSummary, String> {
                             volume: it.volume,
                             muted: it.muted,
                             monitor: it.monitoring != 0,
+                            filters: it.filters.clone(),
+                            sync_ms: it.sync_ms,
                         });
                     }
                 }
                 Mapping::Obs if it.container.is_none() => {
-                    let custom = it.volume != 1.0 || it.muted || it.monitoring != 0;
+                    let custom =
+                        it.volume != 1.0 || it.muted || it.monitoring != 0 || it.sync_ms != 0;
                     if custom
                         && plugin_has_audio(&it.type_id, &it.settings)
                         && !summary.plugin_audio.iter().any(|a| a.name == it.name)
@@ -463,6 +484,9 @@ pub(crate) fn parse_collection(path: &Path) -> Result<ImportSummary, String> {
                             volume: it.volume,
                             muted: it.muted,
                             monitor: it.monitoring != 0,
+                            // (A plugin source's filters stay on the source.)
+                            filters: Vec::new(),
+                            sync_ms: it.sync_ms,
                         });
                     }
                 }
@@ -660,8 +684,6 @@ fn collection_hotkeys(json: &Value, notes: &mut Vec<String>) -> Vec<super::hotke
 
 /// Settings in the collection OBS Next can't use yet.
 fn collection_notes(json: &Value, notes: &mut Vec<String>) {
-    let mut scene_filters = Vec::new();
-    let mut sync = Vec::new();
     let mut balance = Vec::new();
     for src in json
         .get("sources")
@@ -671,18 +693,9 @@ fn collection_notes(json: &Value, notes: &mut Vec<String>) {
     {
         let name = src.get("name").and_then(|v| v.as_str()).unwrap_or("?");
         let id = src.get("id").and_then(|v| v.as_str()).unwrap_or("");
-        if id == "scene" || id == "group" {
-            let has_filters = src
-                .get("filters")
-                .and_then(|f| f.as_array())
-                .is_some_and(|f| !f.is_empty());
-            if has_filters {
-                scene_filters.push(name.to_string());
-            }
-        } else {
-            if src.get("sync").and_then(|v| v.as_i64()).unwrap_or(0) != 0 {
-                sync.push(name.to_string());
-            }
+        // (Filters on scenes and groups come over with them.)
+        if id != "scene" && id != "group" {
+            // (Sync offsets come over with the mixer channels.)
             let b = src.get("balance").and_then(|v| v.as_f64()).unwrap_or(0.5);
             if (b - 0.5).abs() > 1e-3 {
                 balance.push(name.to_string());
@@ -693,15 +706,6 @@ fn collection_notes(json: &Value, notes: &mut Vec<String>) {
         v.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
             + if v.len() > 4 { ", …" } else { "" }
     };
-    if !scene_filters.is_empty() {
-        notes.push(format!(
-            "Filters on scenes/groups ({})",
-            list(&scene_filters)
-        ));
-    }
-    if !sync.is_empty() {
-        notes.push(format!("Audio sync offsets ({})", list(&sync)));
-    }
     if !balance.is_empty() {
         notes.push(format!("Audio balance ({})", list(&balance)));
     }
@@ -1070,7 +1074,7 @@ impl ObsNextApp {
                 self.transition = t;
                 done.push(match (&summary.obs_transition, t.kind) {
                     (Some(def), TransitionKind::Obs) => {
-                        self.obs_transition = Some(def.clone());
+                        self.use_obs_transition(def.clone());
                         format!("\"{}\" transition (runs in the plugin host)", def.name)
                     }
                     (_, TransitionKind::Cut) => "Cut transition".to_string(),
@@ -1095,6 +1099,8 @@ impl ObsNextApp {
                         src.volume = a.volume.clamp(0.0, 1.0);
                         src.muted = a.muted;
                         src.monitor = a.monitor;
+                        src.filters = obs_filters(&a.filters);
+                        src.sync_ms = a.sync_ms;
                         src
                     })
                     .collect();
@@ -1510,6 +1516,14 @@ fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
         });
 }
 
+/// A source's (or scene's) OBS filter entries, as saved in the collection.
+fn raw_filters(src: &Value) -> Vec<Value> {
+    src.get("filters")
+        .and_then(|f| f.as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
 fn obs_filters(raw: &[Value]) -> Vec<crate::core::capture::ObsFilter> {
     raw.iter()
         .map(|f| {
@@ -1535,6 +1549,7 @@ fn obs_filters(raw: &[Value]) -> Vec<crate::core::capture::ObsFilter> {
 /// canvas coordinates to ours (scenes yes; group contents stay in group space).
 fn build_scene(scene: &ImportedScene, obs_canvas: Option<(f32, f32)>, rescale: bool) -> Scene {
     let mut s = Scene::new(&scene.name);
+    s.filters = obs_filters(&scene.filters);
     for it in &scene.items {
         let mut source = match &it.container {
             Some(Container::Scene(name)) => CaptureSource::scene(&it.name, name),

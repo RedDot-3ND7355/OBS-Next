@@ -32,6 +32,28 @@ use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Built-in encoder sessions' log, `%APPDATA%\\OBS-Next\\encoder.log`
+/// (started fresh each run): FFmpeg's warnings and errors, and the audio
+/// link. Stream keys are left out.
+pub(crate) fn encoder_log(line: &str) {
+    use std::sync::OnceLock;
+    static FILE: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    let file = FILE.get_or_init(|| {
+        let dir = std::path::PathBuf::from(std::env::var_os("APPDATA")?).join("OBS-Next");
+        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::File::create(dir.join("encoder.log"))
+            .ok()
+            .map(Mutex::new)
+    });
+    let Some(Ok(mut f)) = file.as_ref().map(|f| f.lock()) else {
+        return;
+    };
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    let _ = writeln!(f, "[{t:.3}] {line}");
+}
+
 /// Frame rate as FFmpeg writes it ("30", "30000/1001").
 fn rate_arg() -> String {
     let (n, d) = super::video::fps_frac();
@@ -150,6 +172,7 @@ impl EncodeManager {
                 Ok(hw) => self.hw = Some(Arc::new(hw)),
                 Err(e) => {
                     eprintln!("hardware encoding unavailable: {e}");
+                    encoder_log(&format!("hardware encoding unavailable: {e}"));
                     self.hw_error = Some(e);
                 }
             }
@@ -205,6 +228,9 @@ impl EncodeManager {
                     Ok(s) => Ok(s),
                     Err(e) => {
                         eprintln!("hardware encoder failed ({e}); falling back to FFmpeg encoding");
+                        encoder_log(&format!(
+                            "hardware encoder failed ({e}); falling back to FFmpeg encoding"
+                        ));
                         spawn_session(kind, &group, &self.audio, None)
                     }
                 },
@@ -268,6 +294,10 @@ impl EncodeManager {
                 } else {
                     log
                 };
+                encoder_log(&format!(
+                    "session {} ended by itself: {message}",
+                    s.outputs.join(", ")
+                ));
                 let s = self.sessions.remove(i);
                 s.audio_stop.store(true, Ordering::SeqCst);
                 if self.sessions.is_empty() {
@@ -337,7 +367,7 @@ fn ffmpeg_path() -> std::path::PathBuf {
     "ffmpeg".into()
 }
 
-fn video_args(codec: &str, bitrate: u32) -> Vec<String> {
+fn video_args(codec: &str, bitrate: u32, keyint_sec: u32) -> Vec<String> {
     let mut a: Vec<String> = match codec {
         "NVENC" => vec!["-c:v", "h264_nvenc", "-preset", "p4"],
         "AMF" => vec!["-c:v", "h264_amf", "-quality", "speed"],
@@ -355,9 +385,9 @@ fn video_args(codec: &str, bitrate: u32) -> Vec<String> {
             format!("{bitrate}k"),
             "-bufsize".into(),
             format!("{}k", bitrate * 2),
-            // Keyframe every 2 s (what Twitch / YouTube expect).
+            // Keyframe interval (Twitch / YouTube expect 2 s).
             "-g".into(),
-            ((super::video::fps() * 2.0).round() as u32).to_string(),
+            ((super::video::fps() * keyint_sec.clamp(1, 20) as f64).round() as u32).to_string(),
             // Hardware encoders take NV12 as-is; x264 wants planar 4:2:0
             // (a cheap plane shuffle, no colour math).
             "-pix_fmt".into(),
@@ -375,6 +405,16 @@ fn destination(o: &Output) -> Result<(&'static str, String), String> {
             if server.trim().is_empty() {
                 return Err(format!("{}: no server URL set", o.name));
             }
+            // SRT: the whole address is the URL (stream id inside it).
+            if server.trim().starts_with("srt://") {
+                return Ok(("mpegts", server.trim().to_string()));
+            }
+            if server.trim().starts_with("https://") || server.trim().starts_with("http://") {
+                return Err(format!(
+                    "{}: WHIP needs an OBS encoder (pick one under Encoder)",
+                    o.name
+                ));
+            }
             if key.trim().is_empty() {
                 return Err(format!("{}: no stream key set", o.name));
             }
@@ -383,19 +423,24 @@ fn destination(o: &Output) -> Result<(&'static str, String), String> {
                 format!("{}/{}", server.trim().trim_end_matches('/'), key.trim()),
             ))
         }
-        OutputSink::File { path } => {
-            let dir = if path.trim().is_empty() {
-                default_recordings_dir()
-            } else {
-                std::path::PathBuf::from(path.trim())
-            };
-            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", o.name))?;
-            // MKV survives crashes (MP4 doesn't); remux later if needed.
-            let file = dir.join(format!("OBS-Next {}.mkv", timestamp()));
-            Ok(("matroska", file.display().to_string()))
-        }
+        OutputSink::File { path } => Ok(("matroska", recording_file(&o.name, path)?)),
         OutputSink::VirtualCam => Err("Virtual camera isn't an FFmpeg output".into()),
     }
+}
+
+/// A new recording file in `folder` (default: Videos): "OBS-Next <date>.mkv".
+/// MKV survives crashes (MP4 doesn't); remux later if needed.
+pub fn recording_file(output: &str, folder: &str) -> Result<String, String> {
+    let dir = if folder.trim().is_empty() {
+        default_recordings_dir()
+    } else {
+        std::path::PathBuf::from(folder.trim())
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{output}: {e}"))?;
+    Ok(dir
+        .join(format!("OBS-Next {}.mkv", timestamp()))
+        .display()
+        .to_string())
 }
 
 fn default_recordings_dir() -> std::path::PathBuf {
@@ -447,13 +492,36 @@ fn spawn_session(
         std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("Audio socket: {e}"))?;
     let audio_port = listener.local_addr().map_err(|e| e.to_string())?.port();
 
-    let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
+    // Warnings too (for encoder.log), tagged with their level.
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "level+warning".into(),
+    ];
     if hw.is_some() {
-        // Video: H.264 already encoded on the GPU, on stdin.
+        // Video: H.264 already encoded on the GPU, on stdin. Raw H.264 has
+        // no timestamps, and without them FFmpeg stops reading the audio
+        // after a few seconds (no sound) and holds the stream back: each
+        // packet is stamped with the time it arrives. Probing is kept
+        // short (the first packet carries everything needed).
         args.extend(
-            ["-thread_queue_size", "64", "-f", "h264", "-framerate"]
-                .iter()
-                .map(|s| s.to_string()),
+            [
+                "-thread_queue_size",
+                "64",
+                "-use_wallclock_as_timestamps",
+                "1",
+                "-fflags",
+                "+nobuffer",
+                "-probesize",
+                "1000000",
+                "-analyzeduration",
+                "500000",
+                "-f",
+                "h264",
+                "-framerate",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
         );
         args.extend([rate_arg(), "-i".into(), "-".into()]);
     } else {
@@ -487,9 +555,12 @@ fn spawn_session(
         ]);
     }
     args.extend([
-        // Audio: the mixer's 48 kHz stereo float stream.
+        // Audio: the mixer's 48 kHz stereo float stream (format given, so
+        // nothing to probe).
         "-thread_queue_size".into(),
         "1024".into(),
+        "-analyzeduration".into(),
+        "0".into(),
         "-f".into(),
         "f32le".into(),
         "-ar".into(),
@@ -506,7 +577,11 @@ fn spawn_session(
     if hw.is_some() {
         args.extend(["-c:v".to_string(), "copy".into()]);
     } else {
-        args.extend(video_args(&lead.encoder.codec, lead.encoder.bitrate));
+        args.extend(video_args(
+            &lead.encoder.codec,
+            lead.encoder.bitrate,
+            lead.encoder.keyint_sec,
+        ));
     }
     args.extend(
         [
@@ -520,13 +595,19 @@ fn spawn_session(
             "bt709",
             "-c:a",
             "aac",
-            "-b:a",
-            "160k",
-            "-shortest",
         ]
         .iter()
         .map(|s| s.to_string()),
     );
+    args.extend([
+        "-b:a".to_string(),
+        format!("{}k", lead.encoder.audio_bitrate.clamp(32, 512)),
+    ]);
+    // `-shortest` holds packets back to line the streams up (latency);
+    // the GPU path ends video and audio together anyway.
+    if hw.is_none() {
+        args.push("-shortest".into());
+    }
 
     if dests.len() == 1 {
         let (muxer, target) = &dests[0];
@@ -547,6 +628,34 @@ fn spawn_session(
             tee,
         ]);
     }
+
+    let names = group
+        .iter()
+        .map(|o| o.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let shown: Vec<&str> = args
+        .iter()
+        .map(|a| {
+            if dests
+                .iter()
+                .any(|(_, t)| !t.is_empty() && a.contains(t.as_str()))
+            {
+                "<destination>"
+            } else {
+                a.as_str()
+            }
+        })
+        .collect();
+    encoder_log(&format!(
+        "{kind:?} session for {names} ({}): ffmpeg {}",
+        if hw.is_some() {
+            "GPU H.264 via Media Foundation"
+        } else {
+            "FFmpeg encodes"
+        },
+        shown.join(" ")
+    ));
 
     let mut cmd = Command::new(ffmpeg_path());
     cmd.args(&args)
@@ -571,8 +680,18 @@ fn spawn_session(
     let log = Arc::new(Mutex::new(Vec::new()));
     if let Some(stderr) = child.stderr.take() {
         let log = log.clone();
+        let names = names.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                encoder_log(&format!("ffmpeg ({names}): {line}"));
+                // Errors make the message shown when FFmpeg quits.
+                let error = ["[error] ", "[fatal] ", "[panic] "]
+                    .iter()
+                    .find(|tag| line.contains(*tag));
+                let Some(tag) = error else {
+                    continue;
+                };
+                let line = line.replacen(tag, "", 1);
                 if let Ok(mut l) = log.lock() {
                     l.push(line);
                     let excess = l.len().saturating_sub(4);
@@ -591,9 +710,13 @@ fn spawn_session(
     let start_clock = {
         let started = started.clone();
         let audio = audio.clone();
+        let names = names.clone();
         move || {
             *started.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             audio.subscribe(atx);
+            encoder_log(&format!(
+                "{names}: first video frame in; audio mix subscribed"
+            ));
         }
     };
 
@@ -603,6 +726,7 @@ fn spawn_session(
             match mf_encoder::spawn_session(
                 hw,
                 lead.encoder.bitrate,
+                lead.encoder.keyint_sec,
                 Box::new(stdin),
                 Box::new(start_clock),
             ) {
@@ -642,7 +766,7 @@ fn spawn_session(
         let stop = audio_stop.clone();
         std::thread::Builder::new()
             .name("ffmpeg-audio".into())
-            .spawn(move || write_audio(listener, arx, stop))
+            .spawn(move || write_audio(listener, arx, stop, names))
             .map_err(|e| e.to_string())?;
     }
 
@@ -677,27 +801,42 @@ fn write_audio(
     listener: std::net::TcpListener,
     rx: std::sync::mpsc::Receiver<AudioBlock>,
     stop: Arc<AtomicBool>,
+    names: String,
 ) {
     // Don't block forever if FFmpeg dies before connecting.
     if listener.set_nonblocking(true).is_err() {
         return;
     }
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let opened = Instant::now();
+    let deadline = opened + Duration::from_secs(20);
     let mut stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if stop.load(Ordering::SeqCst) || Instant::now() > deadline {
+                    encoder_log(&format!(
+                        "{names}: FFmpeg never opened the audio input (no audio)"
+                    ));
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(_) => return,
+            Err(e) => {
+                encoder_log(&format!("{names}: audio socket failed: {e}"));
+                return;
+            }
         }
     };
+    encoder_log(&format!(
+        "{names}: FFmpeg opened the audio input after {} ms",
+        opened.elapsed().as_millis()
+    ));
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
 
+    // What went out, for encoder.log: blocks, and the loudest sample.
+    let (mut blocks, mut peak) = (0u64, 0.0f32);
+    let mut reported = Instant::now();
     let mut bytes = Vec::with_capacity(480 * 2 * 4);
     while !stop.load(Ordering::SeqCst) {
         match rx.recv_timeout(Duration::from_millis(100)) {
@@ -705,14 +844,29 @@ fn write_audio(
                 bytes.clear();
                 for s in block.iter() {
                     bytes.extend_from_slice(&s.to_le_bytes());
+                    peak = peak.max(s.abs());
                 }
-                if stream.write_all(&bytes).is_err() {
+                if let Err(e) = stream.write_all(&bytes) {
+                    encoder_log(&format!("{names}: audio write failed: {e}"));
                     break;
                 }
+                blocks += 1;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
+        if reported.elapsed() >= Duration::from_secs(10) {
+            reported = Instant::now();
+            encoder_log(&format!(
+                "{names}: audio sent {:.1} s, loudest {peak:.3} (0 = silence)",
+                blocks as f64 / 100.0
+            ));
+            peak = 0.0;
+        }
     }
+    encoder_log(&format!(
+        "{names}: audio ended after {:.1} s",
+        blocks as f64 / 100.0
+    ));
     // Dropping the socket = end of audio input for FFmpeg.
 }

@@ -64,6 +64,51 @@ enum SourceAction {
     AddScene(String),
     /// Open the Properties window (plugin sources).
     Properties(usize),
+    /// Show / hide a group's sources under its row.
+    ToggleExpand(usize),
+    /// Click and type into the source on the canvas (browser…).
+    Interact(usize),
+}
+
+/// Something done to a source inside a group (by its index in the group).
+enum GroupAction {
+    ToggleVisible(usize),
+    ToggleLock(usize),
+    Properties(usize),
+    MoveUp(usize),
+    MoveDown(usize),
+    Remove(usize),
+}
+
+/// The Properties window for a source: nested scenes and groups open
+/// their filters.
+fn props_for(source: &crate::core::capture::CaptureSource) -> super::properties::PropsWindow {
+    match &source.kind {
+        CaptureKind::Scene { name } => {
+            super::properties::PropsWindow::container(format!("scene:{name}"))
+        }
+        CaptureKind::Group { name } => {
+            super::properties::PropsWindow::container(format!("group:{name}"))
+        }
+        _ => super::properties::PropsWindow::new(source.id),
+    }
+}
+
+/// Subtitle of a source row: its type, and why it isn't showing.
+fn kind_label_of(source: &crate::core::capture::CaptureSource) -> String {
+    match &source.kind {
+        CaptureKind::Obs { type_id } => {
+            let label = crate::core::capture::obs_type_label(type_id)
+                .map(String::from)
+                .unwrap_or_else(|| format!("Plugin · {type_id}"));
+            match source.error() {
+                Some(_) => format!("{label} · unavailable (hover for why)"),
+                None => label,
+            }
+        }
+        CaptureKind::Scene { name } => format!("Scene · {name}"),
+        kind => kind.label().to_string(),
+    }
 }
 
 /// OBS source types OBS Next already renders natively (or audio-only ones,
@@ -141,6 +186,20 @@ fn add_source_menu(
 }
 
 impl ObsNextApp {
+    /// Sources of this type take mouse and keyboard input (OBS's Interact).
+    fn is_interactive(&self, type_id: &str) -> bool {
+        if type_id == "browser_source" {
+            return true; // (also before a plugin scan)
+        }
+        match self.plugin_host.state() {
+            crate::core::plugin_host::ScanState::Done(report) => report
+                .inputs
+                .iter()
+                .any(|t| t.id == type_id && t.interactive),
+            _ => false,
+        }
+    }
+
     /// Video source types from the last plugin scan, for Add Source.
     fn plugin_source_types(&self) -> Vec<(String, String)> {
         let crate::core::plugin_host::ScanState::Done(report) = self.plugin_host.state() else {
@@ -222,9 +281,23 @@ impl ObsNextApp {
                         );
                     });
                 }
+                let mut group_action = None;
                 for j in 0..count {
                     self.source_row(ui, scene_idx, j, &mut action);
+                    // An expanded group: its sources, indented under it.
+                    let group = match &self.compositor.scenes[scene_idx].items[j].source.kind {
+                        CaptureKind::Group { name } if self.expanded_groups.contains(name) => {
+                            Some(name.clone())
+                        }
+                        _ => None,
+                    };
+                    if let Some(g) = group {
+                        self.group_rows(ui, &g, &mut group_action);
+                    }
                     ui.add_space(4.0);
+                }
+                if let Some((g, a)) = group_action {
+                    self.apply_group_action(&g, a);
                 }
             });
 
@@ -327,11 +400,19 @@ impl ObsNextApp {
             kind => kind.label().to_string(),
         };
         let (kind_icon, tint) = kind_style(&item.source.kind);
+        let group = match &item.source.kind {
+            CaptureKind::Group { name } => Some(self.expanded_groups.contains(name)),
+            _ => None,
+        };
         let visible = item.visible;
         let locked = item.locked;
         let active = item.source.active;
         // Every source has Properties & filters now (plugin or native).
         let is_plugin = true;
+        let interactive = match &item.source.kind {
+            CaptureKind::Obs { type_id } => self.is_interactive(type_id),
+            _ => false,
+        };
         let selected = self.selected_source == Some(j);
         let last = self.compositor.scenes[scene_idx].items.len() - 1;
 
@@ -391,7 +472,8 @@ impl ObsNextApp {
             }
 
             let tx = badge.right() + 12.0;
-            let tw = rect.right() - tx - 70.0;
+            // (Groups have an expand arrow too.)
+            let tw = rect.right() - tx - if group.is_some() { 102.0 } else { 70.0 };
             let title = widgets::elided(
                 ui,
                 &name,
@@ -449,13 +531,39 @@ impl ObsNextApp {
             }
         }
 
+        if let Some(open) = group {
+            let arrow_rect = Rect::from_center_size(
+                pos2(rect.right() - 86.0, rect.center().y),
+                vec2(28.0, 28.0),
+            );
+            let arrow = widgets::icon_hit(
+                ui,
+                arrow_rect,
+                ui.id().with(("src_expand", scene_idx, j)),
+                if open {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                },
+                TEXT_DIM,
+                if open {
+                    "Hide the sources in this group"
+                } else {
+                    "Show the sources in this group"
+                },
+            );
+            if arrow.clicked() {
+                *action = Some(SourceAction::ToggleExpand(j));
+            }
+        }
+
         let menu_id = ui.make_persistent_id(("src_more_popup", scene_idx, j));
         widgets::popup_menu(ui, &more, menu_id, PopupCloseBehavior::CloseOnClick, |ui| {
-            row_menu(ui, j, visible, locked, is_plugin, last, action);
+            row_menu(ui, j, visible, locked, is_plugin, interactive, last, action);
         });
         // Right-click the row: same menu.
         resp.context_menu(|ui| {
-            if row_menu(ui, j, visible, locked, is_plugin, last, action) {
+            if row_menu(ui, j, visible, locked, is_plugin, interactive, last, action) {
                 ui.close_menu();
             }
         });
@@ -464,6 +572,229 @@ impl ObsNextApp {
             *action = Some(SourceAction::Properties(j));
         } else if resp.clicked() {
             *action = Some(SourceAction::Select(j));
+        }
+    }
+
+    /// The sources of an expanded group, indented under its row.
+    fn group_rows(&mut self, ui: &mut Ui, group: &str, action: &mut Option<(String, GroupAction)>) {
+        let Some(g) = self.compositor.groups.iter().find(|g| g.name == group) else {
+            return;
+        };
+        // (name, subtitle, icon, tint, visible, locked, error)
+        let rows: Vec<_> = g
+            .items
+            .iter()
+            .map(|it| {
+                let (icon, tint) = kind_style(&it.source.kind);
+                (
+                    it.source.name.clone(),
+                    kind_label_of(&it.source),
+                    icon,
+                    tint,
+                    it.visible,
+                    it.locked,
+                    it.source.error(),
+                )
+            })
+            .collect();
+        let indent = 26.0;
+        if rows.is_empty() {
+            ui.horizontal(|ui| {
+                ui.add_space(indent + 12.0);
+                ui.label(RichText::new("Empty group").font(font(12.0)).color(MUTED));
+            });
+            return;
+        }
+        let last = rows.len() - 1;
+        for (k, (name, sub, icon, tint, visible, locked, error)) in rows.into_iter().enumerate() {
+            ui.add_space(3.0);
+            let w = ui.available_width();
+            let (outer, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
+            let rect = Rect::from_min_max(pos2(outer.left() + indent, outer.top()), outer.max);
+            let resp = match &error {
+                Some(e) => resp.on_hover_text(e),
+                None => resp,
+            };
+            let hovered = ui.rect_contains_pointer(rect);
+            if ui.is_rect_visible(outer) {
+                let p = ui.painter();
+                // Tree line from the group row.
+                let x = outer.left() + indent / 2.0;
+                p.vline(
+                    x,
+                    outer.top() - 4.0..=rect.center().y,
+                    Stroke::new(1.0, BORDER),
+                );
+                p.hline(x..=rect.left(), rect.center().y, Stroke::new(1.0, BORDER));
+                let bg = if hovered {
+                    widgets::mix(PANEL, SURFACE_HI, 0.6)
+                } else {
+                    PANEL
+                };
+                p.rect_filled(rect, 8.0, bg);
+                let badge = Rect::from_center_size(
+                    pos2(rect.left() + 48.0, rect.center().y),
+                    vec2(24.0, 24.0),
+                );
+                p.rect_filled(
+                    badge,
+                    6.0,
+                    tint.linear_multiply(if visible { 0.22 } else { 0.08 }),
+                );
+                icons::paint(
+                    p,
+                    badge.shrink(5.0),
+                    icon,
+                    if visible { tint } else { MUTED },
+                );
+                let tx = badge.right() + 10.0;
+                let tw = (rect.right() - tx - 70.0).max(10.0);
+                let title = widgets::elided(
+                    ui,
+                    &name,
+                    font_sb(12.5),
+                    if visible { TEXT } else { MUTED },
+                    tw,
+                );
+                let subtitle = widgets::elided(ui, &sub, font(11.0), MUTED, tw);
+                let p = ui.painter();
+                p.galley(pos2(tx, rect.center().y - 15.0), title, TEXT);
+                p.galley(pos2(tx, rect.center().y + 1.0), subtitle, MUTED);
+            }
+            let eye = widgets::icon_hit(
+                ui,
+                Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(26.0, 26.0)),
+                ui.id().with(("grp_eye", group, k)),
+                if visible { Icon::Eye } else { Icon::EyeOff },
+                if visible { ACCENT } else { MUTED },
+                if visible { "Hide" } else { "Show" },
+            );
+            if eye.clicked() {
+                *action = Some((group.to_string(), GroupAction::ToggleVisible(k)));
+            }
+            if locked || hovered {
+                let lock = widgets::icon_hit(
+                    ui,
+                    Rect::from_center_size(
+                        pos2(rect.right() - 50.0, rect.center().y),
+                        vec2(26.0, 26.0),
+                    ),
+                    ui.id().with(("grp_lock", group, k)),
+                    if locked { Icon::Lock } else { Icon::Unlock },
+                    if locked { ACCENT } else { MUTED },
+                    if locked { "Unlock" } else { "Lock" },
+                );
+                if lock.clicked() {
+                    *action = Some((group.to_string(), GroupAction::ToggleLock(k)));
+                }
+            }
+            let more = widgets::icon_hit(
+                ui,
+                Rect::from_center_size(
+                    pos2(rect.right() - 20.0, rect.center().y),
+                    vec2(26.0, 26.0),
+                ),
+                ui.id().with(("grp_more", group, k)),
+                Icon::More,
+                TEXT_DIM,
+                "",
+            );
+            let mut picked = None;
+            let menu = |ui: &mut Ui, picked: &mut Option<GroupAction>| {
+                if widgets::menu_item(
+                    ui,
+                    Some(if visible { Icon::EyeOff } else { Icon::Eye }),
+                    if visible { "Hide" } else { "Show" },
+                )
+                .clicked()
+                {
+                    *picked = Some(GroupAction::ToggleVisible(k));
+                }
+                if widgets::menu_item(
+                    ui,
+                    Some(if locked { Icon::Unlock } else { Icon::Lock }),
+                    if locked { "Unlock" } else { "Lock" },
+                )
+                .clicked()
+                {
+                    *picked = Some(GroupAction::ToggleLock(k));
+                }
+                if widgets::menu_item(ui, Some(Icon::Sliders), "Properties & filters…").clicked()
+                {
+                    *picked = Some(GroupAction::Properties(k));
+                }
+                if k > 0 && widgets::menu_item(ui, Some(Icon::ArrowUp), "Move up").clicked() {
+                    *picked = Some(GroupAction::MoveUp(k));
+                }
+                if k < last && widgets::menu_item(ui, Some(Icon::ArrowDown), "Move down").clicked()
+                {
+                    *picked = Some(GroupAction::MoveDown(k));
+                }
+                widgets::menu_separator(ui);
+                if widgets::menu_item_colored(ui, Some(Icon::Trash), "Remove", REC).clicked() {
+                    *picked = Some(GroupAction::Remove(k));
+                }
+            };
+            let menu_id = ui.make_persistent_id(("grp_more_popup", group, k));
+            widgets::popup_menu(ui, &more, menu_id, PopupCloseBehavior::CloseOnClick, |ui| {
+                menu(ui, &mut picked)
+            });
+            resp.context_menu(|ui| {
+                menu(ui, &mut picked);
+                if picked.is_some() {
+                    ui.close_menu();
+                }
+            });
+            if resp.double_clicked() {
+                picked = Some(GroupAction::Properties(k));
+            }
+            if let Some(a) = picked {
+                *action = Some((group.to_string(), a));
+            }
+        }
+    }
+
+    fn apply_group_action(&mut self, group: &str, action: GroupAction) {
+        let Some(g) = self.compositor.groups.iter_mut().find(|g| g.name == group) else {
+            return;
+        };
+        let len = g.items.len();
+        let mut message = None;
+        let mut props = None;
+        match action {
+            GroupAction::ToggleVisible(k) if k < len => g.items[k].visible = !g.items[k].visible,
+            GroupAction::ToggleLock(k) if k < len => g.items[k].locked = !g.items[k].locked,
+            GroupAction::Properties(k) if k < len => props = Some(props_for(&g.items[k].source)),
+            GroupAction::MoveUp(k) if k > 0 && k < len => {
+                if g.items[k].locked || g.items[k - 1].locked {
+                    message = Some("Locked sources can't be reordered".to_string());
+                } else {
+                    g.items.swap(k, k - 1);
+                }
+            }
+            GroupAction::MoveDown(k) if k + 1 < len => {
+                if g.items[k].locked || g.items[k + 1].locked {
+                    message = Some("Locked sources can't be reordered".to_string());
+                } else {
+                    g.items.swap(k, k + 1);
+                }
+            }
+            GroupAction::Remove(k) if k < len => {
+                if g.items[k].locked {
+                    message = Some("Source is locked — unlock it to remove".to_string());
+                } else {
+                    let name = g.items[k].source.name.clone();
+                    g.remove_item(k);
+                    message = Some(format!("Removed \"{name}\" from the group"));
+                }
+            }
+            _ => {}
+        }
+        if props.is_some() {
+            self.props_window = props;
+        }
+        if let Some(m) = message {
+            self.notify(m);
         }
     }
 
@@ -550,9 +881,20 @@ impl ObsNextApp {
             }
             SourceAction::Properties(j) if j < len => {
                 self.selected_source = Some(j);
-                self.props_window = Some(super::properties::PropsWindow::new(
-                    scene.items[j].source.id,
-                ));
+                // Nested scenes and groups: their filters.
+                self.props_window = Some(props_for(&scene.items[j].source));
+            }
+            SourceAction::Interact(j) if j < len => {
+                self.selected_source = Some(j);
+                let id = scene.items[j].source.id;
+                self.start_interact(id);
+            }
+            SourceAction::ToggleExpand(j) if j < len => {
+                if let CaptureKind::Group { name } = &scene.items[j].source.kind {
+                    if !self.expanded_groups.remove(name) {
+                        self.expanded_groups.insert(name.clone());
+                    }
+                }
             }
             SourceAction::AddScene(name) => {
                 let label =
@@ -584,12 +926,14 @@ impl ObsNextApp {
 
 /// Hide/Lock/Properties/Duplicate/Move/Remove for one source row.
 /// Returns true if something was picked.
+#[allow(clippy::too_many_arguments)]
 fn row_menu(
     ui: &mut Ui,
     j: usize,
     visible: bool,
     locked: bool,
     is_plugin: bool,
+    interactive: bool,
     last: usize,
     action: &mut Option<SourceAction>,
 ) -> bool {
@@ -615,6 +959,9 @@ fn row_menu(
     if is_plugin && widgets::menu_item(ui, Some(Icon::Sliders), "Properties & filters…").clicked()
     {
         *action = Some(SourceAction::Properties(j));
+    }
+    if interactive && widgets::menu_item(ui, Some(Icon::Globe), "Interact").clicked() {
+        *action = Some(SourceAction::Interact(j));
     }
     if widgets::menu_item(ui, Some(Icon::Duplicate), "Duplicate").clicked() {
         *action = Some(SourceAction::Duplicate(j));

@@ -290,7 +290,15 @@ impl ObsNextApp {
                 );
             }
             None => {
-                widgets::paint_scene_art(p, rect, scene_name);
+                // Empty Preview: its scene's last frame, else plain.
+                if let Some(tex) = self.scene_thumbnail(scene_name) {
+                    p.image(
+                        tex,
+                        rect,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
                 widgets::round_corners(p, rect, 10.0, PANEL);
             }
         }

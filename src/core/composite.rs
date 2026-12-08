@@ -1,4 +1,4 @@
-use super::capture::{CaptureSource, FrameInfo};
+use super::capture::{CaptureSource, FrameInfo, ObsFilter};
 
 #[derive(Debug)]
 pub struct SceneItem {
@@ -19,6 +19,9 @@ pub struct Scene {
     /// Groups: their own canvas size (items are placed in it). Scenes use
     /// the main canvas.
     pub size: Option<[f32; 2]>,
+    /// OBS filters on the whole scene / group (run in the plugin host on
+    /// its composited image), in chain order.
+    pub filters: Vec<ObsFilter>,
 }
 
 impl Scene {
@@ -27,7 +30,13 @@ impl Scene {
             name: name.into(),
             items: Vec::new(),
             size: None,
+            filters: Vec::new(),
         }
+    }
+
+    /// Some enabled filter (the scene is drawn through the plugin host).
+    pub fn has_enabled_filters(&self) -> bool {
+        self.filters.iter().any(|f| f.enabled)
     }
 
     /// Canvas size this scene's items are laid out in.
@@ -56,6 +65,19 @@ impl Scene {
     /// Copy of this scene's layout with fresh (inactive) sources.
     pub fn duplicate(&self, name: impl Into<String>) -> Scene {
         let mut s = Scene::new(name);
+        s.size = self.size;
+        s.filters = self
+            .filters
+            .iter()
+            .map(|f| {
+                ObsFilter::new(
+                    f.type_id.clone(),
+                    f.name.clone(),
+                    f.settings.clone(),
+                    f.enabled,
+                )
+            })
+            .collect();
         for item in &self.items {
             s.items.push(SceneItem {
                 source: item.source.duplicate(item.source.name.clone()),

@@ -16,6 +16,9 @@ pub struct HostReport {
     pub inputs: Vec<TypeInfo>,
     pub filters: Vec<TypeInfo>,
     pub transitions: Vec<TypeInfo>,
+    /// OBS encoders (x264, NVENC, AMF, QSV, AAC, Opus…).
+    #[serde(default)]
+    pub encoders: Vec<EncoderInfo>,
     /// Modules libobs couldn't load (file names).
     pub failed: Vec<String>,
     /// OBS Studio UI-only modules skipped on purpose (OBS Next replaces them
@@ -37,6 +40,20 @@ pub struct ModuleInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EncoderInfo {
+    pub id: String,
+    pub name: String,
+    /// "h264", "hevc", "av1", "aac", "opus"…
+    pub codec: String,
+    /// Video (else audio).
+    pub video: bool,
+    /// Hidden in OBS's lists: deprecated, or an internal fallback copy of
+    /// another encoder (e.g. AMF's non-texture H.264).
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TypeInfo {
     pub id: String,
     pub name: String,
@@ -44,6 +61,9 @@ pub struct TypeInfo {
     pub audio: bool,
     /// Hidden in OBS's own menus (superseded versions).
     pub deprecated: bool,
+    /// Takes mouse and keyboard input (OBS's "Interact", e.g. browser).
+    #[serde(default)]
+    pub interactive: bool,
 }
 
 // ---- Live mode (`--serve`) ------------------------------------------------------
@@ -82,6 +102,12 @@ pub enum HostCmd {
         id: u64,
         #[serde(default)]
         filter: Option<u64>,
+    },
+    /// Send `EncoderProperties` for the OBS encoder type `encoder`, laid out
+    /// for `settings` (visibility follows the values, like rate control).
+    EncoderProperties {
+        encoder: String,
+        settings: serde_json::Value,
     },
     /// Update a filter's settings (sources use `Update`).
     UpdateFilter {
@@ -131,6 +157,135 @@ pub enum HostCmd {
     TransitionStart {
         id: u64,
         duration_ms: u32,
+        /// Echoed in `TransitionEnded`, so a late end of an earlier run
+        /// can't end this one.
+        #[serde(default)]
+        run: u64,
+    },
+    /// A "scene feed" source: OBS Next copies an image (a scene or group
+    /// with filters) into its texture (see `FeedTexture`); filters added
+    /// to it with `AddFilter` run on that image, and its frames come back
+    /// like any source's.
+    CreateFeed {
+        id: u64,
+        name: String,
+        width: u32,
+        height: u32,
+        showing: bool,
+    },
+    /// An audio-only source for a mixer channel's filters: OBS Next sends
+    /// the channel's audio to it on the audio socket; filters added with
+    /// `AddFilter` run on it and the result comes back like a source's audio.
+    CreateAudio {
+        id: u64,
+        name: String,
+        /// OBS Next's own audio mix for outputs run in the plugin host
+        /// (`OutputStart`): mixed into libobs's track 2, not sent back.
+        #[serde(default)]
+        program: bool,
+    },
+    /// Mouse / keyboard input for an interactive source (OBS's "Interact").
+    Interact {
+        id: u64,
+        event: InteractEvent,
+    },
+    /// Stream or record with OBS's own encoders and outputs, from the
+    /// Program feed (a `CreateFeed` source) and the program audio
+    /// (`CreateAudio` with `program`). Answered with `OutputState`.
+    OutputStart {
+        id: u64,
+        spec: OutputSpec,
+    },
+    OutputStop {
+        id: u64,
+    },
+}
+
+/// An output run by libobs in the plugin host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutputSpec {
+    /// The Program feed (`CreateFeed` id).
+    pub feed: u64,
+    /// Encoded size and frame rate (the Program feed is scaled to it).
+    pub width: u32,
+    pub height: u32,
+    pub fps_num: u32,
+    pub fps_den: u32,
+    pub video_encoder: String,
+    pub video_settings: serde_json::Value,
+    pub audio_encoder: String,
+    pub audio_settings: serde_json::Value,
+    pub target: OutputTarget,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum OutputTarget {
+    Rtmp {
+        server: String,
+        key: String,
+    },
+    Srt {
+        url: String,
+    },
+    /// WebRTC (WHIP) endpoint, with its bearer token.
+    Whip {
+        url: String,
+        token: String,
+    },
+    /// A recording (format from the extension, e.g. `.mkv`).
+    File {
+        path: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum OutputState {
+    /// Connected / writing.
+    Live,
+    Reconnecting,
+    /// Ended (`error`: why, if it wasn't asked to stop).
+    Stopped {
+        error: Option<String>,
+    },
+}
+
+/// Input for an interactive source. Coordinates are in the source's own
+/// pixels; `modifiers` are OBS's `INTERACT_*` flags.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum InteractEvent {
+    Move {
+        x: i32,
+        y: i32,
+        modifiers: u32,
+        /// The pointer left the source.
+        leave: bool,
+    },
+    Click {
+        x: i32,
+        y: i32,
+        modifiers: u32,
+        /// 0 left, 1 middle, 2 right.
+        button: i32,
+        up: bool,
+        clicks: u32,
+    },
+    Wheel {
+        x: i32,
+        y: i32,
+        modifiers: u32,
+        dx: i32,
+        dy: i32,
+    },
+    /// A key: `text` for typed characters, `vkey` (Windows virtual-key
+    /// code) for keys like Backspace or arrows.
+    Key {
+        modifiers: u32,
+        text: String,
+        vkey: u32,
+        up: bool,
+    },
+    Focus {
+        on: bool,
     },
 }
 
@@ -171,9 +326,31 @@ pub enum HostEvent {
         height: u32,
         handles: Vec<isize>,
     },
+    /// The texture of a `CreateFeed` source (RGBA, `width`×`height`, an NT
+    /// handle in the helper's process) for OBS Next to copy its image into.
+    FeedTexture {
+        id: u64,
+        width: u32,
+        height: u32,
+        handle: isize,
+    },
+    /// An output started with `OutputStart` changed state.
+    OutputState {
+        id: u64,
+        state: OutputState,
+    },
     /// An OBS transition finished (or couldn't start).
     TransitionEnded {
         id: u64,
+        /// The `run` of the `TransitionStart` this answers.
+        #[serde(default)]
+        run: u64,
+    },
+    /// An OBS encoder's settings UI + values (defaults filled in).
+    EncoderProperties {
+        encoder: String,
+        props: Vec<Prop>,
+        settings: serde_json::Value,
     },
     /// Settings UI description + current values (defaults filled in).
     Properties {

@@ -15,7 +15,9 @@ use std::time::Duration;
 pub enum ScanState {
     Idle,
     Scanning,
-    Done(HostReport),
+    /// Shared: the UI asks for the state every frame (cloning the report
+    /// each time made it stutter).
+    Done(Arc<HostReport>),
     Failed(String),
 }
 
@@ -103,7 +105,7 @@ impl Default for PluginHost {
             .and_then(|t| serde_json::from_str::<HostReport>(&t).ok());
         Self {
             state: Arc::new(Mutex::new(match cached {
-                Some(r) => ScanState::Done(r),
+                Some(r) => ScanState::Done(Arc::new(r)),
                 None => ScanState::Idle,
             })),
         }
@@ -142,7 +144,7 @@ impl PluginHost {
             }
             if let Ok(mut s) = state.lock() {
                 *s = match result {
-                    Ok(r) => ScanState::Done(r),
+                    Ok(r) => ScanState::Done(Arc::new(r)),
                     Err(e) => ScanState::Failed(e),
                 };
             }

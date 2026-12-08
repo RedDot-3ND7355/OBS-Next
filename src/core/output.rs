@@ -59,7 +59,7 @@ impl Service {
             Service::Twitch => "Live stream to Twitch",
             Service::YouTube => "Live stream to YouTube",
             Service::Kick => "Live stream to Kick",
-            Service::CustomRtmp => "Custom RTMP endpoint",
+            Service::CustomRtmp => "Custom server: rtmp://, srt:// or https:// (WHIP)",
             Service::Recording => "Record to disk",
         }
     }

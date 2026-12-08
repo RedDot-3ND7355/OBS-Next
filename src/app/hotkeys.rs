@@ -77,8 +77,9 @@ impl ObsNextApp {
             return;
         };
         engine.set(self.hotkeys.bindings.iter().map(|b| b.combo).collect());
+        // Also while typing into a source (Interact): keys are for it.
         engine.paused.store(
-            self.hotkeys.capturing.is_some(),
+            self.hotkeys.capturing.is_some() || self.interact.is_some(),
             std::sync::atomic::Ordering::Relaxed,
         );
         for (i, pressed) in engine.events() {

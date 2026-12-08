@@ -31,6 +31,112 @@ pub(crate) struct Drag {
     size: (u32, u32),
 }
 
+/// Interacting with a source on the canvas (OBS's "Interact": click and
+/// type into a browser source).
+pub(crate) struct Interact {
+    pub source_id: u64,
+    /// Last pointer position sent (source pixels), to skip repeats.
+    last_move: Option<[i32; 2]>,
+    /// Last press: when, where and how many in a row (double clicks).
+    last_click: Option<(Instant, [i32; 2], u32)>,
+}
+
+impl Interact {
+    pub fn new(source_id: u64) -> Self {
+        Self {
+            source_id,
+            last_move: None,
+            last_click: None,
+        }
+    }
+}
+
+/// A canvas point in an item's source pixels (inverse of its transform:
+/// position, scale, rotation, crop, flips). `clamp`: points outside the
+/// item map to its nearest edge instead of `None`.
+fn canvas_to_source(t: &Transform, w: u32, h: u32, p: [f32; 2], clamp: bool) -> Option<[i32; 2]> {
+    let c = t.pixel_corners(w, h);
+    let (ax, ay) = (c[1][0] - c[0][0], c[1][1] - c[0][1]);
+    let (bx, by) = (c[2][0] - c[0][0], c[2][1] - c[0][1]);
+    let det = ax * by - ay * bx;
+    if det.abs() < 1e-6 {
+        return None;
+    }
+    let (dx, dy) = (p[0] - c[0][0], p[1] - c[0][1]);
+    let mut u = (dx * by - dy * bx) / det;
+    let mut v = (ax * dy - ay * dx) / det;
+    if clamp {
+        u = u.clamp(0.0, 1.0);
+        v = v.clamp(0.0, 1.0);
+    } else if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+        return None;
+    }
+    if t.scale[0] < 0.0 {
+        u = 1.0 - u;
+    }
+    if t.scale[1] < 0.0 {
+        v = 1.0 - v;
+    }
+    let [cl, ct, cr, cb] = t.crop;
+    let cw = w.saturating_sub(cl + cr).max(1) as f32;
+    let ch = h.saturating_sub(ct + cb).max(1) as f32;
+    Some([
+        (cl as f32 + u * cw).floor() as i32,
+        (ct as f32 + v * ch).floor() as i32,
+    ])
+}
+
+/// egui modifiers + held mouse buttons → OBS's `INTERACT_*` flags.
+fn interact_flags(m: egui::Modifiers, buttons: [bool; 3]) -> u32 {
+    let mut f = 0;
+    if m.shift {
+        f |= 1 << 1;
+    }
+    if m.ctrl || m.command {
+        f |= 1 << 2;
+    }
+    if m.alt {
+        f |= 1 << 3;
+    }
+    for (k, down) in buttons.iter().enumerate() {
+        if *down {
+            f |= 1 << (4 + k as u32);
+        }
+    }
+    f
+}
+
+/// Keys that don't come as text: their Windows virtual-key codes.
+fn virtual_key(key: egui::Key) -> Option<u32> {
+    use egui::Key as K;
+    Some(match key {
+        K::Backspace => 0x08,
+        K::Tab => 0x09,
+        K::Enter => 0x0D,
+        K::PageUp => 0x21,
+        K::PageDown => 0x22,
+        K::End => 0x23,
+        K::Home => 0x24,
+        K::ArrowLeft => 0x25,
+        K::ArrowUp => 0x26,
+        K::ArrowRight => 0x27,
+        K::ArrowDown => 0x28,
+        K::Insert => 0x2D,
+        K::Delete => 0x2E,
+        _ => return None,
+    })
+}
+
+/// Shortcuts (Ctrl+A, Ctrl+Z…): the letter's virtual-key code.
+fn letter_key(key: egui::Key) -> Option<u32> {
+    let name = key.name();
+    let mut chars = name.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_ascii_alphabetic() => Some(c.to_ascii_uppercase() as u32),
+        _ => None,
+    }
+}
+
 /// Point inside the convex quad (corners in TL, TR, BL, BR order).
 fn quad_contains(c: &[[f32; 2]; 4], p: [f32; 2]) -> bool {
     let ring = [c[0], c[1], c[3], c[2]];
@@ -71,6 +177,11 @@ impl ObsNextApp {
         let Some(scene) = self.edit_scene_index() else {
             return;
         };
+        // Interacting with a source: input goes to it, not to editing.
+        if self.interact.is_some() {
+            self.interact_canvas(ui, rect, scene);
+            return;
+        }
         let to_canvas = |p: Pos2| -> [f32; 2] {
             [
                 (p.x - rect.left()) / rect.width() * crate::core::video::canvas_f().0,
@@ -392,6 +503,282 @@ fn align_name(a: u32) -> &'static str {
 }
 
 impl ObsNextApp {
+    /// Start interacting with a source of the edited scene (keyboard focus
+    /// goes to it).
+    pub(super) fn start_interact(&mut self, source_id: u64) {
+        self.stop_interact();
+        crate::core::plugin_runtime::interact(
+            source_id,
+            crate::plugin_protocol::InteractEvent::Focus { on: true },
+        );
+        self.interact = Some(Interact::new(source_id));
+    }
+
+    pub(super) fn stop_interact(&mut self) {
+        use crate::plugin_protocol::InteractEvent as E;
+        if let Some(st) = self.interact.take() {
+            let id = st.source_id;
+            crate::core::plugin_runtime::interact(
+                id,
+                E::Move {
+                    x: 0,
+                    y: 0,
+                    modifiers: 0,
+                    leave: true,
+                },
+            );
+            crate::core::plugin_runtime::interact(id, E::Focus { on: false });
+        }
+    }
+
+    /// The canvas while interacting: pointer and keys go to the source, in
+    /// its own pixels. Esc (or Done) ends it.
+    fn interact_canvas(&mut self, ui: &mut Ui, rect: Rect, scene: usize) {
+        use crate::plugin_protocol::InteractEvent as E;
+        let Some(id) = self.interact.as_ref().map(|s| s.source_id) else {
+            return;
+        };
+        let Some(j) = self.compositor.scenes[scene]
+            .items
+            .iter()
+            .position(|it| it.source.id == id)
+        else {
+            // Not in the edited scene (removed, or another scene picked).
+            self.stop_interact();
+            return;
+        };
+        let name = self.compositor.scenes[scene].items[j].source.name.clone();
+        let (cw, ch) = crate::core::video::canvas_f();
+        let to_canvas = |p: Pos2| -> [f32; 2] {
+            [
+                (p.x - rect.left()) / rect.width() * cw,
+                (p.y - rect.top()) / rect.height() * ch,
+            ]
+        };
+        let to_screen = |p: [f32; 2]| -> Pos2 {
+            pos2(
+                rect.left() + p[0] / cw * rect.width(),
+                rect.top() + p[1] / ch * rect.height(),
+            )
+        };
+
+        let resp = ui.interact(
+            rect,
+            ui.id().with(("interact_canvas", id)),
+            Sense::click_and_drag(),
+        );
+        // Keep the keyboard (other widgets don't take the typing).
+        resp.request_focus();
+        let geometry = self.item_geometry(scene, j);
+
+        // Outline + what's going on.
+        let p = ui.painter();
+        if let Some((t, (w, h))) = &geometry {
+            let c = t.pixel_corners(*w, *h).map(to_screen);
+            let stroke = Stroke::new(2.0, ACCENT);
+            for (a, b) in [(0, 1), (1, 3), (3, 2), (2, 0)] {
+                p.line_segment([c[a], c[b]], stroke);
+            }
+        }
+        // Sized to its text, and drawn without moving the panel's layout
+        // (the controls below the canvas stay where they are).
+        let label = p.layout_no_wrap(
+            format!("Interacting with {name} · Esc to stop"),
+            font(12.5),
+            Color32::WHITE,
+        );
+        let bar_w = (label.size().x + 24.0).min(rect.width() - 86.0).max(60.0);
+        let bar = Rect::from_min_size(rect.left_top() + vec2(10.0, 10.0), vec2(bar_w, 30.0));
+        p.rect_filled(bar, 8.0, Color32::from_black_alpha(190));
+        p.with_clip_rect(bar.shrink(4.0)).galley(
+            pos2(bar.left() + 12.0, bar.center().y - label.size().y / 2.0),
+            label,
+            Color32::WHITE,
+        );
+        let done_rect = Rect::from_min_size(bar.right_top() + vec2(6.0, 0.0), vec2(60.0, 30.0));
+        let mut done_ui = ui.new_child(egui::UiBuilder::new().max_rect(done_rect));
+        let done = done_ui.add_sized(done_rect.size(), egui::Button::new("Done"));
+
+        let Some((t, (w, h))) = geometry else {
+            if done.clicked() {
+                self.stop_interact();
+            }
+            return; // no frame yet
+        };
+        let (events, mods, buttons) = ui.input(|i| {
+            (
+                i.events.clone(),
+                i.modifiers,
+                [
+                    i.pointer.primary_down(),
+                    i.pointer.middle_down(),
+                    i.pointer.secondary_down(),
+                ],
+            )
+        });
+        let flags = interact_flags(mods, buttons);
+        let at = |pos: Pos2, clamp: bool| canvas_to_source(&t, w, h, to_canvas(pos), clamp);
+        let mut stop = done.clicked();
+        let mut out: Vec<E> = Vec::new();
+        let hover = ui.input(|i| i.pointer.hover_pos());
+        let key = |text: String, vkey: u32, modifiers: u32| {
+            [
+                E::Key {
+                    modifiers,
+                    text: text.clone(),
+                    vkey,
+                    up: false,
+                },
+                E::Key {
+                    modifiers,
+                    text,
+                    vkey,
+                    up: true,
+                },
+            ]
+        };
+        let st = self.interact.as_mut();
+        let Some(st) = st else { return };
+        for ev in events {
+            match ev {
+                egui::Event::PointerMoved(pos)
+                    if rect.contains(pos) && !done_rect.contains(pos) =>
+                {
+                    match at(pos, false) {
+                        Some(xy) if st.last_move != Some(xy) => {
+                            st.last_move = Some(xy);
+                            out.push(E::Move {
+                                x: xy[0],
+                                y: xy[1],
+                                modifiers: flags,
+                                leave: false,
+                            });
+                        }
+                        Some(_) => {}
+                        None if st.last_move.is_some() => {
+                            st.last_move = None;
+                            out.push(E::Move {
+                                x: 0,
+                                y: 0,
+                                modifiers: flags,
+                                leave: true,
+                            });
+                        }
+                        None => {}
+                    }
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    ..
+                } => {
+                    if done_rect.contains(pos) {
+                        continue;
+                    }
+                    let b = match button {
+                        egui::PointerButton::Primary => 0,
+                        egui::PointerButton::Middle => 1,
+                        egui::PointerButton::Secondary => 2,
+                        _ => continue,
+                    };
+                    // Presses on the item; releases anywhere (end of a drag).
+                    let Some(xy) = at(pos, !pressed) else {
+                        continue;
+                    };
+                    let clicks = if pressed {
+                        let n = match st.last_click {
+                            Some((when, p, n))
+                                if when.elapsed() < Duration::from_millis(450)
+                                    && (p[0] - xy[0]).abs() < 4
+                                    && (p[1] - xy[1]).abs() < 4 =>
+                            {
+                                n + 1
+                            }
+                            _ => 1,
+                        };
+                        st.last_click = Some((Instant::now(), xy, n));
+                        n
+                    } else {
+                        st.last_click.map_or(1, |(_, _, n)| n)
+                    };
+                    out.push(E::Click {
+                        x: xy[0],
+                        y: xy[1],
+                        modifiers: flags,
+                        button: b,
+                        up: !pressed,
+                        clicks,
+                    });
+                }
+                egui::Event::MouseWheel { unit, delta, .. } => {
+                    let Some(xy) = hover.and_then(|p| at(p, false)) else {
+                        continue;
+                    };
+                    // Like Qt's angle delta: 120 per wheel notch.
+                    let k = match unit {
+                        egui::MouseWheelUnit::Point => 1.0,
+                        egui::MouseWheelUnit::Line => 120.0,
+                        egui::MouseWheelUnit::Page => 360.0,
+                    };
+                    out.push(E::Wheel {
+                        x: xy[0],
+                        y: xy[1],
+                        modifiers: flags,
+                        dx: (delta.x * k) as i32,
+                        dy: (delta.y * k) as i32,
+                    });
+                }
+                egui::Event::Text(text) => {
+                    for c in text.chars() {
+                        out.extend(key(c.to_string(), 0, flags));
+                    }
+                }
+                egui::Event::Paste(text) => {
+                    for c in text.chars() {
+                        out.extend(key(c.to_string(), 0, flags));
+                    }
+                }
+                egui::Event::Copy => out.extend(key(String::new(), 'C' as u32, flags)),
+                egui::Event::Cut => out.extend(key(String::new(), 'X' as u32, flags)),
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    ..
+                } => stop = true,
+                egui::Event::Key {
+                    key: k,
+                    pressed,
+                    modifiers,
+                    ..
+                } => {
+                    let vkey = virtual_key(k).or_else(|| {
+                        // Letters only as shortcuts (typing comes as text).
+                        (modifiers.ctrl || modifiers.command)
+                            .then(|| letter_key(k))
+                            .flatten()
+                    });
+                    if let Some(vkey) = vkey {
+                        out.push(E::Key {
+                            modifiers: interact_flags(modifiers, buttons),
+                            text: String::new(),
+                            vkey,
+                            up: !pressed,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        for e in out {
+            crate::core::plugin_runtime::interact(id, e);
+        }
+        ui.ctx().set_cursor_icon(CursorIcon::Default);
+        if stop {
+            self.stop_interact();
+        }
+    }
+
     fn set_item_transform(&mut self, scene: usize, item: usize, t: Option<Transform>) {
         if let Some(it) = self
             .compositor

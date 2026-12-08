@@ -8,19 +8,26 @@ use crate::ui::icons::{self, Icon};
 use crate::ui::theme::*;
 use egui::{
     pos2, vec2, Align, Align2, Color32, CursorIcon, Layout, PopupCloseBehavior, Rect, RichText,
-    Sense, Stroke, StrokeKind, Ui,
+    Sense, Stroke, StrokeKind, Ui, UiBuilder,
 };
 
 const MIN_DB: f32 = -60.0;
+/// Narrowest a channel strip gets before the mixer scrolls sideways.
+const MIN_STRIP_W: f32 = 96.0;
+/// Space kept below the strips for the horizontal scroll bar.
+const SCROLLBAR_ROOM: f32 = 10.0;
 
 enum StripAction {
     Remove(usize),
+    /// Open the channel's audio filters.
+    Filters(usize),
 }
 
 impl ObsNextApp {
     pub(super) fn mixer_panel(&mut self, ui: &mut Ui) {
         let dt = ui.input(|i| i.stable_dt).min(0.1);
-        let n = self.mixer.sources.len();
+        // Channels in use (a hidden plugin source's channel isn't listed).
+        let n = self.mixer.sources.iter().filter(|s| s.active).count();
         let mut add: Option<AudioDevice> = None;
         let mut refresh_devices = false;
         let devices = self.audio_devices.clone();
@@ -81,23 +88,51 @@ impl ObsNextApp {
                 MUTED,
             );
         } else {
-            let strip_w = area.width() / n as f32;
-            for (i, src) in self.mixer.sources.iter_mut().enumerate() {
-                let strip = Rect::from_min_size(
-                    pos2(area.left() + i as f32 * strip_w, area.top()),
-                    vec2(strip_w, area.height()),
-                );
-                let levels = src.update_meter(dt);
-                channel_strip(
-                    ui,
-                    strip,
-                    i,
-                    src,
-                    levels,
-                    &devices,
-                    &mut action,
-                    &mut changed,
-                );
+            // Strips share the width, but never get narrower than
+            // `MIN_STRIP_W`: past that the mixer scrolls sideways.
+            let strip_w = (area.width() / n as f32).max(MIN_STRIP_W);
+            let content_w = strip_w * n as f32;
+            let sources = &mut self.mixer.sources;
+            let mut draw = |ui: &mut Ui, area: Rect| {
+                let mut slot = 0;
+                for (i, src) in sources.iter_mut().enumerate() {
+                    if !src.active {
+                        src.sync_gain(); // stays silent
+                        continue;
+                    }
+                    let strip = Rect::from_min_size(
+                        pos2(area.left() + slot as f32 * strip_w, area.top()),
+                        vec2(strip_w, area.height()),
+                    );
+                    slot += 1;
+                    let levels = src.update_meter(dt);
+                    channel_strip(
+                        ui,
+                        strip,
+                        i,
+                        src,
+                        levels,
+                        &devices,
+                        &mut action,
+                        &mut changed,
+                    );
+                }
+            };
+            if content_w <= area.width() + 0.5 {
+                draw(ui, area);
+            } else {
+                let mut child = ui.new_child(UiBuilder::new().max_rect(area));
+                egui::ScrollArea::horizontal()
+                    .id_salt("mixer_scroll")
+                    .auto_shrink([false, false])
+                    // Dragging is for the faders, not for scrolling.
+                    .drag_to_scroll(false)
+                    .show(&mut child, |ui| {
+                        // Room for the scroll bar under the mute buttons.
+                        let h = (ui.available_height() - SCROLLBAR_ROOM).max(0.0);
+                        let (rect, _) = ui.allocate_exact_size(vec2(content_w, h), Sense::hover());
+                        draw(ui, rect);
+                    });
             }
         }
 
@@ -114,6 +149,14 @@ impl ObsNextApp {
             let name = unique_name(&base, self.mixer.sources.iter().map(|s| s.name.as_str()));
             self.mixer.sources.push(AudioSource::new(name, device, 0.0));
             changed = true;
+        }
+        if let Some(StripAction::Filters(i)) = action {
+            if let Some(src) = self.mixer.sources.get(i) {
+                self.props_window = Some(super::properties::PropsWindow::container(format!(
+                    "audio:{}",
+                    src.name
+                )));
+            }
         }
         if let Some(StripAction::Remove(i)) = action {
             if i < self.mixer.sources.len() {
@@ -202,6 +245,19 @@ fn channel_strip(
         if widgets::menu_item(ui, Some(Icon::Refresh), "Reset to 0 dB").clicked() {
             src.volume = 1.0;
             *changed = true;
+        }
+        // Noise suppression, gate, compressor… (OBS's audio filters, run in
+        // the plugin host). Plugin sources have their own filters.
+        let n = src.filters.len();
+        let label = match (n, src.sync_ms) {
+            (0, 0) => "Filters & sync offset…".to_string(),
+            (0, ms) => format!("Filters & sync offset ({ms} ms)…"),
+            (n, _) => format!("Filters ({n}) & sync offset…"),
+        };
+        if !matches!(src.device, AudioDevice::Plugin(_))
+            && widgets::menu_item(ui, Some(Icon::Sliders), &label).clicked()
+        {
+            *action = Some(StripAction::Filters(i));
         }
         widgets::menu_separator(ui);
         widgets::menu_label(ui, "DEVICE");

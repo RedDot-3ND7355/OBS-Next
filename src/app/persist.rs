@@ -30,6 +30,9 @@ struct SavedSettings {
     /// The OBS transition (stinger, swipe…) used when the kind is `Obs`.
     #[serde(default)]
     obs_transition: Option<super::ObsTransitionDef>,
+    /// Other OBS transitions set up before, with their settings.
+    #[serde(default)]
+    obs_transition_stash: Vec<super::ObsTransitionDef>,
     /// Active profile (profiles/<name>.json) and scene collection
     /// (collections/<name>.json).
     #[serde(default)]
@@ -59,6 +62,16 @@ struct SavedChannel {
     muted: bool,
     #[serde(default)]
     monitor: bool,
+    /// OBS audio filters on the channel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    filters: Vec<SavedFilter>,
+    /// Sync offset (ms).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    sync_ms: u32,
+}
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
 }
 
 pub(super) fn settings_path() -> PathBuf {
@@ -101,6 +114,7 @@ impl ObsNextApp {
                     self.transition = t;
                 }
                 self.obs_transition = saved.obs_transition.clone();
+                self.obs_transition_stash = saved.obs_transition_stash.clone();
                 if self.transition.kind == super::TransitionKind::Obs
                     && self.obs_transition.is_none()
                 {
@@ -118,6 +132,8 @@ impl ObsNextApp {
                             src.volume = c.volume.clamp(0.0, 1.0);
                             src.muted = c.muted;
                             src.monitor = c.monitor;
+                            src.filters = c.filters.iter().map(loaded_filter).collect();
+                            src.sync_ms = c.sync_ms.min(crate::core::audio::MAX_SYNC_MS);
                             src
                         })
                         .collect();
@@ -148,6 +164,7 @@ impl ObsNextApp {
             remote: Some(self.remote.settings.clone()),
             transition: Some(self.transition),
             obs_transition: self.obs_transition.clone(),
+            obs_transition_stash: self.obs_transition_stash.clone(),
             hotkeys: Some(self.hotkeys.bindings.clone()),
             obs_dir: self
                 .obs_dir_override
@@ -207,12 +224,16 @@ struct SavedScene {
     /// Groups only: their canvas size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     size: Option<[f32; 2]>,
+    /// OBS filters on the whole scene / group.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    filters: Vec<SavedFilter>,
 }
 
 fn scene_to_saved(s: &Scene) -> SavedScene {
     SavedScene {
         name: s.name.clone(),
         size: s.size,
+        filters: s.filters.iter().map(saved_filter).collect(),
         items: s
             .items
             .iter()
@@ -226,16 +247,7 @@ fn scene_to_saved(s: &Scene) -> SavedScene {
                 obs: it.source.obs_origin.as_ref().map(|o| SavedObs {
                     type_id: o.type_id.clone(),
                     settings: o.settings.clone(),
-                    filters: o
-                        .filters
-                        .iter()
-                        .map(|f| SavedFilter {
-                            type_id: f.type_id.clone(),
-                            name: f.name.clone(),
-                            settings: f.settings.clone(),
-                            enabled: f.enabled,
-                        })
-                        .collect(),
+                    filters: o.filters.iter().map(saved_filter).collect(),
                 }),
             })
             .collect(),
@@ -245,6 +257,7 @@ fn scene_to_saved(s: &Scene) -> SavedScene {
 fn saved_to_scene(scene: &SavedScene) -> Scene {
     let mut s = Scene::new(&scene.name);
     s.size = scene.size;
+    s.filters = scene.filters.iter().map(loaded_filter).collect();
     for it in &scene.items {
         let mut source = CaptureSource::from_kind(&it.name, it.kind.clone());
         // (Old placeholder kinds already got OBS settings from `from_kind`.)
@@ -252,18 +265,7 @@ fn saved_to_scene(scene: &SavedScene) -> Scene {
             source.obs_origin = Some(crate::core::capture::ObsOrigin {
                 type_id: o.type_id.clone(),
                 settings: o.settings.clone(),
-                filters: o
-                    .filters
-                    .iter()
-                    .map(|f| {
-                        crate::core::capture::ObsFilter::new(
-                            f.type_id.clone(),
-                            f.name.clone(),
-                            f.settings.clone(),
-                            f.enabled,
-                        )
-                    })
-                    .collect(),
+                filters: o.filters.iter().map(loaded_filter).collect(),
             });
         }
         if matches!(it.kind, crate::core::capture::CaptureKind::Display { .. }) {
@@ -316,6 +318,24 @@ struct SavedFilter {
     enabled: bool,
 }
 
+fn saved_filter(f: &crate::core::capture::ObsFilter) -> SavedFilter {
+    SavedFilter {
+        type_id: f.type_id.clone(),
+        name: f.name.clone(),
+        settings: f.settings.clone(),
+        enabled: f.enabled,
+    }
+}
+
+fn loaded_filter(f: &SavedFilter) -> crate::core::capture::ObsFilter {
+    crate::core::capture::ObsFilter::new(
+        f.type_id.clone(),
+        f.name.clone(),
+        f.settings.clone(),
+        f.enabled,
+    )
+}
+
 /// Before collections existed (migrated on first launch).
 fn legacy_scenes_path() -> PathBuf {
     crate::app_config_dir().join("scenes.json")
@@ -344,6 +364,8 @@ impl ObsNextApp {
                         volume: s.volume,
                         muted: s.muted,
                         monitor: s.monitor,
+                        filters: s.filters.iter().map(saved_filter).collect(),
+                        sync_ms: s.sync_ms,
                     })
                     .collect(),
             ),
@@ -441,6 +463,8 @@ impl ObsNextApp {
                     src.volume = c.volume.clamp(0.0, 1.0);
                     src.muted = c.muted;
                     src.monitor = c.monitor;
+                    src.filters = c.filters.iter().map(loaded_filter).collect();
+                    src.sync_ms = c.sync_ms.min(crate::core::audio::MAX_SYNC_MS);
                     src
                 })
                 .collect();

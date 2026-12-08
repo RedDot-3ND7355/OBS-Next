@@ -341,6 +341,7 @@ impl HwVideo {
 pub fn spawn_session(
     hw: Arc<HwVideo>,
     bitrate_kbps: u32,
+    keyint_sec: u32,
     out: Box<dyn Write + Send>,
     on_first_input: Box<dyn FnOnce() + Send>,
 ) -> Res<SyncSender<usize>> {
@@ -349,7 +350,15 @@ pub fn spawn_session(
     std::thread::Builder::new()
         .name("mf-encoder".into())
         .spawn(move || {
-            if let Err(err) = run_session(hw, bitrate_kbps, out, on_first_input, rx, &ready_tx) {
+            if let Err(err) = run_session(
+                hw,
+                bitrate_kbps,
+                keyint_sec,
+                out,
+                on_first_input,
+                rx,
+                &ready_tx,
+            ) {
                 // Setup errors are reported through `ready_tx`; runtime errors here.
                 let _ = ready_tx.try_send(Err(err.clone()));
                 eprintln!("hardware encoder stopped: {err}");
@@ -394,7 +403,7 @@ fn media_type(subtype: &GUID, w: u32, h: u32, fps: (u32, u32)) -> Res<IMFMediaTy
 }
 
 /// Activate the first hardware H.264 encoder that accepts our D3D11 device.
-fn create_encoder(hw: &HwVideo, bitrate_kbps: u32) -> Res<IMFTransform> {
+fn create_encoder(hw: &HwVideo, bitrate_kbps: u32, keyint_sec: u32) -> Res<IMFTransform> {
     unsafe {
         let input = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
@@ -430,7 +439,7 @@ fn create_encoder(hw: &HwVideo, bitrate_kbps: u32) -> Res<IMFTransform> {
 
         let mut last_err = String::new();
         for act in activates {
-            match configure(&act, hw, bitrate_kbps) {
+            match configure(&act, hw, bitrate_kbps, keyint_sec) {
                 Ok(t) => return Ok(t),
                 Err(err) => last_err = err,
             }
@@ -439,7 +448,12 @@ fn create_encoder(hw: &HwVideo, bitrate_kbps: u32) -> Res<IMFTransform> {
     }
 }
 
-unsafe fn configure(act: &IMFActivate, hw: &HwVideo, bitrate_kbps: u32) -> Res<IMFTransform> {
+unsafe fn configure(
+    act: &IMFActivate,
+    hw: &HwVideo,
+    bitrate_kbps: u32,
+    keyint_sec: u32,
+) -> Res<IMFTransform> {
     let t: IMFTransform = act.ActivateObject().map_err(e)?;
     // Hardware MFTs are asynchronous and must be unlocked explicitly.
     let attrs = t.GetAttributes().map_err(e)?;
@@ -477,9 +491,11 @@ unsafe fn configure(act: &IMFActivate, hw: &HwVideo, bitrate_kbps: u32) -> Res<I
             &CODECAPI_AVEncCommonMeanBitRate,
             VARIANT::from(bitrate_kbps * 1000),
         );
-        // Keyframe every 2 s (Twitch / YouTube requirement), no B-frames
-        // (keeps decode order = display order for raw H.264 muxing).
-        let gop = (2 * hw.fps_num).div_ceil(hw.fps_den).max(1);
+        // Keyframe every `keyint_sec` (Twitch / YouTube want 2 s), no
+        // B-frames (keeps decode order = display order for raw H.264 muxing).
+        let gop = (keyint_sec.clamp(1, 20) * hw.fps_num)
+            .div_ceil(hw.fps_den.max(1))
+            .max(1);
         set_codec(&api, &CODECAPI_AVEncMPVGOPSize, VARIANT::from(gop));
         set_codec(
             &api,
@@ -511,6 +527,7 @@ fn starts_with_sps(data: &[u8]) -> bool {
 fn run_session(
     hw: Arc<HwVideo>,
     bitrate_kbps: u32,
+    keyint_sec: u32,
     mut out: Box<dyn Write + Send>,
     on_first_input: Box<dyn FnOnce() + Send>,
     rx: Receiver<usize>,
@@ -523,7 +540,7 @@ fn run_session(
 
     // Setup: encoder + NV12 pool.
     let setup = (|| -> Res<_> {
-        let t = create_encoder(&hw, bitrate_kbps)?;
+        let t = create_encoder(&hw, bitrate_kbps, keyint_sec)?;
         let pool = (0..NV12_POOL)
             .map(|_| hw.nv12_texture())
             .collect::<Res<Vec<_>>>()?;
