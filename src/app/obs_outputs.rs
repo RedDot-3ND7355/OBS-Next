@@ -99,8 +99,19 @@ fn target_of(o: &Output) -> Result<OutputTarget, String> {
                 })
             }
         }
+        OutputSink::File { path } if o.service == crate::core::output::Service::ReplayBuffer => {
+            let directory = crate::core::ffmpeg::recordings_folder(path);
+            std::fs::create_dir_all(&directory).map_err(|e| format!("{}: {e}", o.name))?;
+            Ok(OutputTarget::Replay {
+                directory,
+                seconds: o.replay_seconds.clamp(5, 600),
+            })
+        }
         OutputSink::File { path } => Ok(OutputTarget::File {
             path: crate::core::ffmpeg::recording_file(&o.name, path)?,
+            split_sec: o.split_minutes.min(24 * 60) * 60,
+            split_mb: o.split_mb,
+            directory: crate::core::ffmpeg::recordings_folder(path),
         }),
         OutputSink::VirtualCam => Err("the virtual camera isn't an encoder output".into()),
     }
@@ -263,6 +274,32 @@ impl ObsNextApp {
         results
     }
 
+    /// Pause or resume recordings with OBS encoders.
+    pub(super) fn pause_obs_outputs(&mut self, paused: bool) {
+        if let Some(p) = &self.obs_pipeline {
+            for (id, _, k) in &p.running {
+                if *k == SessionKind::Record {
+                    plugin_runtime::pause_output(*id, paused);
+                }
+            }
+        }
+    }
+
+    /// Replay buffers with OBS encoders: save what they hold.
+    pub(super) fn save_obs_replays(&mut self) -> bool {
+        let ids: Vec<u64> = self.obs_pipeline.as_ref().map_or(Vec::new(), |p| {
+            p.running
+                .iter()
+                .filter(|(_, _, k)| *k == SessionKind::Replay)
+                .map(|(id, _, _)| *id)
+                .collect()
+        });
+        for id in &ids {
+            plugin_runtime::save_output(*id);
+        }
+        !ids.is_empty()
+    }
+
     /// Stop the OBS-encoder outputs of `kind` (they report back when done).
     pub(super) fn stop_obs_outputs(&mut self, kind: SessionKind) {
         if let Some(p) = &self.obs_pipeline {
@@ -311,11 +348,35 @@ impl ObsNextApp {
                 match state {
                     OutputState::Live => o.status = OutputStatus::Live,
                     OutputState::Reconnecting => o.status = OutputStatus::Connecting,
-                    OutputState::Stopped { error: None } => o.stop(),
+                    OutputState::Stopped { error: None } => {
+                        o.stop();
+                        // MP4 copies of what it wrote (files it named too,
+                        // when splitting).
+                        if o.remux_mp4 && kind == SessionKind::Record {
+                            if let crate::core::output::OutputSink::File { path } = &o.sink {
+                                let folder = crate::core::ffmpeg::recordings_folder(path);
+                                let since = self.record_since;
+                                std::thread::spawn(move || {
+                                    crate::core::ffmpeg::remux_new_recordings(&folder, since)
+                                });
+                            }
+                        }
+                    }
                     OutputState::Stopped { error: Some(e) } => {
                         o.stop();
                         o.status = OutputStatus::Error(e.clone());
                         message = Some(format!("{name} stopped: {e}"));
+                    }
+                    OutputState::Saved => {
+                        let folder = match &o.sink {
+                            crate::core::output::OutputSink::File { path } => {
+                                crate::core::ffmpeg::recordings_folder(path)
+                            }
+                            _ => String::new(),
+                        };
+                        message = Some(format!("Replay saved to {folder}"));
+                        self.last_replay = Some(folder);
+                        self.replays_saved += 1;
                     }
                 }
             }
@@ -329,10 +390,7 @@ impl ObsNextApp {
                     .as_ref()
                     .is_some_and(|e| e.encoders().is_running(kind));
                 if !ffmpeg {
-                    match kind {
-                        SessionKind::Stream => self.stream_started = None,
-                        SessionKind::Record => self.record_started = None,
-                    }
+                    self.set_session_started(kind, None);
                 }
             }
         }

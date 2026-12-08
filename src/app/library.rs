@@ -159,7 +159,8 @@ impl ObsNextApp {
     }
 
     fn busy(&mut self) -> bool {
-        let busy = self.is_streaming() || self.record_started.is_some();
+        let busy =
+            self.is_streaming() || self.record_started.is_some() || self.replay_started.is_some();
         if busy {
             self.notify("Stop streaming and recording first");
         }

@@ -56,7 +56,8 @@ impl ObsNextApp {
     pub(super) fn video_card(&mut self, ui: &mut Ui) {
         let current = video::current();
         let mut draft = self.video_draft.unwrap_or(current);
-        let live = self.is_streaming() || self.record_started.is_some();
+        let live =
+            self.is_streaming() || self.record_started.is_some() || self.replay_started.is_some();
         let mut apply = false;
         let mut revert = false;
 

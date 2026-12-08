@@ -1186,6 +1186,10 @@ mod live {
         let mut r = std::io::BufReader::new(stream);
         let mut head = [0u8; 16];
         let mut samples: Vec<f32> = Vec::new();
+        // Filter delay per feed: seconds in minus seconds out (filters run
+        // inside `output`, so what's missing is held by the filters).
+        let mut delays: HashMap<u64, (f64, f64)> = HashMap::new();
+        let mut reported = std::time::Instant::now();
         while r.read_exact(&mut head).is_ok() {
             let id = u64::from_le_bytes(head[..8].try_into().unwrap_or_default());
             let frames = u32::from_le_bytes(head[8..12].try_into().unwrap_or_default());
@@ -1207,6 +1211,7 @@ mod live {
                 return;
             };
             let Some(&source) = feeds.get(&id) else {
+                delays.remove(&id);
                 continue;
             };
             let mut data = [std::ptr::null::<u8>(); 8];
@@ -1219,8 +1224,29 @@ mod live {
                 samples_per_sec: rate.max(8_000),
                 timestamp: unsafe { now() },
             };
+            FILTERED_FRAMES.with(|f| f.set(0));
             unsafe { output(source as P, &audio) };
+            drop(feeds);
+            let out = FILTERED_FRAMES.with(|f| f.get());
+            let d = delays.entry(id).or_insert((0.0, 0.0));
+            d.0 += frames as f64 / rate.max(8_000) as f64;
+            d.1 += out as f64 / 48_000.0;
+            if reported.elapsed() >= std::time::Duration::from_secs(2) {
+                reported = std::time::Instant::now();
+                // (Feeds without a capture callback never send anything back.)
+                for (&id, &(sent, back)) in delays.iter().filter(|(_, d)| d.1 > 0.0) {
+                    emit(&HostEvent::AudioDelay {
+                        id,
+                        ms: ((sent - back) * 1000.0).max(0.0) as f32,
+                    });
+                }
+            }
         }
+    }
+
+    thread_local! {
+        /// Frames this thread's `on_audio` saw (see `read_channel_audio`).
+        static FILTERED_FRAMES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 
     // ---- Scene feeds: what OBS transitions see as their two scenes -------
@@ -1465,6 +1491,7 @@ mod live {
         if n == 0 || a.data[0].is_null() {
             return;
         }
+        FILTERED_FRAMES.with(|f| f.set(f.get() + n as u64));
         let l = a.data[0] as *const f32;
         let r = if a.data[1].is_null() {
             l
@@ -2137,6 +2164,9 @@ mod live {
         signal_connect: Option<unsafe extern "C" fn(P, Cs, SignalCallback, P)>,
         signal_disconnect: Option<unsafe extern "C" fn(P, Cs, SignalCallback, P)>,
         encoder_properties: Option<unsafe extern "C" fn(Cs) -> P>,
+        output_procs: Option<unsafe extern "C" fn(P) -> P>,
+        output_pause: Option<unsafe extern "C" fn(P, bool) -> bool>,
+        proc_call: Option<unsafe extern "C" fn(P, Cs, *mut Calldata) -> bool>,
         encoder_defaults: Option<unsafe extern "C" fn(Cs) -> P>,
         data_apply: Option<unsafe extern "C" fn(P, P)>,
         service_create: Option<unsafe extern "C" fn(Cs, Cs, P, P) -> P>,
@@ -2172,6 +2202,9 @@ mod live {
                 signal_connect: sym(lib, "signal_handler_connect").ok(),
                 signal_disconnect: sym(lib, "signal_handler_disconnect").ok(),
                 encoder_properties: sym(lib, "obs_get_encoder_properties").ok(),
+                output_procs: sym(lib, "obs_output_get_proc_handler").ok(),
+                output_pause: sym(lib, "obs_output_pause").ok(),
+                proc_call: sym(lib, "proc_handler_call").ok(),
                 encoder_defaults: sym(lib, "obs_encoder_defaults").ok(),
                 data_apply: sym(lib, "obs_data_apply").ok(),
                 service_create: sym(lib, "obs_service_create").ok(),
@@ -2200,6 +2233,9 @@ mod live {
         steady_since: Option<std::time::Instant>,
         /// Connects and drops, from the output's signals.
         link: Option<std::sync::Arc<OutputLink>>,
+        /// A replay buffer, and the saves already reported.
+        replay: bool,
+        saved_seen: u32,
         /// Why we gave up on it (sent once it has stopped).
         failure: Option<String>,
     }
@@ -2216,7 +2252,18 @@ mod live {
         connected: Mutex<Option<std::time::Instant>>,
         /// Drops in a row that came soon after connecting.
         quick_drops: std::sync::atomic::AtomicU32,
+        /// Replay buffers: files written ("saved").
+        saved: std::sync::atomic::AtomicU32,
     }
+
+    unsafe extern "C" fn on_output_saved(data: P, _cd: P) {
+        if let Some(link) = (data as *const OutputLink).as_ref() {
+            link.saved.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Only replay buffers declare "saved" (connecting it elsewhere warns).
+    const REPLAY_SAVED_SIGNAL: (&[u8], SignalCallback) = (b"saved\0", on_output_saved);
 
     unsafe extern "C" fn on_output_connected(data: P, _cd: P) {
         if let Some(link) = (data as *const OutputLink).as_ref() {
@@ -2258,7 +2305,8 @@ mod live {
             return;
         }
         let link = std::sync::Arc::new(OutputLink::default());
-        for (signal, cb) in OUTPUT_LINK_SIGNALS {
+        let replay = o.replay.then_some(REPLAY_SAVED_SIGNAL);
+        for (signal, cb) in OUTPUT_LINK_SIGNALS.into_iter().chain(replay) {
             connect(
                 sh,
                 signal.as_ptr() as Cs,
@@ -2280,7 +2328,8 @@ mod live {
         if sh.is_null() {
             return;
         }
-        for (signal, cb) in OUTPUT_LINK_SIGNALS {
+        let replay = o.replay.then_some(REPLAY_SAVED_SIGNAL);
+        for (signal, cb) in OUTPUT_LINK_SIGNALS.into_iter().chain(replay) {
             disconnect(
                 sh,
                 signal.as_ptr() as Cs,
@@ -2327,6 +2376,49 @@ mod live {
         }
         let e = cstr(f(output));
         (!e.trim().is_empty()).then_some(e)
+    }
+
+    /// `struct calldata` (callback/calldata.h); empty = all zero.
+    #[repr(C)]
+    struct Calldata {
+        stack: *mut u8,
+        size: usize,
+        capacity: usize,
+        fixed: bool,
+    }
+
+    /// Replay buffer: write what it holds to a file (its "save" procedure;
+    /// "saved" is reported by `watch_outputs`).
+    unsafe fn save_replay(st: &State, id: u64) {
+        let api = &st.api.out;
+        let Ok(outputs) = st.outputs.lock() else {
+            return;
+        };
+        let Some(o) = outputs
+            .get(&id)
+            .filter(|o| o.replay && o.stopping.is_none())
+        else {
+            return;
+        };
+        let (Some(procs), Some(call)) = (api.output_procs, api.proc_call) else {
+            log_line("obs-next: this OBS version can't save replays");
+            return;
+        };
+        let ph = procs(o.output);
+        if ph.is_null() {
+            return;
+        }
+        // "save" takes no parameters, so the calldata stays empty (nothing
+        // to free).
+        let mut cd = Calldata {
+            stack: std::ptr::null_mut(),
+            size: 0,
+            capacity: 0,
+            fixed: false,
+        };
+        if !call(ph, b"save\0".as_ptr() as Cs, &mut cd) {
+            log_line(&format!("obs-next: output {id} couldn't save a replay"));
+        }
     }
 
     /// Build and start an output (see `HostCmd::OutputStart`).
@@ -2401,6 +2493,8 @@ mod live {
             stopping: None,
             steady_since: None,
             link: None,
+            replay: matches!(spec.target, OutputTarget::Replay { .. }),
+            saved_seen: 0,
             failure: None,
         };
         // Built step by step; anything that fails frees what was made.
@@ -2497,9 +2591,36 @@ mod live {
                         serde_json::json!({ "server": url, "bearer_token": token }),
                     )),
                 ),
-                OutputTarget::File { path } => (
-                    "ffmpeg_muxer",
-                    serde_json::json!({ "path": path, "muxer_settings": "" }),
+                OutputTarget::File {
+                    path,
+                    split_sec,
+                    split_mb,
+                    directory,
+                } => {
+                    let mut s = serde_json::json!({ "path": path, "muxer_settings": "" });
+                    // New files named like the first, by the clock.
+                    if *split_sec > 0 || *split_mb > 0 {
+                        s["split_file"] = true.into();
+                        s["max_time_sec"] = (*split_sec).into();
+                        s["max_size_mb"] = (*split_mb).into();
+                        s["directory"] = directory.clone().into();
+                        s["format"] = "OBS-Next %CCYY-%MM-%DD %hh-%mm-%ss".into();
+                        s["extension"] = "mkv".into();
+                        s["allow_spaces"] = true.into();
+                    }
+                    ("ffmpeg_muxer", s, None)
+                }
+                // No size limit (0): the time limit decides.
+                OutputTarget::Replay { directory, seconds } => (
+                    "replay_buffer",
+                    serde_json::json!({
+                        "directory": directory,
+                        "format": "Replay %CCYY-%MM-%DD %hh-%mm-%ss",
+                        "extension": "mkv",
+                        "allow_spaces": true,
+                        "max_time_sec": seconds,
+                        "max_size_mb": 0,
+                    }),
                     None,
                 ),
             };
@@ -2557,6 +2678,7 @@ mod live {
                         OutputTarget::Srt { .. } => "SRT",
                         OutputTarget::Whip { .. } => "WHIP",
                         OutputTarget::File { .. } => "file",
+                        OutputTarget::Replay { .. } => "replay buffer",
                     }
                 ));
                 if let Ok(mut outputs) = st.outputs.lock() {
@@ -2626,6 +2748,19 @@ mod live {
                             .to_string(),
                     );
                     continue;
+                }
+                // Replay buffers: a file was written.
+                let saved = o
+                    .link
+                    .as_ref()
+                    .map_or(0, |l| l.saved.load(std::sync::atomic::Ordering::SeqCst));
+                if saved != o.saved_seen {
+                    o.saved_seen = saved;
+                    log_line(&format!("obs-next: output {id} saved a replay"));
+                    emit(&HostEvent::OutputState {
+                        id,
+                        state: OutputState::Saved,
+                    });
                 }
                 let Some(state) = state else {
                     continue;
@@ -2824,6 +2959,20 @@ mod live {
             } => create_feed(st, id, &name, width, height, showing),
             HostCmd::CreateAudio { id, name, program } => create_audio_feed(st, id, &name, program),
             HostCmd::OutputStart { id, spec } => start_output(st, id, spec),
+            HostCmd::OutputSave { id } => save_replay(st, id),
+            HostCmd::OutputPause { id, paused } => {
+                let done = st.outputs.lock().ok().and_then(|outputs| {
+                    let o = outputs.get(&id)?;
+                    let pause = api.out.output_pause?;
+                    Some(pause(o.output, paused))
+                });
+                if done != Some(true) {
+                    log_line(&format!(
+                        "obs-next: output {id} couldn't {}",
+                        if paused { "pause" } else { "resume" }
+                    ));
+                }
+            }
             HostCmd::OutputStop { id } => {
                 if let Ok(mut outputs) = st.outputs.lock() {
                     if let Some(o) = outputs.get_mut(&id) {
@@ -2964,7 +3113,7 @@ mod live {
                 settings,
             } => {
                 if let Some(target) = target(st, id, Some(filter)) {
-                    let data = settings_data(api, &settings);
+                    let data = settings_data(api, &vst_safe(None, &settings));
                     if !data.is_null() {
                         (api.source_update)(target, data);
                         (api.data_release)(data);
@@ -2972,7 +3121,11 @@ mod live {
                 }
             }
             HostCmd::PressButton { id, filter, name } => {
-                if let (Some(target), Ok(cname)) = (target(st, id, filter), CString::new(name)) {
+                if VST_EDITOR_BUTTONS.contains(&name.as_str()) {
+                    log_line("obs-next: VST editor windows aren't supported (no Qt here)");
+                } else if let (Some(target), Ok(cname)) =
+                    (target(st, id, filter), CString::new(name))
+                {
                     let pa = &api.props;
                     let props = (pa.source_properties)(target);
                     if !props.is_null() {
@@ -3008,7 +3161,7 @@ mod live {
                     ));
                     return;
                 }
-                let data = settings_data(api, &settings);
+                let data = settings_data(api, &vst_safe(Some(&type_id), &settings));
                 let f = (api.source_create)(t.as_ptr(), n.as_ptr(), data, std::ptr::null_mut());
                 if !data.is_null() {
                     (api.data_release)(data);
@@ -3114,8 +3267,9 @@ mod live {
             if !settings.is_null() {
                 (pa.apply_settings)(props, settings);
             }
-            let list = collect_props(&st.api, props, settings, &mut values);
+            let mut list = collect_props(&st.api, props, settings, &mut values);
             (pa.destroy)(props);
+            mark_vst_editor(&mut list);
             list
         };
         if !settings.is_null() {
@@ -3127,6 +3281,33 @@ mod live {
             props: list,
             settings: serde_json::Value::Object(values),
         });
+    }
+
+    /// OBS's VST filter opens its plugin's editor window through Qt, which
+    /// the helper doesn't have (Qt would abort the whole process): its
+    /// editor buttons are greyed out and it never opens one by itself.
+    const VST_EDITOR_BUTTONS: [&str; 2] = ["open_vst_settings", "close_vst_settings"];
+    const VST_AUTO_OPEN: &str = "open_when_active_vst_settings";
+
+    /// `settings` with the VST filter's "open editor when active" off.
+    fn vst_safe(type_id: Option<&str>, settings: &serde_json::Value) -> serde_json::Value {
+        let mut s = settings.clone();
+        if let serde_json::Value::Object(m) = &mut s {
+            if type_id == Some("vst_filter") || m.contains_key(VST_AUTO_OPEN) {
+                m.insert(VST_AUTO_OPEN.into(), serde_json::Value::Bool(false));
+            }
+        }
+        s
+    }
+
+    /// Grey out what would open a VST editor (see `VST_EDITOR_BUTTONS`).
+    fn mark_vst_editor(props: &mut [super::plugin_protocol::Prop]) {
+        for p in props {
+            if VST_EDITOR_BUTTONS.contains(&p.name.as_str()) || p.name == VST_AUTO_OPEN {
+                p.enabled = false;
+                p.tooltip = "VST editor windows aren't available in OBS Next yet".into();
+            }
+        }
     }
 
     /// An OBS encoder type's settings UI, laid out for `settings` (OBS's

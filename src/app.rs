@@ -265,6 +265,17 @@ pub struct ObsNextApp {
     virtual_cam: bool,
     stream_started: Option<Instant>,
     record_started: Option<Instant>,
+    /// Replay buffer running since.
+    replay_started: Option<Instant>,
+    /// Recording paused since, and time spent paused before that.
+    record_paused_at: Option<Instant>,
+    record_paused_total: Duration,
+    /// When recording began (files made since then get MP4 copies).
+    record_since: std::time::SystemTime,
+    /// Where the last replay was saved (file, or folder for OBS encoders),
+    /// and how many were saved (for remote-control events).
+    last_replay: Option<String>,
+    replays_saved: u64,
     show_safe_areas: bool,
 
     // --- Settings → Output (edited as a draft, applied on Save) ---
@@ -427,6 +438,12 @@ impl ObsNextApp {
             virtual_cam: false,
             stream_started: None,
             record_started: None,
+            replay_started: None,
+            record_paused_at: None,
+            record_paused_total: Duration::ZERO,
+            record_since: std::time::SystemTime::now(),
+            last_replay: None,
+            replays_saved: 0,
             show_safe_areas: false,
             draft_dirty: false,
             expanded_output: None,
@@ -1429,11 +1446,17 @@ impl ObsNextApp {
 
     fn toggle_recording(&mut self) {
         if self.record_started.take().is_some() {
+            self.record_paused_at = None;
+            self.record_paused_total = Duration::ZERO;
             if let Some(e) = &self.engine {
                 e.encoders().stop(SessionKind::Record);
             }
             self.stop_obs_outputs(SessionKind::Record);
-            for o in self.outputs.iter_mut().filter(|o| !o.service.is_stream()) {
+            for o in self
+                .outputs
+                .iter_mut()
+                .filter(|o| o.service.session() == SessionKind::Record)
+            {
                 o.stop();
             }
             self.notify("Recording saved");
@@ -1442,21 +1465,163 @@ impl ObsNextApp {
         self.start_encoding(SessionKind::Record);
     }
 
+    /// Recording time so far, without the paused stretches.
+    pub(super) fn record_elapsed(&self) -> Option<Duration> {
+        let started = self.record_started?;
+        let paused_now = self
+            .record_paused_at
+            .map_or(Duration::ZERO, |t| t.elapsed());
+        Some(
+            started
+                .elapsed()
+                .saturating_sub(self.record_paused_total + paused_now),
+        )
+    }
+
+    pub(super) fn is_record_paused(&self) -> bool {
+        self.record_paused_at.is_some()
+    }
+
+    /// Pause / resume recording. Built-in encoders finish the file so far
+    /// and continue in a new part (joined into one file on stop); OBS
+    /// encoders pause in place.
+    fn toggle_record_pause(&mut self) {
+        if self.record_started.is_none() {
+            return;
+        }
+        if let Some(at) = self.record_paused_at.take() {
+            self.record_paused_total += at.elapsed();
+            let builtin: Vec<Output> = self
+                .outputs
+                .iter()
+                .filter(|o| {
+                    o.enabled
+                        && o.service.session() == SessionKind::Record
+                        && o.encoder.obs_encoder().is_none()
+                })
+                .cloned()
+                .collect();
+            if !builtin.is_empty() {
+                let refs: Vec<&Output> = builtin.iter().collect();
+                let results = self
+                    .engine
+                    .as_ref()
+                    .map(|e| e.encoders().start(SessionKind::Record, &refs))
+                    .unwrap_or_default();
+                for (name, r) in results {
+                    if let Err(e) = r {
+                        self.notify(format!("{name} couldn't resume: {e}"));
+                    }
+                }
+            }
+            self.pause_obs_outputs(false);
+            self.notify("Recording resumed");
+        } else {
+            if let Some(e) = &self.engine {
+                e.encoders().pause(SessionKind::Record);
+            }
+            self.pause_obs_outputs(true);
+            self.record_paused_at = Some(Instant::now());
+            self.notify("Recording paused");
+        }
+    }
+
+    /// Joined parts and MP4 copies, once recordings are finished.
+    fn poll_recording_notes(&mut self) {
+        for n in crate::core::ffmpeg::take_recording_notes() {
+            self.notify(n);
+        }
+    }
+
+    fn toggle_replay_buffer(&mut self) {
+        if self.replay_started.take().is_some() {
+            if let Some(e) = &self.engine {
+                e.encoders().stop(SessionKind::Replay);
+            }
+            self.stop_obs_outputs(SessionKind::Replay);
+            for o in self
+                .outputs
+                .iter_mut()
+                .filter(|o| o.service.session() == SessionKind::Replay)
+            {
+                o.stop();
+            }
+            self.notify("Replay buffer stopped");
+            return;
+        }
+        self.start_encoding(SessionKind::Replay);
+    }
+
+    /// Write the replay buffer's last seconds to a file.
+    fn save_replay(&mut self) {
+        if self.replay_started.is_none() {
+            self.notify("Start the replay buffer first");
+            return;
+        }
+        let builtin = self
+            .engine
+            .as_ref()
+            .is_some_and(|e| e.encoders().is_running(SessionKind::Replay));
+        let mut asked = false;
+        if builtin {
+            let saved = self.engine.as_ref().map(|e| e.encoders().save_replay());
+            match saved {
+                Some(Ok(())) => asked = true,
+                Some(Err(err)) => self.notify(format!("Replay not saved: {err}")),
+                None => {}
+            }
+        }
+        asked |= self.save_obs_replays();
+        if asked {
+            self.notify("Saving replay…");
+        }
+    }
+
+    /// Built-in replay saves that finished.
+    fn poll_replay_saves(&mut self) {
+        let Some(e) = &self.engine else { return };
+        let saves = e.encoders().take_replay_saves();
+        for r in saves {
+            match r {
+                Ok(path) => {
+                    self.notify(format!("Replay saved: {path}"));
+                    self.last_replay = Some(path);
+                    self.replays_saved += 1;
+                }
+                Err(err) => self.notify(format!("Replay not saved: {err}")),
+            }
+        }
+    }
+
+    /// When the Stream / Record / Replay session started (None: stopped).
+    fn set_session_started(&mut self, kind: SessionKind, at: Option<Instant>) {
+        match kind {
+            SessionKind::Stream => self.stream_started = at,
+            SessionKind::Record => self.record_started = at,
+            SessionKind::Replay => self.replay_started = at,
+        }
+    }
+
     /// Spawn FFmpeg sessions for every enabled output of `kind` and report.
     fn start_encoding(&mut self, kind: SessionKind) {
-        let wants_stream = kind == SessionKind::Stream;
-        let targets: Vec<&Output> = self
+        let mut targets: Vec<&Output> = self
             .outputs
             .iter()
-            .filter(|o| o.enabled && o.service.is_stream() == wants_stream)
+            .filter(|o| o.enabled && o.service.session() == kind)
             .collect();
         if targets.is_empty() {
-            self.notify(if wants_stream {
-                "No stream outputs enabled — turn one on in Settings → Output"
-            } else {
-                "No recording output enabled — add one in Settings → Output"
+            self.notify(match kind {
+                SessionKind::Stream => {
+                    "No stream outputs enabled — turn one on in Settings → Output"
+                }
+                SessionKind::Record => "No recording output enabled — add one in Settings → Output",
+                SessionKind::Replay => "No replay buffer enabled — add one in Settings → Output",
             });
             return;
+        }
+        // One replay buffer at a time (one "Save Replay").
+        if kind == SessionKind::Replay {
+            targets.truncate(1);
         }
 
         // Outputs with OBS encoders run in the plugin host; the rest here.
@@ -1497,18 +1662,26 @@ impl ObsNextApp {
         }
 
         if ok > 0 {
-            let now = Some(Instant::now());
-            if wants_stream {
-                self.stream_started = now;
-            } else {
-                self.record_started = now;
+            self.set_session_started(kind, Some(Instant::now()));
+            if kind == SessionKind::Record {
+                self.record_since = std::time::SystemTime::now();
+                self.record_paused_at = None;
+                self.record_paused_total = Duration::ZERO;
             }
         }
+        let replay_secs = self
+            .outputs
+            .iter()
+            .find(|o| o.enabled && o.service.session() == SessionKind::Replay)
+            .map_or(0, |o| o.replay_seconds);
         let msg = match (ok, first_error) {
             (0, Some(e)) => e,
             (0, None) => "Nothing started".to_string(),
-            (n, None) if wants_stream => {
+            (n, None) if kind == SessionKind::Stream => {
                 format!("Live on {n} output{}", if n == 1 { "" } else { "s" })
+            }
+            (_, None) if kind == SessionKind::Replay => {
+                format!("Replay buffer on: keeping the last {replay_secs} s")
             }
             (_, None) => "Recording started".to_string(),
             (n, Some(e)) => format!("{n} started · {e}"),
@@ -1533,10 +1706,7 @@ impl ObsNextApp {
                 .as_ref()
                 .is_some_and(|e| e.encoders().is_running(ended.kind));
             if !still_running {
-                match ended.kind {
-                    SessionKind::Stream => self.stream_started = None,
-                    SessionKind::Record => self.record_started = None,
-                }
+                self.set_session_started(ended.kind, None);
             }
             self.notify(format!(
                 "{} stopped: {}",
@@ -1758,6 +1928,8 @@ impl eframe::App for ObsNextApp {
         self.publish_plan();
         self.handle_ended_sessions();
         self.poll_obs_outputs();
+        self.poll_replay_saves();
+        self.poll_recording_notes();
         // ~30 fps keeps meters and timers smooth.
         ctx.request_repaint_after(Duration::from_millis(33));
 

@@ -80,7 +80,7 @@ on real hardware · `[ ]` planned
       outputs that share an encoder)
 - [x] Zero-copy hardware H.264 (Media Foundation: NVENC / AMF / QuickSync),
       falling back to the CPU path
-- [~] Virtual camera (feeds OBS Studio's "OBS Virtual Camera" device)
+- [x] Virtual camera (feeds OBS Studio's "OBS Virtual Camera" device)
 
 ### 7. Audio
 - [x] Mic and desktop-audio capture, meters, faders, mute
@@ -119,16 +119,21 @@ on real hardware · `[ ]` planned
       renders an OBS transition between its start command and its end (the
       first fix, resetting it to the outgoing feed, wasn't enough — the
       feeds still held the previous run's scenes for ~30 ms)
-- [ ] While a transition runs it's also drawn by libobs's main view (because
-      of the output channel); harmless but costs a little GPU — a private
-      `obs_view` could avoid it if needed
+- [x] Transition also drawn by libobs's main view: kept on purpose. libobs
+      only mixes audio from sources on the main canvas's output channels
+      (obs-audio.c: mixes with `mix_audio`; views from `obs_view_add2` have
+      it off), so a private view would lose the stinger's sound. The extra
+      cost is one full-screen draw per frame
 - [x] Filters on scenes and groups, not just sources: right-click a scene →
       "Filters…", or Properties on a nested scene / group item. The scene
       or group is drawn offscreen, copied into a "scene feed" source in the
       plugin host that carries its OBS filters, and its filtered image is
       drawn in its place (Program, Preview, nested, transitions,
       thumbnails). Saved with the collection and imported from OBS
-- [ ] Scenes with filters: the extra frame of latency
+- [x] Scenes with filters: one frame later than the rest (~16 ms at 60 fps),
+      kept: the image goes to the plugin host, libobs filters it on its own
+      video clock and it comes back. Below what's noticeable for lip sync;
+      scenes whose filters are all off skip the trip
 - [x] Audio filters (noise suppression, gate, compressor, limiter, gain, VST)
       on mics and desktop audio, run in the plugin host: mixer channel menu
       → "Filters…". The channel's audio is streamed to an audio-only source
@@ -136,9 +141,15 @@ on real hardware · `[ ]` planned
       the audio socket. Falls back to the raw audio if nothing comes back
       for 300 ms (helper restarting, a filter failing). Saved with the
       collection and imported from OBS
-- [ ] Audio filters: measure the added latency (socket round trip plus
-      each filter's own buffering) and check VST plugins' editor windows
-      (obs-vst opens them through Qt, which the helper doesn't have)
+- [x] Audio filters' delay measured and shown in the channel's Filters
+      window ("Filters add about N ms"). libobs runs filters and the capture
+      callback inside `obs_source_output_audio`, so seconds in minus seconds
+      out per feed is exactly what the filters hold (plugin host, reported
+      every 2 s as `AudioDelay`); the socket trip is well under 1 ms
+- [x] VST filters: their editor windows need Qt (obs-vst creates a QWidget,
+      which aborts without a QApplication), so "Open/Close Plug-in
+      Interface" and "open when active" are greyed out and forced off in the
+      helper (also for imported settings). Editing a VST's own UI: not yet
 - [~] Encoders and outputs from OBS (x264, NVENC, AMF, QSV incl. HEVC/AV1;
       RTMP, SRT, WHIP, recording) next to the built-in pipeline: Settings →
       Output → Encoder → "OBS ENCODERS". Program is copied into a feed in
@@ -185,7 +196,16 @@ on real hardware · `[ ]` planned
 - [x] Per output: keyframe interval (1–20 s, both pipelines incl. the Media
       Foundation encoder's GOP), audio bitrate (64–320 kbps, both), own
       output size (OBS encoders only; libobs view scales bicubic)
-- [ ] Per-output size for the built-in pipeline (one shared GPU ring today)
+- [x] Per-output size for the built-in pipeline too (Independent encoders):
+      the GPU path keeps one canvas ring but a converter per encoded size
+      (D3D11 video processor scales while converting to NV12); the FFmpeg
+      path scales with `-vf scale` (bicubic). Shared encoders use Settings →
+      Video's size
+- [x] First ~4 s of built-in GPU recordings empty: FFmpeg probed the audio
+      input for its default 5 s (`-analyzeduration 0` means "default") while
+      the video waited, and video packets are stamped when FFmpeg reads
+      them. Audio is now probed with `-probesize 32 -analyzeduration 1`
+      (its format is given anyway)
 - [~] "RTWQ setup failed (0xC00D3E85)" from audio capture sources: the
       helper now starts Windows' real-time work queues (`RtwqStartup`) like
       OBS Studio's own `main`, so win-wasapi sources use them instead of
@@ -236,12 +256,44 @@ on real hardware · `[ ]` planned
 - [ ] Keep thumbnails between runs (save them as small images on exit)
 
 ### D. Recording and streaming
-- [ ] Replay buffer (with a hotkey to save)
-- [ ] Pause recording, split files by time or size, remux to MP4
+- [x] Replay buffer: a "Replay Buffer" output (Settings → Output → Add;
+      folder, "Keep last" 5–600 s, encoder like any output). Controls →
+      "Replay Buffer" / "Save Replay", hotkeys (start, stop, save; imported
+      from OBS incl. `ReplayBuffer.Save`), obs-websocket
+      (Start/Stop/Toggle/SaveReplayBuffer, GetReplayBufferStatus,
+      GetLastReplayBufferReplay, ReplayBufferStateChanged/Saved events).
+      Built-in encoders: FFmpeg writes keyframe-interval MPEG-TS segments
+      into a temp folder in a circle (`-f segment -segment_wrap`); saving
+      joins the newest ones (`concat:` + `-c copy`) into "Replay <date>.mkv".
+      OBS encoders: libobs's own `replay_buffer` output, saved through its
+      "save" procedure, "saved" signal reported back
+- [x] Pause recording: Controls → "Pause" / "Resume" next to Stop Recording,
+      hotkeys (imported from OBS), obs-websocket Pause/Resume/ToggleRecordPause,
+      "outputPaused", RecordStateChanged PAUSED/RESUMED; the REC timer leaves
+      paused time out. OBS encoders pause in place (`obs_output_pause`).
+      Built-in encoders finish the file so far and continue in a new part;
+      on stop the parts are joined into the first file. Joining the MKVs
+      directly (concat demuxer) lost the second part on playback; each part
+      now goes through MPEG-TS (headers in-band) and the `concat:` protocol,
+      like the replay buffer
+- [x] Split recordings: every N minutes (both pipelines; built-in: FFmpeg's
+      segment muxer, files named by the clock) or at N MB (OBS encoders:
+      ffmpeg_muxer's `split_file`). Settings: "Every [N] min" / "At [N] MB"
+      checkboxes (number fields with an "Off" text label couldn't be typed in)
+- [x] MP4 copy of each recording when it stops (Settings → Output →
+      Recording → "MP4 copy"; `-c copy -movflags +faststart`, the MKV stays);
+      split / OBS-encoder files are found by name and time in the folder
+- [x] Remux tool: Settings → Output → "Remux to MP4…" picks recordings
+      (MKV, FLV, TS, MOV) and makes MP4 copies next to them in the background
 - [ ] More formats and codecs: MKV/MP4/fragmented MP4, HEVC, AV1
 - [ ] Multiple audio tracks per output and per-source track routing
 - [ ] Auto-reconnect, bitrate adapting to the network, dropped-frame warnings
 - [ ] Stream keys stored in Windows Credential Manager instead of plain JSON
+
+- [x] Controls panel lists only outputs that are on
+- [x] Scene thumbnails: a snapshot every 3 s of the Program / Preview scene
+      (was every 0.5 s, and the cards showed the live canvas), one more as a
+      scene leaves the screen, and the new scene's first one 0.5 s after
 
 ### E. Audio
 - [~] Mixer with many channels: strips keep a minimum width (96 px) and

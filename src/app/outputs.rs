@@ -133,28 +133,103 @@ impl ObsNextApp {
             self.toggle_streaming();
         }
         ui.add_space(4.0);
-        if widgets::action_button_w(
-            ui,
-            Some(if recording { Icon::Stop } else { Icon::Record }),
-            Some(REC),
-            if recording {
-                "Stop Recording"
-            } else {
-                "Start Recording"
-            },
-            if recording {
-                Tone::Toggled
-            } else {
-                Tone::Secondary
-            },
-            40.0,
-            w,
-        )
-        .clicked()
-        {
-            self.toggle_recording();
-        }
+        // While recording: Stop and Pause / Resume side by side.
+        let paused = self.is_record_paused();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let width = if recording { (w - 4.0) / 2.0 } else { w };
+            if widgets::action_button_w(
+                ui,
+                Some(if recording { Icon::Stop } else { Icon::Record }),
+                Some(REC),
+                if recording {
+                    "Stop Recording"
+                } else {
+                    "Start Recording"
+                },
+                if recording {
+                    Tone::Toggled
+                } else {
+                    Tone::Secondary
+                },
+                40.0,
+                width,
+            )
+            .clicked()
+            {
+                self.toggle_recording();
+            }
+            if recording
+                && widgets::action_button_w(
+                    ui,
+                    Some(if paused { Icon::Record } else { Icon::Stop }),
+                    None,
+                    if paused { "Resume" } else { "Pause" },
+                    if paused {
+                        Tone::Toggled
+                    } else {
+                        Tone::Secondary
+                    },
+                    40.0,
+                    width,
+                )
+                .clicked()
+            {
+                self.toggle_record_pause();
+            }
+        });
         ui.add_space(4.0);
+        // Replay buffer (the first click sets one up if there's none).
+        let has_replay = self
+            .outputs
+            .iter()
+            .any(|o| o.enabled && o.service == crate::core::output::Service::ReplayBuffer);
+        {
+            let on = self.replay_started.is_some();
+            let gap = 4.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                let half = if on { (w - gap) / 2.0 } else { w };
+                if widgets::action_button_w(
+                    ui,
+                    Some(if on { Icon::Stop } else { Icon::Refresh }),
+                    None,
+                    if on { "Stop Replay" } else { "Replay Buffer" },
+                    if on { Tone::Toggled } else { Tone::Secondary },
+                    40.0,
+                    half,
+                )
+                .on_hover_text(if has_replay || on {
+                    "Keep the last seconds, ready to save"
+                } else {
+                    "Set up a replay buffer (Settings → Output)"
+                })
+                .clicked()
+                {
+                    if has_replay || on {
+                        self.toggle_replay_buffer();
+                    } else {
+                        self.setup_replay_buffer();
+                    }
+                }
+                if on
+                    && widgets::action_button_w(
+                        ui,
+                        Some(Icon::Check),
+                        None,
+                        "Save Replay",
+                        Tone::Primary,
+                        40.0,
+                        half,
+                    )
+                    .on_hover_text("Write the last seconds to a file")
+                    .clicked()
+                {
+                    self.save_replay();
+                }
+            });
+            ui.add_space(4.0);
+        }
         if widgets::action_button_w(
             ui,
             Some(Icon::Layout),
@@ -194,7 +269,8 @@ impl ObsNextApp {
         ui.add_space(14.0);
         ui.label(RichText::new("OUTPUTS").font(font_sb(10.5)).color(MUTED));
         ui.add_space(2.0);
-        for o in &self.outputs {
+        // Only outputs that are on (turned-off ones live in Settings → Output).
+        for o in self.outputs.iter().filter(|o| o.enabled) {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
                 let c = if o.status.is_live() {
@@ -215,5 +291,67 @@ impl ObsNextApp {
                 });
             });
         }
+    }
+
+    /// No replay buffer yet: add one (folder and encoder like the
+    /// recording's) and show it in Settings → Output.
+    pub(super) fn setup_replay_buffer(&mut self) {
+        use crate::core::output::{Output, OutputSink, Service};
+        let index = match self
+            .outputs
+            .iter()
+            .position(|o| o.service == Service::ReplayBuffer)
+        {
+            Some(i) => {
+                self.outputs[i].enabled = true;
+                i
+            }
+            None => {
+                let mut o = Output::for_service(Service::ReplayBuffer, 6000);
+                if let Some(rec) = self
+                    .outputs
+                    .iter()
+                    .find(|r| r.service == Service::Recording)
+                {
+                    o.sink = rec.sink.clone();
+                    o.encoder = rec.encoder.clone();
+                    o.encoder.active = false;
+                }
+                if !matches!(o.sink, OutputSink::File { .. }) {
+                    o.sink = OutputSink::File {
+                        path: String::new(),
+                    };
+                }
+                self.outputs.push(o);
+                self.outputs.len() - 1
+            }
+        };
+        // The Output page shows the draft: keep its unsaved edits.
+        let added = self.outputs[index].clone();
+        let shown = if self.draft_dirty {
+            match self
+                .outputs_draft
+                .iter()
+                .position(|o| o.service == Service::ReplayBuffer)
+            {
+                Some(i) => {
+                    self.outputs_draft[i].enabled = true;
+                    i
+                }
+                None => {
+                    self.outputs_draft.push(added);
+                    self.outputs_draft.len() - 1
+                }
+            }
+        } else {
+            self.outputs_draft = self.outputs.clone();
+            index
+        };
+        if let Err(e) = self.persist_settings() {
+            self.notify(format!("Couldn't write settings file: {e}"));
+        }
+        self.open_settings(SettingsPage::Output);
+        self.expanded_output = Some(shown);
+        self.notify("Replay Buffer added — pick its length here, then press Replay Buffer");
     }
 }

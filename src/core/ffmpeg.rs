@@ -69,6 +69,30 @@ fn rate_arg() -> String {
 pub enum SessionKind {
     Stream,
     Record,
+    /// Replay buffer: FFmpeg writes short segments into a temporary folder,
+    /// overwriting the oldest; saving joins the newest ones into a file.
+    Replay,
+}
+
+/// A running replay buffer's segments (see `SessionKind::Replay`).
+#[derive(Clone)]
+struct ReplayRing {
+    /// Temporary folder with the segments ("seg_000.ts"…).
+    dir: std::path::PathBuf,
+    /// Seconds to keep, and each segment's length (the keyframe interval).
+    seconds: u32,
+    segment_sec: u32,
+    /// Where saved replays go, and the output's name (for messages).
+    folder: String,
+    name: String,
+}
+
+impl ReplayRing {
+    /// Segments kept on disk: enough for `seconds`, plus the one being
+    /// written and a spare so saving never reads one being overwritten.
+    fn wrap(&self) -> u32 {
+        self.seconds.div_ceil(self.segment_sec.max(1)) + 3
+    }
 }
 
 pub type Frame = Arc<Vec<u8>>;
@@ -90,6 +114,30 @@ struct Session {
     dropped: u64,
     /// Last few lines ffmpeg wrote to stderr, for error messages.
     log: Arc<Mutex<Vec<String>>>,
+    /// Replay buffer sessions: their segments.
+    replay: Option<ReplayRing>,
+    /// Recordings: the files written (none known when splitting).
+    files: Vec<RecFile>,
+}
+
+/// A recording file a session writes.
+#[derive(Clone, Debug)]
+struct RecFile {
+    output: String,
+    path: String,
+    remux: bool,
+}
+
+/// What finishing a recording (stop) does once FFmpeg has exited.
+struct Finish {
+    /// Recording processes still writing (stopped or paused parts).
+    children: Vec<Child>,
+    /// Files in order; one output's several files (pauses) are joined.
+    files: Vec<RecFile>,
+    /// Split recordings with MP4 copies: their folders, scanned for files
+    /// made since `since`.
+    scan: Vec<String>,
+    since: std::time::SystemTime,
 }
 
 /// A session that ended by itself (crash, disconnect, bad key…).
@@ -109,6 +157,13 @@ pub struct EncodeManager {
     hw: Option<Arc<HwVideo>>,
     /// Why hardware encoding is unavailable (so we don't retry every start).
     hw_error: Option<String>,
+    /// Finished replay saves: the file, or why it failed.
+    replay_saves: Arc<Mutex<Vec<Result<String, String>>>>,
+    /// Paused recording: the parts written so far (FFmpeg finishing them).
+    paused: Vec<(Child, Vec<RecFile>)>,
+    /// Split recordings with MP4 copies (folders), and when recording began.
+    record_scan: Vec<String>,
+    record_since: Option<std::time::SystemTime>,
 }
 
 impl EncodeManager {
@@ -120,7 +175,52 @@ impl EncodeManager {
             adapter_luid: None,
             hw: None,
             hw_error: None,
+            replay_saves: Arc::new(Mutex::new(Vec::new())),
+            paused: Vec::new(),
+            record_scan: Vec::new(),
+            record_since: None,
         }
+    }
+
+    /// Pause recording: the files so far are finished (FFmpeg exits);
+    /// `start` again resumes into new parts, joined into one file on stop.
+    pub fn pause(&mut self, kind: SessionKind) {
+        for (child, files) in self.end_sessions(kind) {
+            self.paused.push((child, files));
+        }
+    }
+
+    /// Save the running replay buffer's last seconds to a file (in the
+    /// background; the result comes from `take_replay_saves`).
+    pub fn save_replay(&mut self) -> Result<(), String> {
+        let ring = self
+            .sessions
+            .iter()
+            .find_map(|s| s.replay.clone())
+            .ok_or("The replay buffer isn't running")?;
+        let results = self.replay_saves.clone();
+        std::thread::Builder::new()
+            .name("replay-save".into())
+            .spawn(move || {
+                let r = save_replay_file(&ring);
+                match &r {
+                    Ok(path) => encoder_log(&format!("{}: replay saved to {path}", ring.name)),
+                    Err(e) => encoder_log(&format!("{}: replay not saved: {e}", ring.name)),
+                }
+                if let Ok(mut v) = results.lock() {
+                    v.push(r);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Replay saves finished since the last call.
+    pub fn take_replay_saves(&self) -> Vec<Result<String, String>> {
+        self.replay_saves
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default()
     }
 
     pub fn set_adapter_luid(&mut self, luid: Option<(u32, i32)>) {
@@ -241,6 +341,19 @@ impl EncodeManager {
                     for n in &names {
                         results.push((n.clone(), Ok(())));
                     }
+                    if kind == SessionKind::Record {
+                        self.record_since
+                            .get_or_insert_with(std::time::SystemTime::now);
+                        // Split files have names FFmpeg picks: found later.
+                        for o in group.iter().filter(|o| o.remux_mp4 && o.split_minutes > 0) {
+                            if let OutputSink::File { path } = &o.sink {
+                                let folder = recordings_folder(path);
+                                if !self.record_scan.contains(&folder) {
+                                    self.record_scan.push(folder);
+                                }
+                            }
+                        }
+                    }
                     self.sessions.push(session);
                     self.audio.start();
                 }
@@ -254,25 +367,66 @@ impl EncodeManager {
         results
     }
 
-    /// Stop every session of `kind`. FFmpeg finalizes files in the background.
+    /// Stop every session of `kind`. FFmpeg finalizes files in the
+    /// background; recordings are then joined (pauses) and copied to MP4
+    /// if asked (see `take_recording_notes`).
     pub fn stop(&mut self, kind: SessionKind) {
+        let ended = self.end_sessions(kind);
+        if kind != SessionKind::Record {
+            for (mut child, _) in ended {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            return;
+        }
+        let mut finish = Finish {
+            children: Vec::new(),
+            files: Vec::new(),
+            scan: std::mem::take(&mut self.record_scan),
+            since: self
+                .record_since
+                .take()
+                .unwrap_or_else(std::time::SystemTime::now),
+        };
+        for (child, files) in std::mem::take(&mut self.paused).into_iter().chain(ended) {
+            finish.children.push(child);
+            finish.files.extend(files);
+        }
+        std::thread::Builder::new()
+            .name("recording-finish".into())
+            .spawn(move || finish_recording(finish))
+            .ok();
+    }
+
+    /// Close the sessions of `kind` (FFmpeg flushes and exits by itself);
+    /// their processes and recording files.
+    fn end_sessions(&mut self, kind: SessionKind) -> Vec<(Child, Vec<RecFile>)> {
         let (stopping, keep): (Vec<Session>, Vec<Session>) =
             self.sessions.drain(..).partition(|s| s.kind == kind);
         self.sessions = keep;
+        let mut out = Vec::new();
         for mut s in stopping {
             // Closing the frame channel ends the writer thread, which closes
             // ffmpeg's stdin → ffmpeg flushes and exits cleanly.
             s.tx = None;
             s.hw_tx = None; // encoder drains, then closes FFmpeg's input
             s.audio_stop.store(true, Ordering::SeqCst);
-            std::thread::spawn(move || {
-                let _ = s.child.wait();
-            });
+            if let Some(r) = s.replay.take() {
+                let mut child = s.child;
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                    let _ = std::fs::remove_dir_all(&r.dir);
+                });
+                continue;
+            }
+            out.push((s.child, s.files));
         }
         if self.sessions.is_empty() {
             self.audio.stop();
             self.last_frame = None;
         }
+        out
     }
 
     /// Newest program frame from the GPU.
@@ -300,6 +454,9 @@ impl EncodeManager {
                 ));
                 let s = self.sessions.remove(i);
                 s.audio_stop.store(true, Ordering::SeqCst);
+                if let Some(r) = &s.replay {
+                    let _ = std::fs::remove_dir_all(&r.dir);
+                }
                 if self.sessions.is_empty() {
                     self.audio.stop();
                 }
@@ -443,6 +600,15 @@ pub fn recording_file(output: &str, folder: &str) -> Result<String, String> {
         .to_string())
 }
 
+/// The folder recordings and replays go to (`folder`, or Videos).
+pub fn recordings_folder(folder: &str) -> String {
+    if folder.trim().is_empty() {
+        default_recordings_dir().display().to_string()
+    } else {
+        folder.trim().to_string()
+    }
+}
+
 fn default_recordings_dir() -> std::path::PathBuf {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -486,6 +652,14 @@ fn spawn_session(
         .iter()
         .map(|o| destination(o))
         .collect::<Result<Vec<_>, _>>()?;
+    // An independent output's own size (shared encoders use Settings →
+    // Video's); `None` when it's the same anyway.
+    let own_size = lead
+        .encoder
+        .scale
+        .filter(|_| lead.encoder.mode == EncoderMode::Independent)
+        .map(|(w, h)| (w.clamp(16, 8192) & !1, h.clamp(16, 8192) & !1))
+        .filter(|&s| s != super::video::output());
 
     // Audio arrives over loopback TCP: we listen, FFmpeg connects as a client.
     let listener =
@@ -555,12 +729,16 @@ fn spawn_session(
         ]);
     }
     args.extend([
-        // Audio: the mixer's 48 kHz stereo float stream (format given, so
-        // nothing to probe).
+        // Audio: the mixer's 48 kHz stereo float stream. The format is
+        // given, so it's barely probed: FFmpeg's default (0 here means the
+        // default too) reads ~4 s of it in real time first, and the video
+        // waiting meanwhile lost the start of recordings.
         "-thread_queue_size".into(),
         "1024".into(),
+        "-probesize".into(),
+        "32".into(),
         "-analyzeduration".into(),
-        "0".into(),
+        "1".into(),
         "-f".into(),
         "f32le".into(),
         "-ar".into(),
@@ -577,6 +755,10 @@ fn spawn_session(
     if hw.is_some() {
         args.extend(["-c:v".to_string(), "copy".into()]);
     } else {
+        // Own output size: FFmpeg scales the NV12 frames (CPU).
+        if let Some((w, h)) = own_size {
+            args.extend(["-vf".to_string(), format!("scale={w}:{h}:flags=bicubic")]);
+        }
         args.extend(video_args(
             &lead.encoder.codec,
             lead.encoder.bitrate,
@@ -609,7 +791,62 @@ fn spawn_session(
         args.push("-shortest".into());
     }
 
-    if dests.len() == 1 {
+    let replay = if kind == SessionKind::Replay {
+        Some(replay_ring(lead)?)
+    } else {
+        None
+    };
+    // Recording split by time: FFmpeg starts a new file every N minutes (at
+    // a keyframe), named by the clock.
+    let split = (kind == SessionKind::Record && dests.len() == 1 && lead.split_minutes > 0)
+        .then(|| match &lead.sink {
+            OutputSink::File { path } => Some(recordings_folder(path)),
+            _ => None,
+        })
+        .flatten();
+    let mut files = Vec::new();
+    if kind == SessionKind::Record && split.is_none() {
+        for (o, (muxer, target)) in group.iter().zip(&dests) {
+            if *muxer == "matroska" {
+                files.push(RecFile {
+                    output: o.name.clone(),
+                    path: target.clone(),
+                    remux: o.remux_mp4,
+                });
+            }
+        }
+    }
+    if let Some(folder) = &split {
+        args.extend([
+            "-f".to_string(),
+            "segment".into(),
+            "-segment_format".into(),
+            "matroska".into(),
+            "-segment_time".into(),
+            (lead.split_minutes.clamp(1, 24 * 60) * 60).to_string(),
+            "-reset_timestamps".into(),
+            "1".into(),
+            "-strftime".into(),
+            "1".into(),
+            std::path::Path::new(folder)
+                .join("OBS-Next %Y-%m-%d %H-%M-%S.mkv")
+                .display()
+                .to_string(),
+        ]);
+    } else if let Some(r) = &replay {
+        // Short MPEG-TS segments, cut at keyframes, reused in a circle.
+        args.extend([
+            "-f".to_string(),
+            "segment".into(),
+            "-segment_format".into(),
+            "mpegts".into(),
+            "-segment_time".into(),
+            r.segment_sec.to_string(),
+            "-segment_wrap".into(),
+            r.wrap().to_string(),
+            r.dir.join("seg_%03d.ts").display().to_string(),
+        ]);
+    } else if dests.len() == 1 {
         let (muxer, target) = &dests[0];
         args.extend(["-f".to_string(), muxer.to_string(), target.clone()]);
     } else {
@@ -723,13 +960,12 @@ fn spawn_session(
     let (tx, hw_tx) = match hw {
         Some(hw) => {
             // Zero-copy: the hardware encoder writes H.264 straight into FFmpeg.
-            match mf_encoder::spawn_session(
-                hw,
-                lead.encoder.bitrate,
-                lead.encoder.keyint_sec,
-                Box::new(stdin),
-                Box::new(start_clock),
-            ) {
+            let params = mf_encoder::SessionParams {
+                size: own_size.unwrap_or_else(|| hw.output_size()),
+                bitrate_kbps: lead.encoder.bitrate,
+                keyint_sec: lead.encoder.keyint_sec,
+            };
+            match mf_encoder::spawn_session(hw, params, Box::new(stdin), Box::new(start_clock)) {
                 Ok(slots) => (None, Some(slots)),
                 Err(e) => {
                     let _ = child.kill();
@@ -781,7 +1017,331 @@ fn spawn_session(
         sent: 0,
         dropped: 0,
         log,
+        replay,
+        files,
     })
+}
+
+/// Finished recording notes (joined parts, MP4 copies, failures) for the
+/// app to show.
+fn recording_notes() -> &'static Mutex<Vec<String>> {
+    static NOTES: std::sync::OnceLock<Mutex<Vec<String>>> = std::sync::OnceLock::new();
+    NOTES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Notes since the last call (see `recording_notes`).
+pub fn take_recording_notes() -> Vec<String> {
+    recording_notes()
+        .lock()
+        .map(|mut v| std::mem::take(&mut *v))
+        .unwrap_or_default()
+}
+
+fn note(line: String) {
+    encoder_log(&line);
+    if let Ok(mut v) = recording_notes().lock() {
+        v.push(line);
+    }
+}
+
+/// After stop: wait for FFmpeg, join each output's paused parts into its
+/// first file, then make MP4 copies where asked.
+fn finish_recording(mut f: Finish) {
+    for c in &mut f.children {
+        let _ = c.wait();
+    }
+    let mut finals: Vec<RecFile> = Vec::new();
+    let mut outputs: Vec<String> = Vec::new();
+    for file in &f.files {
+        if !outputs.contains(&file.output) {
+            outputs.push(file.output.clone());
+        }
+    }
+    for name in outputs {
+        let parts: Vec<RecFile> = f
+            .files
+            .iter()
+            .filter(|p| p.output == name && std::path::Path::new(&p.path).exists())
+            .cloned()
+            .collect();
+        let Some(first) = parts.first().cloned() else {
+            continue;
+        };
+        if parts.len() > 1 {
+            // Sizes in the log: the joined file should be about their sum.
+            let size = |p: &str| std::fs::metadata(p).map_or(0, |m| m.len()) / 1024;
+            encoder_log(&format!(
+                "{name}: joining parts of {} KB",
+                parts
+                    .iter()
+                    .map(|p| size(&p.path).to_string())
+                    .collect::<Vec<_>>()
+                    .join(" + ")
+            ));
+            let joined = join_parts(&parts);
+            encoder_log(&format!("{name}: joined file {} KB", size(&first.path)));
+            match joined {
+                Ok(()) => note(format!(
+                    "{name}: {} parts joined into {}",
+                    parts.len(),
+                    first.path
+                )),
+                Err(e) => note(format!("{name}: parts kept separate ({e})")),
+            }
+        }
+        finals.push(first);
+    }
+    for file in finals.iter().filter(|f| f.remux) {
+        match remux_to_mp4(&file.path) {
+            Ok(mp4) => note(format!("MP4 copy saved: {mp4}")),
+            Err(e) => note(format!("No MP4 copy of {}: {e}", file.path)),
+        }
+    }
+    for folder in &f.scan {
+        remux_new_recordings(folder, f.since);
+    }
+}
+
+/// Join recording parts (in order) into the first part's file name.
+///
+/// Each part is a separate encode (its own H.264 headers and timestamps),
+/// so they go through MPEG-TS first: headers travel with the video there
+/// and FFmpeg evens out the timestamp jump between parts, the same way the
+/// replay buffer's segments are joined. (Joining the MKV files directly
+/// left the second part unplayable.)
+fn join_parts(parts: &[RecFile]) -> Result<(), String> {
+    let first = std::path::PathBuf::from(&parts[0].path);
+    let joined = first.with_extension("joined.mkv");
+    let mut ts_files = Vec::new();
+    let result = (|| {
+        for (i, p) in parts.iter().enumerate() {
+            let ts = first
+                .with_extension(format!("part{i}.ts"))
+                .display()
+                .to_string();
+            ts_files.push(ts.clone());
+            run_ffmpeg(&[
+                "-i", &p.path, "-map", "0", "-c", "copy", "-f", "mpegts", "-y", &ts,
+            ])?;
+        }
+        run_ffmpeg(&[
+            "-i",
+            &format!("concat:{}", ts_files.join("|")),
+            "-map",
+            "0",
+            "-c",
+            "copy",
+            "-y",
+            &joined.display().to_string(),
+        ])
+    })();
+    for ts in &ts_files {
+        let _ = std::fs::remove_file(ts);
+    }
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&joined);
+        return Err(e);
+    }
+    for p in parts {
+        let _ = std::fs::remove_file(&p.path);
+    }
+    std::fs::rename(&joined, &first).map_err(|e| e.to_string())
+}
+
+/// An MP4 copy next to a recording (the MKV stays).
+pub fn remux_to_mp4(path: &str) -> Result<String, String> {
+    let mp4 = std::path::Path::new(path).with_extension("mp4");
+    if mp4.exists() {
+        return Err(format!("{} already exists", mp4.display()));
+    }
+    let out = mp4.display().to_string();
+    run_ffmpeg(&[
+        "-i",
+        path,
+        "-map",
+        "0",
+        "-c",
+        "copy",
+        "-movflags",
+        "+faststart",
+        &out,
+    ])?;
+    Ok(out)
+}
+
+/// Remux tool: MP4 copies of the chosen files, one after another in the
+/// background (results come as recording notes).
+pub fn remux_files(paths: Vec<String>) {
+    std::thread::Builder::new()
+        .name("remux".into())
+        .spawn(move || {
+            for path in paths {
+                match remux_to_mp4(&path) {
+                    Ok(mp4) => note(format!("MP4 copy saved: {mp4}")),
+                    Err(e) => note(format!("No MP4 copy of {path}: {e}")),
+                }
+            }
+        })
+        .ok();
+}
+
+/// MP4 copies of the recordings OBS Next made in `folder` since `since`
+/// (split recordings, OBS encoders' files).
+pub fn remux_new_recordings(folder: &str, since: std::time::SystemTime) {
+    let early = since - Duration::from_secs(5);
+    let mut found: Vec<(std::time::SystemTime, String)> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("OBS-Next ")
+                && name.ends_with(".mkv")
+                && !name.ends_with(".joined.mkv")
+        })
+        .filter_map(|e| {
+            let t = e.metadata().ok()?.modified().ok()?;
+            (t >= early).then(|| (t, e.path().display().to_string()))
+        })
+        .collect();
+    found.sort();
+    for (_, path) in found {
+        match remux_to_mp4(&path) {
+            Ok(mp4) => note(format!("MP4 copy saved: {mp4}")),
+            Err(e) => note(format!("No MP4 copy of {path}: {e}")),
+        }
+    }
+}
+
+/// Run FFmpeg quietly to the end; the last error line if it fails.
+fn run_ffmpeg(args: &[&str]) -> Result<(), String> {
+    let mut cmd = Command::new(ffmpeg_path());
+    cmd.args(["-hide_banner", "-loglevel", "error"])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let result = cmd
+        .output()
+        .map_err(|e| format!("couldn't start FFmpeg: {e}"))?;
+    if result.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&result.stderr)
+            .lines()
+            .last()
+            .unwrap_or("FFmpeg failed")
+            .trim()
+            .to_string())
+    }
+}
+
+/// A fresh temporary folder for a replay buffer's segments.
+fn replay_ring(o: &Output) -> Result<ReplayRing, String> {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let OutputSink::File { path } = &o.sink else {
+        return Err(format!("{}: the replay buffer needs a folder", o.name));
+    };
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    // First use: segments left behind by an earlier run (crash, kill).
+    if n == 0 {
+        let mine = format!("obs-next-replay-{pid}-");
+        for e in std::fs::read_dir(std::env::temp_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("obs-next-replay-") && !name.starts_with(&mine) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("obs-next-replay-{pid}-{n}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", o.name))?;
+    Ok(ReplayRing {
+        dir,
+        seconds: o.replay_seconds.clamp(5, 600),
+        segment_sec: o.encoder.keyint_sec.clamp(1, 20),
+        folder: path.clone(),
+        name: o.name.clone(),
+    })
+}
+
+/// Join the newest segments covering `seconds` into "Replay <date>.mkv".
+fn save_replay_file(r: &ReplayRing) -> Result<String, String> {
+    let mut segs: Vec<(std::time::SystemTime, std::path::PathBuf)> = std::fs::read_dir(&r.dir)
+        .map_err(|e| e.to_string())?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "ts"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    segs.sort();
+    // The newest is still being written (it's fine to read what's there).
+    let keep = (r.seconds.div_ceil(r.segment_sec.max(1)) + 1) as usize;
+    let segs: Vec<String> = segs
+        .iter()
+        .skip(segs.len().saturating_sub(keep))
+        .map(|(_, p)| p.display().to_string())
+        .collect();
+    if segs.is_empty() {
+        return Err("nothing recorded yet".into());
+    }
+    let dir = if r.folder.trim().is_empty() {
+        default_recordings_dir()
+    } else {
+        std::path::PathBuf::from(r.folder.trim())
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let out = dir
+        .join(format!("Replay {}.mkv", timestamp()))
+        .display()
+        .to_string();
+    let mut cmd = Command::new(ffmpeg_path());
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        &format!("concat:{}", segs.join("|")),
+        "-map",
+        "0",
+        "-c",
+        "copy",
+        "-y",
+        &out,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let result = cmd
+        .output()
+        .map_err(|e| format!("couldn't start FFmpeg: {e}"))?;
+    if result.status.success() {
+        Ok(out)
+    } else {
+        let err = String::from_utf8_lossy(&result.stderr);
+        Err(err
+            .lines()
+            .last()
+            .unwrap_or("FFmpeg failed")
+            .trim()
+            .to_string())
+    }
 }
 
 /// Escape characters that are special inside a tee target.

@@ -199,6 +199,15 @@ pub enum HostCmd {
     OutputStop {
         id: u64,
     },
+    /// Pause or resume a recording.
+    OutputPause {
+        id: u64,
+        paused: bool,
+    },
+    /// Replay buffer output: write its buffer to a file (`OutputState::Saved`).
+    OutputSave {
+        id: u64,
+    },
 }
 
 /// An output run by libobs in the plugin host.
@@ -232,9 +241,22 @@ pub enum OutputTarget {
         url: String,
         token: String,
     },
-    /// A recording (format from the extension, e.g. `.mkv`).
+    /// A recording (format from the extension, e.g. `.mkv`). With
+    /// `split_sec` / `split_mb` (0 = off) libobs starts new files in
+    /// `directory` as it goes.
     File {
         path: String,
+        #[serde(default)]
+        split_sec: u32,
+        #[serde(default)]
+        split_mb: u32,
+        #[serde(default)]
+        directory: String,
+    },
+    /// Replay buffer: keeps `seconds` in memory; saves go to `directory`.
+    Replay {
+        directory: String,
+        seconds: u32,
     },
 }
 
@@ -247,6 +269,8 @@ pub enum OutputState {
     Stopped {
         error: Option<String>,
     },
+    /// A replay buffer wrote a file (still running).
+    Saved,
 }
 
 /// Input for an interactive source. Coordinates are in the source's own
@@ -345,6 +369,12 @@ pub enum HostEvent {
         /// The `run` of the `TransitionStart` this answers.
         #[serde(default)]
         run: u64,
+    },
+    /// How long a mixer channel's filters hold its audio (audio feed `id`),
+    /// measured in the plugin host; sent every 2 s.
+    AudioDelay {
+        id: u64,
+        ms: f32,
     },
     /// An OBS encoder's settings UI + values (defaults filled in).
     EncoderProperties {

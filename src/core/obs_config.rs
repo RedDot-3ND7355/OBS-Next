@@ -296,9 +296,16 @@ pub fn read_profile(entry: &ProfileEntry) -> ProfileSettings {
         let mut keys: Vec<&String> = section.keys().collect();
         keys.sort();
         for key in keys {
-            let bindings = parse_bindings(&section[key]);
+            let bindings = parse_bindings(&section[key], "bindings");
             if !bindings.is_empty() {
                 p.hotkeys.push((key.clone(), bindings));
+            }
+            // The replay buffer's "Save" hotkey is stored under its output.
+            if key == "ReplayBuffer" {
+                let save = parse_bindings(&section[key], "ReplayBuffer.Save");
+                if !save.is_empty() {
+                    p.hotkeys.push(("ReplayBuffer.Save".into(), save));
+                }
             }
         }
     }
@@ -329,14 +336,15 @@ pub fn read_profile(entry: &ProfileEntry) -> ProfileSettings {
     p
 }
 
-/// Bindings from a `[Hotkeys]` value: `{"bindings": [...]}` as JSON, which
-/// OBS may store with escaped newlines and quotes.
-fn parse_bindings(raw: &str) -> Vec<serde_json::Value> {
+/// Bindings from a `[Hotkeys]` value: `{"<field>": [...]}` as JSON (field
+/// "bindings" for frontend actions), which OBS may store with escaped
+/// newlines and quotes.
+fn parse_bindings(raw: &str, field: &str) -> Vec<serde_json::Value> {
     let parse = |t: &str| serde_json::from_str::<serde_json::Value>(t).ok();
     let value = parse(raw).or_else(|| parse(&raw.replace("\\n", "\n").replace("\\\"", "\"")));
     value
         .as_ref()
-        .and_then(|v| v.get("bindings"))
+        .and_then(|v| v.get(field))
         .and_then(|b| b.as_array())
         .cloned()
         .unwrap_or_default()

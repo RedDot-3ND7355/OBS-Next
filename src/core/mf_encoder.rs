@@ -89,12 +89,97 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 struct VideoInner {
+    vdev: ID3D11VideoDevice,
     vctx: ID3D11VideoContext,
+    /// One converter per encoded size (outputs can have their own size).
+    scalers: std::collections::HashMap<(u32, u32), Scaler>,
+    ring: Vec<ID3D11Texture2D>,
+    /// Ring (canvas) size and frame rate, for new scalers.
+    in_size: (u32, u32),
+    rate: DXGI_RATIONAL,
+    _ctx: ID3D11DeviceContext,
+}
+
+/// Canvas (RGBA) → NV12 at one output size, with views of the ring.
+struct Scaler {
     venum: ID3D11VideoProcessorEnumerator,
     vp: ID3D11VideoProcessor,
     ring_views: Vec<ID3D11VideoProcessorInputView>,
-    _ring: Vec<ID3D11Texture2D>,
-    _ctx: ID3D11DeviceContext,
+}
+
+impl VideoInner {
+    /// The converter for `size`, made on first use.
+    fn scaler(&mut self, size: (u32, u32)) -> Res<&Scaler> {
+        if !self.scalers.contains_key(&size) {
+            let s = unsafe { self.make_scaler(size)? };
+            self.scalers.insert(size, s);
+        }
+        self.scalers
+            .get(&size)
+            .ok_or_else(|| "no scaler".to_string())
+    }
+
+    unsafe fn make_scaler(&self, (width, height): (u32, u32)) -> Res<Scaler> {
+        let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: self.rate,
+            InputWidth: self.in_size.0,
+            InputHeight: self.in_size.1,
+            OutputFrameRate: self.rate,
+            OutputWidth: width,
+            OutputHeight: height,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+        };
+        let venum = self
+            .vdev
+            .CreateVideoProcessorEnumerator(&content)
+            .map_err(e)?;
+        let vp = self.vdev.CreateVideoProcessor(&venum, 0).map_err(e)?;
+        // sRGB full-range RGB in → BT.709 limited-range YCbCr out.
+        if let Ok(vctx1) = self.vctx.cast::<ID3D11VideoContext1>() {
+            vctx1.VideoProcessorSetStreamColorSpace1(
+                &vp,
+                0,
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            );
+            vctx1.VideoProcessorSetOutputColorSpace1(
+                &vp,
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+            );
+        }
+        let ivd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: 0,
+                },
+            },
+        };
+        let mut ring_views = Vec::new();
+        for tex in &self.ring {
+            let mut view = None;
+            self.vdev
+                .CreateVideoProcessorInputView(tex, &venum, &ivd, Some(&mut view))
+                .map_err(e)?;
+            ring_views.push(view.ok_or("no input view")?);
+        }
+        Ok(Scaler {
+            venum,
+            vp,
+            ring_views,
+        })
+    }
+}
+
+/// What a hardware session encodes.
+#[derive(Clone, Copy, Debug)]
+pub struct SessionParams {
+    /// Encoded size (even numbers).
+    pub size: (u32, u32),
+    pub bitrate_kbps: u32,
+    pub keyint_sec: u32,
 }
 
 /// Shared D3D11 device, video processor and canvas ring for all hardware
@@ -170,30 +255,6 @@ impl HwVideo {
                 Numerator: fps_num,
                 Denominator: fps_den,
             };
-            let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
-                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                InputFrameRate: rate,
-                InputWidth: in_w,
-                InputHeight: in_h,
-                OutputFrameRate: rate,
-                OutputWidth: width,
-                OutputHeight: height,
-                Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
-            };
-            let venum = vdev.CreateVideoProcessorEnumerator(&content).map_err(e)?;
-            let vp = vdev.CreateVideoProcessor(&venum, 0).map_err(e)?;
-            // sRGB full-range RGB in → BT.709 limited-range YCbCr out.
-            if let Ok(vctx1) = vctx.cast::<ID3D11VideoContext1>() {
-                vctx1.VideoProcessorSetStreamColorSpace1(
-                    &vp,
-                    0,
-                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-                );
-                vctx1.VideoProcessorSetOutputColorSpace1(
-                    &vp,
-                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-                );
-            }
 
             // Canvas ring, shared with the compositor.
             let desc = D3D11_TEXTURE2D_DESC {
@@ -213,7 +274,6 @@ impl HwVideo {
                     as u32,
             };
             let mut ring = Vec::new();
-            let mut ring_views = Vec::new();
             let mut handles = Vec::new();
             for _ in 0..RING_SLOTS {
                 let mut tex = None;
@@ -226,34 +286,24 @@ impl HwVideo {
                     .CreateSharedHandle(None, 0x8000_0001, win62::core::PCWSTR::null())
                     .map_err(e)?;
                 handles.push(handle.0 as isize);
-
-                let ivd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                    FourCC: 0,
-                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                        Texture2D: D3D11_TEX2D_VPIV {
-                            MipSlice: 0,
-                            ArraySlice: 0,
-                        },
-                    },
-                };
-                let mut view = None;
-                vdev.CreateVideoProcessorInputView(&tex, &venum, &ivd, Some(&mut view))
-                    .map_err(e)?;
-                ring_views.push(view.ok_or("no input view")?);
                 ring.push(tex);
             }
 
+            let mut inner = VideoInner {
+                vdev,
+                vctx,
+                scalers: std::collections::HashMap::new(),
+                ring,
+                in_size: (in_w, in_h),
+                rate,
+                _ctx: ctx,
+            };
+            // The usual size now, so a GPU that can't convert fails early.
+            inner.scaler((width, height))?;
+
             Ok(Self {
                 device,
-                inner: Mutex::new(VideoInner {
-                    vctx,
-                    venum,
-                    vp,
-                    ring_views,
-                    _ring: ring,
-                    _ctx: ctx,
-                }),
+                inner: Mutex::new(inner),
                 ring: Arc::new(SharedTextures {
                     generation: GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                     width: in_w,
@@ -268,11 +318,19 @@ impl HwVideo {
         }
     }
 
-    fn nv12_texture(&self) -> Res<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)> {
+    /// Settings → Video's output size (sessions may use another).
+    pub fn output_size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn nv12_texture(
+        &self,
+        (width, height): (u32, u32),
+    ) -> Res<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)> {
         unsafe {
             let desc = D3D11_TEXTURE2D_DESC {
-                Width: self.width,
-                Height: self.height,
+                Width: width,
+                Height: height,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_NV12,
@@ -291,8 +349,9 @@ impl HwVideo {
                 .map_err(e)?;
             let tex: ID3D11Texture2D = tex.ok_or("CreateTexture2D returned nothing")?;
 
-            let inner = lock(&self.inner);
-            let vdev: ID3D11VideoDevice = self.device.cast().map_err(e)?;
+            let mut inner = lock(&self.inner);
+            let vdev = inner.vdev.clone();
+            let venum = inner.scaler((width, height))?.venum.clone();
             let ovd = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
@@ -300,16 +359,25 @@ impl HwVideo {
                 },
             };
             let mut view = None;
-            vdev.CreateVideoProcessorOutputView(&tex, &inner.venum, &ovd, Some(&mut view))
+            vdev.CreateVideoProcessorOutputView(&tex, &venum, &ovd, Some(&mut view))
                 .map_err(e)?;
             Ok((tex, view.ok_or("no output view")?))
         }
     }
 
-    /// GPU colour conversion: ring slot (RGBA) → NV12 texture.
-    fn convert(&self, slot: usize, out: &ID3D11VideoProcessorOutputView) -> Res<()> {
-        let inner = lock(&self.inner);
-        let input = inner.ring_views.get(slot).ok_or("bad ring slot")?.clone();
+    /// GPU colour conversion: ring slot (RGBA) → NV12 texture of `size`.
+    fn convert(
+        &self,
+        slot: usize,
+        out: &ID3D11VideoProcessorOutputView,
+        size: (u32, u32),
+    ) -> Res<()> {
+        let mut inner = lock(&self.inner);
+        let (vp, input) = {
+            let sc = inner.scaler(size)?;
+            let input = sc.ring_views.get(slot).ok_or("bad ring slot")?.clone();
+            (sc.vp.clone(), input)
+        };
         let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
             OutputIndex: 0,
@@ -323,7 +391,7 @@ impl HwVideo {
             pInputSurfaceRight: ManuallyDrop::new(None),
             ppFutureSurfacesRight: std::ptr::null_mut(),
         }];
-        let result = unsafe { inner.vctx.VideoProcessorBlt(&inner.vp, out, 0, &streams) };
+        let result = unsafe { inner.vctx.VideoProcessorBlt(&vp, out, 0, &streams) };
         unsafe {
             ManuallyDrop::drop(&mut streams[0].pInputSurface);
             ManuallyDrop::drop(&mut streams[0].pInputSurfaceRight);
@@ -340,8 +408,7 @@ impl HwVideo {
 /// encoder is configured (or with the reason it couldn't be).
 pub fn spawn_session(
     hw: Arc<HwVideo>,
-    bitrate_kbps: u32,
-    keyint_sec: u32,
+    params: SessionParams,
     out: Box<dyn Write + Send>,
     on_first_input: Box<dyn FnOnce() + Send>,
 ) -> Res<SyncSender<usize>> {
@@ -350,15 +417,7 @@ pub fn spawn_session(
     std::thread::Builder::new()
         .name("mf-encoder".into())
         .spawn(move || {
-            if let Err(err) = run_session(
-                hw,
-                bitrate_kbps,
-                keyint_sec,
-                out,
-                on_first_input,
-                rx,
-                &ready_tx,
-            ) {
+            if let Err(err) = run_session(hw, params, out, on_first_input, rx, &ready_tx) {
                 // Setup errors are reported through `ready_tx`; runtime errors here.
                 let _ = ready_tx.try_send(Err(err.clone()));
                 eprintln!("hardware encoder stopped: {err}");
@@ -403,7 +462,7 @@ fn media_type(subtype: &GUID, w: u32, h: u32, fps: (u32, u32)) -> Res<IMFMediaTy
 }
 
 /// Activate the first hardware H.264 encoder that accepts our D3D11 device.
-fn create_encoder(hw: &HwVideo, bitrate_kbps: u32, keyint_sec: u32) -> Res<IMFTransform> {
+fn create_encoder(hw: &HwVideo, params: SessionParams) -> Res<IMFTransform> {
     unsafe {
         let input = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
@@ -439,7 +498,7 @@ fn create_encoder(hw: &HwVideo, bitrate_kbps: u32, keyint_sec: u32) -> Res<IMFTr
 
         let mut last_err = String::new();
         for act in activates {
-            match configure(&act, hw, bitrate_kbps, keyint_sec) {
+            match configure(&act, hw, params) {
                 Ok(t) => return Ok(t),
                 Err(err) => last_err = err,
             }
@@ -448,12 +507,12 @@ fn create_encoder(hw: &HwVideo, bitrate_kbps: u32, keyint_sec: u32) -> Res<IMFTr
     }
 }
 
-unsafe fn configure(
-    act: &IMFActivate,
-    hw: &HwVideo,
-    bitrate_kbps: u32,
-    keyint_sec: u32,
-) -> Res<IMFTransform> {
+unsafe fn configure(act: &IMFActivate, hw: &HwVideo, params: SessionParams) -> Res<IMFTransform> {
+    let SessionParams {
+        size: (width, height),
+        bitrate_kbps,
+        keyint_sec,
+    } = params;
     let t: IMFTransform = act.ActivateObject().map_err(e)?;
     // Hardware MFTs are asynchronous and must be unlocked explicitly.
     let attrs = t.GetAttributes().map_err(e)?;
@@ -469,7 +528,7 @@ unsafe fn configure(
 
     // Encoders want the output type first.
     let rate = (hw.fps_num, hw.fps_den);
-    let out_type = media_type(&MFVideoFormat_H264, hw.width, hw.height, rate)?;
+    let out_type = media_type(&MFVideoFormat_H264, width, height, rate)?;
     out_type
         .SetUINT32(&MF_MT_AVG_BITRATE, bitrate_kbps * 1000)
         .map_err(e)?;
@@ -477,7 +536,7 @@ unsafe fn configure(
         .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)
         .map_err(e)?;
     t.SetOutputType(0, &out_type, 0).map_err(e)?;
-    let in_type = media_type(&MFVideoFormat_NV12, hw.width, hw.height, rate)?;
+    let in_type = media_type(&MFVideoFormat_NV12, width, height, rate)?;
     t.SetInputType(0, &in_type, 0).map_err(e)?;
 
     if let Ok(api) = t.cast::<ICodecAPI>() {
@@ -526,8 +585,7 @@ fn starts_with_sps(data: &[u8]) -> bool {
 
 fn run_session(
     hw: Arc<HwVideo>,
-    bitrate_kbps: u32,
-    keyint_sec: u32,
+    params: SessionParams,
     mut out: Box<dyn Write + Send>,
     on_first_input: Box<dyn FnOnce() + Send>,
     rx: Receiver<usize>,
@@ -540,9 +598,9 @@ fn run_session(
 
     // Setup: encoder + NV12 pool.
     let setup = (|| -> Res<_> {
-        let t = create_encoder(&hw, bitrate_kbps, keyint_sec)?;
+        let t = create_encoder(&hw, params)?;
         let pool = (0..NV12_POOL)
-            .map(|_| hw.nv12_texture())
+            .map(|_| hw.nv12_texture(params.size))
             .collect::<Res<Vec<_>>>()?;
         let events: IMFMediaEventGenerator = t.cast().map_err(e)?;
         Ok((t, pool, events))
@@ -581,7 +639,7 @@ fn run_session(
                     Ok(slot) => {
                         let (tex, view) = &pool[next_tex];
                         next_tex = (next_tex + 1) % pool.len();
-                        hw.convert(slot, view)?;
+                        hw.convert(slot, view, params.size)?;
                         unsafe {
                             let buffer =
                                 MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, tex, 0, false)

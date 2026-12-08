@@ -119,6 +119,8 @@ struct Runtime {
     output_events: Vec<(u64, OutputState)>,
     /// Last `EncoderProperties` report: (encoder id, sheet).
     encoder_sheet: Option<(String, Sheet)>,
+    /// Audio feeds' filter delay in ms (`AudioDelay`).
+    audio_delays: HashMap<u64, f32>,
     crashes: u32,
     epoch: u64,
 }
@@ -155,6 +157,7 @@ fn rt() -> &'static Mutex<Runtime> {
             outputs: Vec::new(),
             output_events: Vec::new(),
             encoder_sheet: None,
+            audio_delays: HashMap::new(),
             crashes: 0,
             epoch: 0,
         })
@@ -274,6 +277,24 @@ pub fn stop_output(id: u64) {
 }
 
 /// Output state changes since the last call.
+/// Pause or resume a recording output.
+pub fn pause_output(id: u64, paused: bool) {
+    if let Ok(mut rt) = rt().lock() {
+        if rt.outputs.contains(&id) {
+            send(&mut rt, &HostCmd::OutputPause { id, paused });
+        }
+    }
+}
+
+/// Replay buffer output: save what it holds (`OutputState::Saved` follows).
+pub fn save_output(id: u64) {
+    if let Ok(mut rt) = rt().lock() {
+        if rt.outputs.contains(&id) {
+            send(&mut rt, &HostCmd::OutputSave { id });
+        }
+    }
+}
+
 pub fn take_output_events() -> Vec<(u64, OutputState)> {
     rt().lock()
         .map(|mut rt| std::mem::take(&mut rt.output_events))
@@ -675,6 +696,12 @@ pub fn request_encoder_properties(encoder: &str, settings: serde_json::Value) ->
     };
     send(&mut rt, &cmd);
     true
+}
+
+/// How long the filters of the audio feed `id` hold its audio, in ms
+/// (measured in the plugin host).
+pub fn audio_delay(id: u64) -> Option<f32> {
+    rt().lock().ok()?.audio_delays.get(&id).copied()
 }
 
 /// The newest settings UI received for the OBS encoder `encoder`.
@@ -1102,6 +1129,9 @@ fn handle_event(rt: &mut Runtime, event: HostEvent, process: isize) {
             if e.feed.is_none() {
                 e.error = Some("couldn't share the scene's GPU texture".into());
             }
+        }
+        HostEvent::AudioDelay { id, ms } => {
+            rt.audio_delays.insert(id, ms);
         }
         HostEvent::EncoderProperties {
             encoder,

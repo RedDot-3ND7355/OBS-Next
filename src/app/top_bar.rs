@@ -104,15 +104,24 @@ impl ObsNextApp {
         )
         .on_hover_text("Stream uptime");
 
-        if let Some(t) = self.record_started {
+        if let Some(t) = self.record_elapsed() {
             ui.add_space(10.0);
+            let paused = self.is_record_paused();
             let blink = (self.clock.elapsed().as_secs_f32() * 1.6).sin() > -0.3;
             widgets::pill(
                 ui,
-                &format!("REC {}", widgets::format_hms(t.elapsed())),
+                &format!(
+                    "{} {}",
+                    if paused { "PAUSED" } else { "REC" },
+                    widgets::format_hms(t)
+                ),
                 TEXT,
-                REC.linear_multiply(0.22),
-                Some(if blink { REC } else { REC.linear_multiply(0.3) }),
+                REC.linear_multiply(if paused { 0.1 } else { 0.22 }),
+                Some(if blink && !paused {
+                    REC
+                } else {
+                    REC.linear_multiply(0.3)
+                }),
             );
         }
     }

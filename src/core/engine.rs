@@ -38,12 +38,56 @@ struct Shared {
     /// Virtual camera output (Program as a webcam), while on.
     vcam: Mutex<Option<super::virtualcam::VirtualCam>>,
     /// Scene thumbnails by scene name: the last frame each scene showed on
-    /// Program or Preview (refreshed twice a second while it's there).
+    /// Program or Preview (refreshed every few seconds while it's there,
+    /// and once more as it leaves).
     thumbs: Mutex<HashMap<String, Arc<Thumbnail>>>,
 }
 
 /// How often thumbnails of the scenes on screen are redrawn.
-const THUMB_INTERVAL: Duration = Duration::from_millis(500);
+const THUMB_INTERVAL: Duration = Duration::from_secs(3);
+/// After a scene switch, the new scene's first thumbnail comes this soon.
+const THUMB_AFTER_SWITCH: Duration = Duration::from_millis(500);
+
+/// Redraw the thumbnails of the Program / Preview scenes of `plan` (from
+/// the last `render`'s uploaded sources), or only those named in `only`.
+fn draw_scene_thumbs(
+    compositor: &mut GpuCompositor,
+    shared: &Shared,
+    plan: &RenderPlan,
+    only: Option<&[&str]>,
+) {
+    let wanted = [
+        (plan.program_scene.as_deref(), Some(plan.program.as_slice())),
+        (plan.preview_scene.as_deref(), plan.preview.as_deref()),
+    ];
+    let found: Vec<(Arc<Thumbnail>, &[super::gpu::PlanItem])> = {
+        let thumbs = lock(&shared.thumbs);
+        wanted
+            .iter()
+            .filter(|(name, _)| only.is_none_or_contains(*name))
+            .filter_map(|(name, items)| Some((thumbs.get((*name)?)?.clone(), (*items)?)))
+            .collect()
+    };
+    let jobs: Vec<(&Thumbnail, &[super::gpu::PlanItem])> = found
+        .iter()
+        .map(|(t, items)| (t.as_ref(), *items))
+        .collect();
+    compositor.draw_thumbnails(&jobs);
+}
+
+trait NoneOrContains {
+    fn is_none_or_contains(&self, name: Option<&str>) -> bool;
+}
+
+impl NoneOrContains for Option<&[&str]> {
+    fn is_none_or_contains(&self, name: Option<&str>) -> bool {
+        match (self, name) {
+            (None, _) => true,
+            (Some(list), Some(n)) => list.contains(&n),
+            (Some(_), None) => false,
+        }
+    }
+}
 
 pub struct Engine {
     shared: Arc<Shared>,
@@ -275,6 +319,9 @@ fn render_loop(mut compositor: GpuCompositor, shared: Arc<Shared>, ctx: egui::Co
     let mut next = Instant::now();
     let started = Instant::now();
     let mut thumbs_at = Instant::now();
+    // The plan of the last frame (its scenes' thumbnails are taken once
+    // more when they leave Program / Preview).
+    let mut last: Option<RenderPlan> = None;
 
     while !shared.stop.load(Ordering::SeqCst) {
         let plan = lock(&shared.plan).clone();
@@ -285,30 +332,35 @@ fn render_loop(mut compositor: GpuCompositor, shared: Arc<Shared>, ctx: egui::Co
         // The virtual camera also needs NV12 on the CPU (shared memory).
         let vcam_on = lock(&shared.vcam).is_some();
 
+        // A scene leaving Program / Preview: its last look, before the new
+        // plan replaces what the compositor holds; the new one soon after.
+        if let Some(prev) = &last {
+            let left: Vec<&str> = [prev.program_scene.as_deref(), prev.preview_scene.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter(|n| {
+                    plan.program_scene.as_deref() != Some(*n)
+                        && plan.preview_scene.as_deref() != Some(*n)
+                })
+                .collect();
+            if !left.is_empty() {
+                draw_scene_thumbs(&mut compositor, &shared, prev, Some(&left));
+                thumbs_at = Instant::now()
+                    .checked_sub(THUMB_INTERVAL.saturating_sub(THUMB_AFTER_SWITCH))
+                    .unwrap_or(thumbs_at);
+            }
+        }
+
         let hw_slot = compositor.render(&plan, cpu_frames || vcam_on, hw_ring.as_deref());
         for (i, flag) in shared.has_content.iter().enumerate() {
             flag.store(compositor.has_content[i], Ordering::Relaxed);
         }
-        // Thumbnails of the scenes on screen (cheap: small, twice a second).
+        // Thumbnails of the scenes on screen (small, every few seconds).
         if thumbs_at.elapsed() >= THUMB_INTERVAL {
             thumbs_at = Instant::now();
-            let wanted = [
-                (plan.program_scene.as_deref(), Some(plan.program.as_slice())),
-                (plan.preview_scene.as_deref(), plan.preview.as_deref()),
-            ];
-            let found: Vec<(Arc<Thumbnail>, &[super::gpu::PlanItem])> = {
-                let thumbs = lock(&shared.thumbs);
-                wanted
-                    .iter()
-                    .filter_map(|(name, items)| Some((thumbs.get((*name)?)?.clone(), (*items)?)))
-                    .collect()
-            };
-            let jobs: Vec<(&Thumbnail, &[super::gpu::PlanItem])> = found
-                .iter()
-                .map(|(t, items)| (t.as_ref(), *items))
-                .collect();
-            compositor.draw_thumbnails(&jobs);
+            draw_scene_thumbs(&mut compositor, &shared, &plan, None);
         }
+        last = Some(plan.clone());
 
         let mut frame = if cpu_frames || vcam_on {
             compositor.take_nv12()

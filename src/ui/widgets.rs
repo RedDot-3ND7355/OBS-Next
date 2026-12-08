@@ -181,6 +181,7 @@ pub fn service_color(service: Service) -> Color32 {
         Service::Kick => Color32::from_rgb(83, 252, 24),
         Service::CustomRtmp => SLATE,
         Service::Recording => Color32::from_rgb(60, 70, 88),
+        Service::ReplayBuffer => Color32::from_rgb(70, 88, 110),
     }
 }
 
@@ -199,6 +200,7 @@ pub fn paint_service_badge(painter: &Painter, rect: Rect, service: Service) {
     match service {
         Service::CustomRtmp => icons::paint(painter, inner, Icon::Broadcast, TEXT),
         Service::Recording => icons::paint(painter, inner, Icon::Record, REC),
+        Service::ReplayBuffer => icons::paint(painter, inner, Icon::Refresh, TEXT),
         _ => {
             let letter = &service.label()[..1];
             painter.text(

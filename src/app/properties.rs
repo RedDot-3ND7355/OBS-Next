@@ -453,6 +453,15 @@ impl ObsNextApp {
                             .color(MUTED),
                         );
                     });
+                    // What the filters themselves add (measured in the
+                    // plugin host; the trip there and back is well under 1 ms).
+                    if let Some(d) = id.and_then(plugin_runtime::audio_delay) {
+                        ui.label(
+                            RichText::new(format!("Filters add about {d:.0} ms of delay"))
+                                .font(font(12.0))
+                                .color(TEXT_DIM),
+                        );
+                    }
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(6.0);

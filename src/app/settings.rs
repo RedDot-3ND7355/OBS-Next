@@ -240,8 +240,8 @@ impl ObsNextApp {
                     .map(|t| widgets::format_hms(t.elapsed()))
                     .unwrap_or_else(|| "—".into());
                 let rec = self
-                    .record_started
-                    .map(|t| widgets::format_hms(t.elapsed()))
+                    .record_elapsed()
+                    .map(widgets::format_hms)
                     .unwrap_or_else(|| "Off".into());
                 for (k, v) in [
                     ("Uptime", uptime),
@@ -352,11 +352,44 @@ impl ObsNextApp {
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let resp = widgets::action_button(ui, Some(Icon::Plus), None, "Add New Output", Tone::Primary, 46.0);
+                // Remux tool: MP4 copies of earlier recordings.
+                if widgets::action_button(ui, Some(Icon::Folder), None, "Remux to MP4…", Tone::Secondary, 46.0)
+                    .on_hover_text("Pick recordings (MKV, FLV, TS, MOV) to copy into MP4 files next to them")
+                    .clicked()
+                {
+                    let dir = self
+                        .outputs
+                        .iter()
+                        .find_map(|o| match &o.sink {
+                            OutputSink::File { path } if o.service == Service::Recording => {
+                                Some(crate::core::ffmpeg::recordings_folder(path))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| crate::core::ffmpeg::recordings_folder(""));
+                    if let Some(files) = rfd::FileDialog::new()
+                        .set_title("Remux recordings to MP4")
+                        .set_directory(dir)
+                        .add_filter("Recordings", &["mkv", "flv", "ts", "mov"])
+                        .pick_files()
+                    {
+                        let n = files.len();
+                        crate::core::ffmpeg::remux_files(
+                            files.into_iter().map(|f| f.display().to_string()).collect(),
+                        );
+                        self.notify(format!("Remuxing {n} file{} to MP4…", if n == 1 { "" } else { "s" }));
+                    }
+                }
                 let id = ui.make_persistent_id("add_output");
                 widgets::popup_menu(ui, &resp, id, PopupCloseBehavior::CloseOnClick, |ui| {
                     widgets::menu_label(ui, "DESTINATION");
                     for s in Service::ALL {
-                        if widgets::menu_item(ui, Some(if s.is_stream() { Icon::Broadcast } else { Icon::Record }), s.label()).clicked() {
+                        let icon = match s {
+                            Service::Recording => Icon::Record,
+                            Service::ReplayBuffer => Icon::Refresh,
+                            _ => Icon::Broadcast,
+                        };
+                        if widgets::menu_item(ui, Some(icon), s.label()).clicked() {
                             add = Some(s);
                         }
                     }
@@ -710,6 +743,75 @@ impl ObsNextApp {
                                         }
                                     });
                                     ui.end_row();
+
+                                    if o.service == crate::core::output::Service::Recording {
+                                        // Plain checkboxes + numbers: 0 means off
+                                        // in the saved settings.
+                                        ui.label(RichText::new("Split file").color(TEXT_DIM));
+                                        ui.horizontal(|ui| {
+                                            let mut by_time = o.split_minutes > 0;
+                                            if ui.checkbox(&mut by_time, "Every").changed() {
+                                                o.split_minutes = if by_time { 30 } else { 0 };
+                                                changed = true;
+                                            }
+                                            if by_time {
+                                                changed |= ui
+                                                    .add(
+                                                        egui::DragValue::new(&mut o.split_minutes)
+                                                            .range(1..=24 * 60)
+                                                            .speed(0.2)
+                                                            .suffix(" min"),
+                                                    )
+                                                    .changed();
+                                            }
+                                            if o.encoder.obs_encoder().is_some() {
+                                                ui.add_space(12.0);
+                                                let mut by_size = o.split_mb > 0;
+                                                if ui.checkbox(&mut by_size, "At").changed() {
+                                                    o.split_mb = if by_size { 2048 } else { 0 };
+                                                    changed = true;
+                                                }
+                                                if by_size {
+                                                    changed |= ui
+                                                        .add(
+                                                            egui::DragValue::new(&mut o.split_mb)
+                                                                .range(10..=1_000_000)
+                                                                .speed(5.0)
+                                                                .suffix(" MB"),
+                                                        )
+                                                        .changed();
+                                                }
+                                            }
+                                        });
+                                        ui.end_row();
+
+                                        ui.label(RichText::new("MP4 copy").color(TEXT_DIM));
+                                        changed |= ui
+                                            .checkbox(
+                                                &mut o.remux_mp4,
+                                                "Make an MP4 copy of each file when recording stops",
+                                            )
+                                            .on_hover_text(
+                                                "Recordings are MKV (they survive crashes); the MP4 copy is for editors that want MP4",
+                                            )
+                                            .changed();
+                                        ui.end_row();
+                                    }
+                                    if o.service == crate::core::output::Service::ReplayBuffer {
+                                        ui.label(RichText::new("Keep last").color(TEXT_DIM));
+                                        changed |= ui
+                                            .add(
+                                                egui::DragValue::new(&mut o.replay_seconds)
+                                                    .range(crate::core::output::REPLAY_SECONDS)
+                                                    .speed(0.5)
+                                                    .suffix(" s"),
+                                            )
+                                            .on_hover_text(
+                                                "How much \"Save Replay\" writes to a file",
+                                            )
+                                            .changed();
+                                        ui.end_row();
+                                    }
                                 }
                                 OutputSink::VirtualCam => {}
                             }
@@ -780,9 +882,9 @@ impl ObsNextApp {
                                 });
                             ui.end_row();
 
-                            // Own size: OBS encoders only (the built-in
-                            // pipeline encodes Settings → Video's size).
-                            if o.encoder.obs_encoder().is_some() {
+                            // Own size: outputs with their own encoder
+                            // (a shared encoder makes one size for all).
+                            if o.encoder.mode == crate::core::encode::EncoderMode::Independent {
                                 ui.label(RichText::new("Output size").color(TEXT_DIM));
                                 ui.horizontal(|ui| {
                                     let mut own = o.encoder.scale.is_some();

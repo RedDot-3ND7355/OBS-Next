@@ -12,6 +12,11 @@ pub(crate) enum HotkeyAction {
     StopStream,
     StartRecord,
     StopRecord,
+    PauseRecord,
+    UnpauseRecord,
+    StartReplay,
+    StopReplay,
+    SaveReplay,
     ToggleStudioMode,
     Transition,
     SwitchScene(String),
@@ -38,6 +43,11 @@ impl HotkeyAction {
             HotkeyAction::StopStream => "Stop streaming".into(),
             HotkeyAction::StartRecord => "Start recording".into(),
             HotkeyAction::StopRecord => "Stop recording".into(),
+            HotkeyAction::PauseRecord => "Pause recording".into(),
+            HotkeyAction::UnpauseRecord => "Resume recording".into(),
+            HotkeyAction::StartReplay => "Start replay buffer".into(),
+            HotkeyAction::StopReplay => "Stop replay buffer".into(),
+            HotkeyAction::SaveReplay => "Save replay".into(),
             HotkeyAction::ToggleStudioMode => "Toggle Studio Mode".into(),
             HotkeyAction::Transition => "Transition (Studio Mode)".into(),
             HotkeyAction::SwitchScene(s) => format!("Switch to {s}"),
@@ -115,6 +125,17 @@ impl ObsNextApp {
             HotkeyAction::StopStream if busy_stream => self.toggle_streaming(),
             HotkeyAction::StartRecord if !busy_record => self.toggle_recording(),
             HotkeyAction::StopRecord if busy_record => self.toggle_recording(),
+            HotkeyAction::PauseRecord if busy_record && !self.is_record_paused() => {
+                self.toggle_record_pause()
+            }
+            HotkeyAction::UnpauseRecord if self.is_record_paused() => self.toggle_record_pause(),
+            HotkeyAction::StartReplay if self.replay_started.is_none() => {
+                self.toggle_replay_buffer()
+            }
+            HotkeyAction::StopReplay if self.replay_started.is_some() => {
+                self.toggle_replay_buffer()
+            }
+            HotkeyAction::SaveReplay => self.save_replay(),
             HotkeyAction::ToggleStudioMode => {
                 let on = !self.studio_mode;
                 self.set_studio_mode(on);
@@ -298,6 +319,11 @@ impl ObsNextApp {
                     HotkeyAction::StopStream,
                     HotkeyAction::StartRecord,
                     HotkeyAction::StopRecord,
+                    HotkeyAction::PauseRecord,
+                    HotkeyAction::UnpauseRecord,
+                    HotkeyAction::StartReplay,
+                    HotkeyAction::StopReplay,
+                    HotkeyAction::SaveReplay,
                     HotkeyAction::ToggleStudioMode,
                     HotkeyAction::Transition,
                 ],

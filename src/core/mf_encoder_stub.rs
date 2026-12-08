@@ -21,10 +21,23 @@ impl HwVideo {
     }
 }
 
+/// What a hardware session encodes.
+#[derive(Clone, Copy, Debug)]
+pub struct SessionParams {
+    pub size: (u32, u32),
+    pub bitrate_kbps: u32,
+    pub keyint_sec: u32,
+}
+
+impl HwVideo {
+    pub fn output_size(&self) -> (u32, u32) {
+        (0, 0)
+    }
+}
+
 pub fn spawn_session(
     _hw: Arc<HwVideo>,
-    _bitrate_kbps: u32,
-    _keyint_sec: u32,
+    _params: SessionParams,
     _out: Box<dyn Write + Send>,
     _on_first_input: Box<dyn FnOnce() + Send>,
 ) -> Result<SyncSender<usize>, String> {

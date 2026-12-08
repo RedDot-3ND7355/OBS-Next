@@ -33,15 +33,18 @@ pub enum Service {
     Kick,
     CustomRtmp,
     Recording,
+    /// Keeps the last seconds in memory; "Save Replay" writes them to disk.
+    ReplayBuffer,
 }
 
 impl Service {
-    pub const ALL: [Service; 5] = [
+    pub const ALL: [Service; 6] = [
         Service::Twitch,
         Service::YouTube,
         Service::Kick,
         Service::CustomRtmp,
         Service::Recording,
+        Service::ReplayBuffer,
     ];
 
     pub fn label(&self) -> &'static str {
@@ -51,6 +54,7 @@ impl Service {
             Service::Kick => "Kick",
             Service::CustomRtmp => "Custom RTMP",
             Service::Recording => "Recording",
+            Service::ReplayBuffer => "Replay Buffer",
         }
     }
 
@@ -61,6 +65,7 @@ impl Service {
             Service::Kick => "Live stream to Kick",
             Service::CustomRtmp => "Custom server: rtmp://, srt:// or https:// (WHIP)",
             Service::Recording => "Record to disk",
+            Service::ReplayBuffer => "Keep the last seconds; save them with a hotkey",
         }
     }
 
@@ -82,7 +87,17 @@ impl Service {
     }
 
     pub fn is_stream(&self) -> bool {
-        !matches!(self, Service::Recording)
+        !matches!(self, Service::Recording | Service::ReplayBuffer)
+    }
+
+    /// Which Start button runs it.
+    pub fn session(&self) -> super::ffmpeg::SessionKind {
+        use super::ffmpeg::SessionKind;
+        match self {
+            Service::Recording => SessionKind::Record,
+            Service::ReplayBuffer => SessionKind::Replay,
+            _ => SessionKind::Stream,
+        }
     }
 }
 
@@ -111,15 +126,35 @@ pub struct Output {
     pub enabled: bool,
     pub sink: OutputSink,
     pub encoder: EncoderSession,
+    /// Replay Buffer: seconds kept.
+    #[serde(default = "default_replay_seconds")]
+    pub replay_seconds: u32,
+    /// Recording: start a new file every this many minutes (0 = never).
+    #[serde(default)]
+    pub split_minutes: u32,
+    /// Recording: start a new file at this size, MB (0 = never; OBS
+    /// encoders only).
+    #[serde(default)]
+    pub split_mb: u32,
+    /// Recording: also make an MP4 copy of each file when it's done.
+    #[serde(default)]
+    pub remux_mp4: bool,
     /// Runtime state, never saved.
     #[serde(skip)]
     pub status: OutputStatus,
 }
 
+fn default_replay_seconds() -> u32 {
+    30
+}
+
+/// Replay length range (seconds).
+pub const REPLAY_SECONDS: std::ops::RangeInclusive<u32> = 5..=600;
+
 impl Output {
     pub fn for_service(service: Service, bitrate: u32) -> Self {
         let sink = match service {
-            Service::Recording => OutputSink::File {
+            Service::Recording | Service::ReplayBuffer => OutputSink::File {
                 path: String::new(),
             },
             s => OutputSink::Rtmp {
@@ -133,6 +168,10 @@ impl Output {
             enabled: true,
             sink,
             encoder: EncoderSession::new(bitrate, EncoderMode::Shared),
+            replay_seconds: default_replay_seconds(),
+            split_minutes: 0,
+            split_mb: 0,
+            remux_mp4: false,
             status: OutputStatus::Idle,
         }
     }

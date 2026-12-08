@@ -57,6 +57,10 @@ struct Snapshot {
     studio: bool,
     streaming: bool,
     recording: bool,
+    record_paused: bool,
+    replay: bool,
+    /// Replays saved so far (a change = `ReplayBufferSaved`).
+    replays_saved: u64,
     audio: Vec<(String, bool, f32)>,
     /// (scene, item id, enabled, locked)
     items: Vec<(String, u64, bool, bool)>,
@@ -112,6 +116,15 @@ const REQUESTS: &[&str] = &[
     "StartRecord",
     "StopRecord",
     "ToggleRecord",
+    "PauseRecord",
+    "ResumeRecord",
+    "ToggleRecordPause",
+    "GetReplayBufferStatus",
+    "StartReplayBuffer",
+    "StopReplayBuffer",
+    "ToggleReplayBuffer",
+    "SaveReplayBuffer",
+    "GetLastReplayBufferReplay",
 ];
 
 fn input_kind(kind: &CaptureKind) -> String {
@@ -218,6 +231,9 @@ impl ObsNextApp {
             studio: self.studio_mode,
             streaming: self.is_streaming(),
             recording: self.record_started.is_some(),
+            record_paused: self.is_record_paused(),
+            replay: self.replay_started.is_some(),
+            replays_saved: self.replays_saved,
             audio: self
                 .mixer
                 .sources
@@ -309,6 +325,32 @@ impl ObsNextApp {
             }
             server.emit(sub::OUTPUTS, "RecordStateChanged", data);
         }
+        if now.recording && prev.recording && prev.record_paused != now.record_paused {
+            let state = if now.record_paused {
+                "OBS_WEBSOCKET_OUTPUT_PAUSED"
+            } else {
+                "OBS_WEBSOCKET_OUTPUT_RESUMED"
+            };
+            server.emit(
+                sub::OUTPUTS,
+                "RecordStateChanged",
+                json!({ "outputActive": true, "outputState": state }),
+            );
+        }
+        if prev.replay != now.replay {
+            server.emit(
+                sub::OUTPUTS,
+                "ReplayBufferStateChanged",
+                json!({ "outputActive": now.replay, "outputState": output_state(now.replay) }),
+            );
+        }
+        if prev.replays_saved != now.replays_saved {
+            server.emit(
+                sub::OUTPUTS,
+                "ReplayBufferSaved",
+                json!({ "savedReplayPath": self.last_replay.clone().unwrap_or_default() }),
+            );
+        }
         for (name, muted, volume) in &now.audio {
             let Some((_, pm, pv)) = prev.audio.iter().find(|(n, ..)| n == name) else {
                 continue;
@@ -366,7 +408,11 @@ impl ObsNextApp {
         self.outputs
             .iter()
             .find_map(|o| match &o.sink {
-                OutputSink::File { path } if !o.service.is_stream() => Some(path.clone()),
+                OutputSink::File { path }
+                    if o.service == crate::core::output::Service::Recording =>
+                {
+                    Some(path.clone())
+                }
                 _ => None,
             })
             .unwrap_or_default()
@@ -504,7 +550,7 @@ impl ObsNextApp {
             };
         }
         let stream_time = self.stream_started.map(|t| t.elapsed()).unwrap_or_default();
-        let record_time = self.record_started.map(|t| t.elapsed()).unwrap_or_default();
+        let record_time = self.record_elapsed().unwrap_or_default();
         let fps = crate::core::video::fps();
 
         match request {
@@ -1000,7 +1046,7 @@ impl ObsNextApp {
             }
             "GetRecordStatus" => Reply::ok(json!({
                 "outputActive": self.record_started.is_some(),
-                "outputPaused": false,
+                "outputPaused": self.is_record_paused(),
                 "outputTimecode": timecode(record_time),
                 "outputDuration": record_time.as_millis() as u64,
                 "outputBytes": 0,
@@ -1023,6 +1069,45 @@ impl ObsNextApp {
                 self.toggle_recording();
                 Reply::ok(json!({ "outputActive": self.record_started.is_some() }))
             }
+            "PauseRecord" | "ResumeRecord" | "ToggleRecordPause"
+                if self.record_started.is_none() =>
+            {
+                Reply::err(status::OUTPUT_NOT_RUNNING, "Not recording")
+            }
+            "PauseRecord" if self.is_record_paused() => {
+                Reply::err(status::OUTPUT_PAUSED, "Recording is already paused")
+            }
+            "ResumeRecord" if !self.is_record_paused() => {
+                Reply::err(status::OUTPUT_NOT_PAUSED, "Recording isn't paused")
+            }
+            "PauseRecord" | "ResumeRecord" | "ToggleRecordPause" => {
+                self.toggle_record_pause();
+                Reply::done()
+            }
+            "GetReplayBufferStatus" => {
+                Reply::ok(json!({ "outputActive": self.replay_started.is_some() }))
+            }
+            "StartReplayBuffer" if self.replay_started.is_some() => {
+                Reply::err(status::OUTPUT_RUNNING, "The replay buffer is already on")
+            }
+            "StopReplayBuffer" | "SaveReplayBuffer" if self.replay_started.is_none() => {
+                Reply::err(status::OUTPUT_NOT_RUNNING, "The replay buffer is off")
+            }
+            "StartReplayBuffer" | "StopReplayBuffer" => {
+                self.toggle_replay_buffer();
+                Reply::done()
+            }
+            "ToggleReplayBuffer" => {
+                self.toggle_replay_buffer();
+                Reply::ok(json!({ "outputActive": self.replay_started.is_some() }))
+            }
+            "SaveReplayBuffer" => {
+                self.save_replay();
+                Reply::done()
+            }
+            "GetLastReplayBufferReplay" => Reply::ok(json!({
+                "savedReplayPath": self.last_replay.clone().unwrap_or_default(),
+            })),
 
             other => Reply::err(
                 status::UNKNOWN_REQUEST_TYPE,

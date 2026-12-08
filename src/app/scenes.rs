@@ -131,15 +131,17 @@ impl ObsNextApp {
             );
 
             let thumb = Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(thumb_w, thumb_h));
-            let live = if is_program {
-                self.canvas_texture(Canvas::Program)
-            } else if is_preview {
-                self.canvas_texture(Canvas::Preview)
-            } else {
-                None
-            };
-            // Off screen: the last frame it showed (if it has been shown).
-            let live = live.or_else(|| self.scene_thumbnail(&name));
+            // A snapshot (every few seconds on screen, and as it leaves);
+            // the live canvas only until the first one exists.
+            let live = self.scene_thumbnail(&name).or_else(|| {
+                if is_program {
+                    self.canvas_texture(Canvas::Program)
+                } else if is_preview {
+                    self.canvas_texture(Canvas::Preview)
+                } else {
+                    None
+                }
+            });
             match live {
                 Some(tex) => {
                     // Letterbox canvases that aren't 16:9 (vertical, ultrawide).

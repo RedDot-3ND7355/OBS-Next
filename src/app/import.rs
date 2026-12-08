@@ -757,6 +757,11 @@ fn profile_hotkeys(raw: &[(String, Vec<Value>)]) -> (Vec<super::hotkeys::Binding
             "OBSBasic.StopStreaming" => Some(HotkeyAction::StopStream),
             "OBSBasic.StartRecording" => Some(HotkeyAction::StartRecord),
             "OBSBasic.StopRecording" => Some(HotkeyAction::StopRecord),
+            "OBSBasic.PauseRecording" => Some(HotkeyAction::PauseRecord),
+            "OBSBasic.UnpauseRecording" => Some(HotkeyAction::UnpauseRecord),
+            "OBSBasic.StartReplayBuffer" => Some(HotkeyAction::StartReplay),
+            "OBSBasic.StopReplayBuffer" => Some(HotkeyAction::StopReplay),
+            "ReplayBuffer.Save" => Some(HotkeyAction::SaveReplay),
             "OBSBasic.EnablePreviewProgram"
             | "OBSBasic.DisablePreviewProgram"
             | "OBSBasic.TogglePreviewProgram" => Some(HotkeyAction::ToggleStudioMode),
@@ -1007,8 +1012,11 @@ impl ObsNextApp {
         // The profile's resolution and frame rate first, so imported scenes
         // are laid out on the canvas they were made for.
         if let (true, Some(v)) = (want_outputs, profile.as_ref().and_then(|p| p.video())) {
-            if self.is_streaming() || self.record_started.is_some() {
-                self.notify("Stop streaming and recording before importing video settings");
+            if self.is_streaming() || self.record_started.is_some() || self.replay_started.is_some()
+            {
+                self.notify(
+                    "Stop streaming, recording and the replay buffer before importing video settings",
+                );
             } else {
                 match self.apply_video(v) {
                     Ok(()) => {

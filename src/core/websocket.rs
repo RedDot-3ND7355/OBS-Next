@@ -58,6 +58,8 @@ pub mod status {
     pub const INVALID_REQUEST_FIELD_TYPE: u16 = 400;
     pub const OUTPUT_RUNNING: u16 = 500;
     pub const OUTPUT_NOT_RUNNING: u16 = 501;
+    pub const OUTPUT_PAUSED: u16 = 502;
+    pub const OUTPUT_NOT_PAUSED: u16 = 503;
     pub const STUDIO_MODE_NOT_ACTIVE: u16 = 506;
     pub const RESOURCE_NOT_FOUND: u16 = 600;
     pub const INVALID_RESOURCE_STATE: u16 = 604;
