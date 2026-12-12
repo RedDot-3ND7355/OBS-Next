@@ -19,6 +19,8 @@ pub(crate) enum HotkeyAction {
     SaveReplay,
     ToggleStudioMode,
     Transition,
+    /// PNG of Program.
+    Screenshot,
     SwitchScene(String),
     Mute(String),
     Unmute(String),
@@ -50,6 +52,7 @@ impl HotkeyAction {
             HotkeyAction::SaveReplay => "Save replay".into(),
             HotkeyAction::ToggleStudioMode => "Toggle Studio Mode".into(),
             HotkeyAction::Transition => "Transition (Studio Mode)".into(),
+            HotkeyAction::Screenshot => "Screenshot of Program".into(),
             HotkeyAction::SwitchScene(s) => format!("Switch to {s}"),
             HotkeyAction::Mute(c) => format!("Mute {c}"),
             HotkeyAction::Unmute(c) => format!("Unmute {c}"),
@@ -110,7 +113,7 @@ impl ObsNextApp {
         }
     }
 
-    fn run_hotkey(&mut self, action: &HotkeyAction, pressed: bool) {
+    pub(super) fn run_hotkey(&mut self, action: &HotkeyAction, pressed: bool) {
         // Hold-type actions react to both edges; the rest to presses.
         match action {
             HotkeyAction::PushToTalk(c) => return self.set_muted(c, !pressed),
@@ -141,6 +144,7 @@ impl ObsNextApp {
                 self.set_studio_mode(on);
             }
             HotkeyAction::Transition if self.studio_mode => self.transition(),
+            HotkeyAction::Screenshot => self.take_screenshot(),
             HotkeyAction::SwitchScene(name) => {
                 if let Some(i) = self.compositor.scenes.iter().position(|s| &s.name == name) {
                     // Like OBS: in Studio Mode it picks the Preview scene.
@@ -326,6 +330,7 @@ impl ObsNextApp {
                     HotkeyAction::SaveReplay,
                     HotkeyAction::ToggleStudioMode,
                     HotkeyAction::Transition,
+                    HotkeyAction::Screenshot,
                 ],
             );
         });

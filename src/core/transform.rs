@@ -276,6 +276,11 @@ impl Transform {
 /// The explicit transform equal to `fit` (to start editing a fitted item).
 pub fn fit_transform(src_w: u32, src_h: u32) -> Transform {
     let (cw, ch) = canvas_f();
+    fit_transform_in(src_w, src_h, cw, ch)
+}
+
+/// `fit_transform` on a `cw`×`ch` canvas (e.g. the vertical one).
+pub fn fit_transform_in(src_w: u32, src_h: u32, cw: f32, ch: f32) -> Transform {
     let s = (cw / src_w.max(1) as f32).min(ch / src_h.max(1) as f32);
     let (w, h) = (src_w as f32 * s, src_h as f32 * s);
     Transform {

@@ -10,6 +10,9 @@ pub struct SceneItem {
     pub transform: Option<super::transform::Transform>,
     /// How it mixes with what's under it.
     pub blend: super::gpu::BlendMode,
+    /// Keep it loaded and running while off screen (plugin sources):
+    /// instant when shown, media keeps playing, more memory / GPU.
+    pub keep_loaded: bool,
 }
 
 #[derive(Debug)]
@@ -22,6 +25,10 @@ pub struct Scene {
     /// OBS filters on the whole scene / group (run in the plugin host on
     /// its composited image), in chain order.
     pub filters: Vec<ObsFilter>,
+    /// Also recorded on its own file while recording (ISO).
+    pub iso: bool,
+    /// Its sources stay loaded and running while it's off screen.
+    pub keep_loaded: bool,
 }
 
 impl Scene {
@@ -31,6 +38,8 @@ impl Scene {
             items: Vec::new(),
             size: None,
             filters: Vec::new(),
+            iso: false,
+            keep_loaded: false,
         }
     }
 
@@ -59,6 +68,7 @@ impl Scene {
             locked: false,
             transform,
             blend: Default::default(),
+            keep_loaded: false,
         });
     }
 
@@ -66,6 +76,7 @@ impl Scene {
     pub fn duplicate(&self, name: impl Into<String>) -> Scene {
         let mut s = Scene::new(name);
         s.size = self.size;
+        s.keep_loaded = self.keep_loaded;
         s.filters = self
             .filters
             .iter()
@@ -85,6 +96,7 @@ impl Scene {
                 locked: item.locked,
                 transform: item.transform,
                 blend: item.blend,
+                keep_loaded: item.keep_loaded,
             });
         }
         s
@@ -167,7 +179,14 @@ impl Compositor {
     pub fn container_size(&self, kind: &super::capture::CaptureKind) -> Option<(u32, u32)> {
         use super::capture::CaptureKind;
         match kind {
-            CaptureKind::Scene { .. } => Some(super::video::canvas()),
+            // A nested scene: its own canvas (vertical scenes are portrait).
+            CaptureKind::Scene { name } => Some(
+                self.scenes
+                    .iter()
+                    .find(|s| &s.name == name)
+                    .map(|s| s.canvas())
+                    .unwrap_or_else(super::video::canvas),
+            ),
             CaptureKind::Group { name } => self
                 .groups
                 .iter()

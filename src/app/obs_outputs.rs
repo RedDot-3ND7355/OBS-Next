@@ -4,22 +4,33 @@
 //!
 //! While any of them runs, Program is copied into a feed texture in the
 //! plugin host every frame (see `RenderPlan::program_feed`) and OBS Next's
-//! audio mix is streamed into a program audio feed there.
+//! audio tracks the outputs carry are streamed into program audio feeds
+//! there (one per track; libobs mix t holds track t).
 
 use super::*;
 use crate::core::ffmpeg::SessionKind;
 use crate::core::plugin_runtime;
 use crate::plugin_protocol::{OutputSpec, OutputState, OutputTarget};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// Plugin host ids of the Program video and audio feeds.
 pub(crate) const PROGRAM_FEED: u64 = 1 << 59;
+/// Track 1's program audio feed; track t (0-based) is this + t.
 const PROGRAM_AUDIO: u64 = (1 << 59) + 1;
+/// Tracks OBS encoders can carry: libobs has six mixes, and the first is
+/// the transitions' sound, so OBS Next's tracks 1–5 go to mixes 1–5.
+pub(crate) const OBS_TRACKS: usize = 5;
+
+fn program_audio_id(track: usize) -> u64 {
+    PROGRAM_AUDIO + track as u64
+}
 
 /// Program going to the plugin host, and the outputs using it.
 pub(crate) struct ObsPipeline {
     /// Stops the audio forwarder.
     stop_audio: Arc<AtomicBool>,
+    /// Tracks with a program audio feed in the plugin host (bit 0 = track 1).
+    tracks: Arc<AtomicU8>,
     bus: Arc<crate::core::audio_bus::AudioBus>,
     /// Running outputs: (plugin host id, output name, stream or record).
     running: Vec<(u64, String, SessionKind)>,
@@ -29,13 +40,15 @@ impl ObsPipeline {
     fn start(bus: Arc<crate::core::audio_bus::AudioBus>) -> Self {
         let size = crate::core::video::canvas();
         plugin_runtime::attach_feed(PROGRAM_FEED, "OBS Next Program", size, true, Vec::new());
-        plugin_runtime::attach_program_audio(PROGRAM_AUDIO);
-        // The encoder mix, 10 ms blocks at 48 kHz, on to the plugin host.
+        // The tracks in use (`ensure_tracks`), 10 ms blocks at 48 kHz, on
+        // to the plugin host.
         let (tx, rx) = std::sync::mpsc::sync_channel::<crate::core::audio_bus::AudioBlock>(64);
         bus.subscribe(tx);
         bus.hold();
         let stop_audio = Arc::new(AtomicBool::new(false));
         let stop = stop_audio.clone();
+        let tracks = Arc::new(AtomicU8::new(0));
+        let wanted = tracks.clone();
         std::thread::Builder::new()
             .name("obs-output-audio".into())
             .spawn(move || {
@@ -47,18 +60,36 @@ impl ObsPipeline {
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     };
-                    plugin_runtime::send_audio(
-                        PROGRAM_AUDIO,
-                        crate::core::audio_bus::SAMPLE_RATE,
-                        block.chunks_exact(2).map(|f| (f[0], f[1])),
-                    );
+                    let mask = wanted.load(Ordering::Relaxed);
+                    for (t, track) in block.iter().enumerate().take(OBS_TRACKS) {
+                        if mask & (1 << t) != 0 {
+                            plugin_runtime::send_audio(
+                                program_audio_id(t),
+                                crate::core::audio_bus::SAMPLE_RATE,
+                                track.chunks_exact(2).map(|f| (f[0], f[1])),
+                            );
+                        }
+                    }
                 }
             })
             .ok();
         Self {
             stop_audio,
+            tracks,
             bus,
             running: Vec::new(),
+        }
+    }
+
+    /// Make the program audio feeds for `tracks` (0-based, below
+    /// `OBS_TRACKS`) that don't exist yet; they stay until `stop`.
+    fn ensure_tracks(&self, tracks: &[usize]) {
+        for &t in tracks.iter().filter(|&&t| t < OBS_TRACKS) {
+            let bit = 1u8 << t;
+            if self.tracks.load(Ordering::Relaxed) & bit == 0 {
+                plugin_runtime::attach_program_audio(program_audio_id(t), t as u8 + 1);
+                self.tracks.fetch_or(bit, Ordering::Relaxed);
+            }
         }
     }
 
@@ -66,7 +97,10 @@ impl ObsPipeline {
         self.stop_audio.store(true, Ordering::Relaxed);
         self.bus.release();
         plugin_runtime::detach(PROGRAM_FEED);
-        plugin_runtime::detach(PROGRAM_AUDIO);
+        let mask = self.tracks.load(Ordering::Relaxed);
+        for t in crate::core::audio_bus::track_list(mask) {
+            plugin_runtime::detach(program_audio_id(t));
+        }
     }
 }
 
@@ -96,6 +130,7 @@ fn target_of(o: &Output) -> Result<OutputTarget, String> {
                 Ok(OutputTarget::Rtmp {
                     server: server.to_string(),
                     key: key.trim().to_string(),
+                    dyn_bitrate: o.adaptive_bitrate,
                 })
             }
         }
@@ -107,12 +142,19 @@ fn target_of(o: &Output) -> Result<OutputTarget, String> {
                 seconds: o.replay_seconds.clamp(5, 600),
             })
         }
-        OutputSink::File { path } => Ok(OutputTarget::File {
-            path: crate::core::ffmpeg::recording_file(&o.name, path)?,
-            split_sec: o.split_minutes.min(24 * 60) * 60,
-            split_mb: o.split_mb,
-            directory: crate::core::ffmpeg::recordings_folder(path),
-        }),
+        OutputSink::File { path } => {
+            let format = o.file_format();
+            Ok(OutputTarget::File {
+                path: crate::core::ffmpeg::recording_file(&o.name, path, format.extension())?,
+                split_sec: o.split_minutes.min(24 * 60) * 60,
+                split_mb: o.split_mb,
+                directory: crate::core::ffmpeg::recordings_folder(path),
+                muxer_settings: format
+                    .movflags()
+                    .map(|f| format!("movflags={}", f.trim_start_matches('+')))
+                    .unwrap_or_default(),
+            })
+        }
         OutputSink::VirtualCam => Err("the virtual camera isn't an encoder output".into()),
     }
 }
@@ -217,6 +259,17 @@ impl ObsNextApp {
                 results.push((o.name.clone(), Err(e)));
                 continue;
             }
+            let tracks = o.tracks();
+            if tracks.iter().any(|&t| t >= OBS_TRACKS) {
+                results.push((
+                    o.name.clone(),
+                    Err(format!(
+                        "{}: OBS encoders can carry audio tracks 1–5 only (untick track 6)",
+                        o.name
+                    )),
+                ));
+                continue;
+            }
             let target = match target_of(o) {
                 Ok(t) => t,
                 Err(e) => {
@@ -224,6 +277,9 @@ impl ObsNextApp {
                     continue;
                 }
             };
+            if let Some(p) = self.obs_pipeline.as_ref() {
+                p.ensure_tracks(&tracks);
+            }
             // WebRTC (WHIP) carries Opus; the rest AAC.
             let audio_encoder = if matches!(target, OutputTarget::Whip { .. }) {
                 "ffmpeg_opus"
@@ -253,6 +309,15 @@ impl ObsNextApp {
                 audio_encoder: audio_encoder.to_string(),
                 audio_settings: serde_json::json!({
                     "bitrate": o.encoder.audio_bitrate.clamp(32, 512),
+                }),
+                audio_tracks: tracks.iter().map(|&t| t as u8 + 1).collect(),
+                reconnect: Some(if self.reconnect.enabled {
+                    (
+                        self.reconnect.max_tries,
+                        self.reconnect.first_wait_s.clamp(1, 30),
+                    )
+                } else {
+                    (0, 1)
                 }),
                 target,
             };
@@ -352,7 +417,10 @@ impl ObsNextApp {
                         o.stop();
                         // MP4 copies of what it wrote (files it named too,
                         // when splitting).
-                        if o.remux_mp4 && kind == SessionKind::Record {
+                        if o.remux_mp4
+                            && kind == SessionKind::Record
+                            && o.file_format() == crate::core::output::RecFormat::Mkv
+                        {
                             if let crate::core::output::OutputSink::File { path } = &o.sink {
                                 let folder = crate::core::ffmpeg::recordings_folder(path);
                                 let since = self.record_since;

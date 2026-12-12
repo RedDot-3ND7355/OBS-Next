@@ -298,6 +298,7 @@ pub fn icon_button_ex(
 ) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
     paint_icon_hit(ui, rect, &resp, icon, color, active);
+    accessible(ui, rect, &resp, tooltip);
     if tooltip.is_empty() {
         resp
     } else {
@@ -316,11 +317,50 @@ pub fn icon_hit(
 ) -> Response {
     let resp = ui.interact(rect, id, Sense::click());
     paint_icon_hit(ui, rect, &resp, icon, color, false);
+    accessible(ui, rect, &resp, tooltip);
     if tooltip.is_empty() {
         resp
     } else {
         resp.on_hover_text(tooltip)
     }
+}
+
+/// Screen readers get the label (the focus ring is `paint_focus_ring`).
+pub fn accessible(ui: &Ui, _rect: Rect, resp: &Response, label: &str) {
+    let enabled = ui.is_enabled();
+    let text = label.to_string();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &text));
+}
+
+/// While moving around with Tab: a ring around whatever has keyboard focus
+/// (every widget, built-in or custom). Call at the end of each window's
+/// frame. A mouse press hides it until Tab is used again.
+pub fn paint_focus_ring(ctx: &egui::Context) {
+    let id = Id::new("keyboard_nav");
+    let (tab, press) = ctx.input(|i| (i.key_pressed(egui::Key::Tab), i.pointer.any_pressed()));
+    let mut on = ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    if tab {
+        on = true;
+    } else if press {
+        on = false;
+    }
+    ctx.data_mut(|d| d.insert_temp(id, on));
+    if !on {
+        return;
+    }
+    let Some(focused) = ctx.memory(|m| m.focused()) else {
+        return;
+    };
+    let Some(resp) = ctx.read_response(focused) else {
+        return;
+    };
+    ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, id))
+        .rect_stroke(
+            resp.rect.expand(2.0),
+            6.0,
+            Stroke::new(2.0, ACCENT),
+            egui::StrokeKind::Outside,
+        );
 }
 
 /// Toggle a popup below `resp` when it is clicked.
@@ -378,6 +418,7 @@ pub fn menu_item_colored(ui: &mut Ui, icon: Option<Icon>, label: &str, color: Co
             color,
         );
     }
+    accessible(ui, rect, &resp, label);
     resp
 }
 

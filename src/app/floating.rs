@@ -543,6 +543,7 @@ impl ObsNextApp {
 
             ctx.show_viewport_immediate(vid, builder, |vctx, _class| {
                 self.paint_window_background(vctx);
+                crate::ui::widgets::paint_focus_ring(vctx);
 
                 // Header: title (drag to move) + Dock / close.
                 egui::TopBottomPanel::top(egui::Id::new(("float_header", f.id)))

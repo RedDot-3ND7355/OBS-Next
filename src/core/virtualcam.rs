@@ -57,6 +57,22 @@ mod imp {
     const FILE_MAP_ALL_ACCESS: u32 = 0xF001F;
     const PAGE_READWRITE: u32 = 0x04;
 
+    /// `%APPDATA%\obs-virtualcam.txt` ("WxHxINTERVAL"), as OBS Studio writes
+    /// it: the camera device reads it to announce the right size and rate to
+    /// apps that open it before frames arrive.
+    fn write_res_file(width: u32, height: u32, interval: u64) {
+        let Some(dir) = std::env::var_os("APPDATA") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let file = dir.join("obs-virtualcam.txt");
+        let tmp = dir.join("obs-virtualcam.txt.tmp");
+        let text = format!("{width}x{height}x{interval}");
+        if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &file).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
     fn align32(n: usize) -> usize {
         (n + 31) & !31
     }
@@ -81,6 +97,8 @@ mod imp {
                 *off = size;
                 size = align32(size + frame_size + FRAME_HEADER_SIZE);
             }
+            let interval = 10_000_000 * fps.1.max(1) as u64 / fps.0.max(1) as u64;
+            write_res_file(width, height, interval);
             unsafe {
                 // Someone (OBS Studio) already feeds it.
                 let existing = OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr());
@@ -114,7 +132,7 @@ mod imp {
                     kind: 0, // video
                     cx: width,
                     cy: height,
-                    interval: 10_000_000 * fps.1.max(1) as u64 / fps.0.max(1) as u64,
+                    interval,
                     reserved: [0; 8],
                 };
                 std::ptr::write_volatile(base as *mut QueueHeader, header);
@@ -132,8 +150,10 @@ mod imp {
         }
 
         /// One tightly packed NV12 frame (`width × height × 1.5` bytes).
+        /// Frames of any other size are skipped: copying them would shear
+        /// the picture for every app reading the camera.
         pub fn push(&mut self, nv12: &[u8], timestamp_ns: u64) {
-            if nv12.len() < self.frame_size {
+            if nv12.len() != self.frame_size {
                 return;
             }
             // write_idx is field 0, read_idx field 1, state field 2.

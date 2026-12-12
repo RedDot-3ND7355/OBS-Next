@@ -48,21 +48,22 @@ use win62::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4, IDXGIResource1,
 };
 use win62::Win32::Media::MediaFoundation::{
-    eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High, CODECAPI_AVEncCommonMeanBitRate,
-    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
-    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
-    IMFMediaEventGenerator, IMFMediaType, IMFTransform, MFCreateDXGIDeviceManager,
-    MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateSample, MFMediaType_Video,
-    MFNominalRange_16_235, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
-    MFVideoTransferMatrix_BT709, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_COMMAND_DRAIN,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_REGISTER_TYPE_INFO, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
-    MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
-    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC_UNLOCK,
+    eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_8,
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode,
+    ICodecAPI, IMFActivate, IMFMediaEventGenerator, IMFMediaType, IMFTransform,
+    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateSample,
+    MFMediaType_Video, MFNominalRange_16_235, MFStartup, MFTEnumEx, MFVideoFormat_H264,
+    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
+    MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
+    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC_UNLOCK,
 };
 use win62::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 use win62::Win32::System::Variant::VARIANT;
@@ -180,6 +181,8 @@ pub struct SessionParams {
     pub size: (u32, u32),
     pub bitrate_kbps: u32,
     pub keyint_sec: u32,
+    /// HEVC (H.265) instead of H.264.
+    pub hevc: bool,
 }
 
 /// Shared D3D11 device, video processor and canvas ring for all hardware
@@ -406,9 +409,13 @@ impl HwVideo {
 /// (Annex B) is written to `out`. `on_first_input` fires when the first frame
 /// is submitted, which starts the session's A/V clock. Returns once the
 /// encoder is configured (or with the reason it couldn't be).
+///
+/// `rate` (kbps) can be changed while it runs: the encoder follows it
+/// (adaptive bitrate), if the encoder supports changing it on the fly.
 pub fn spawn_session(
     hw: Arc<HwVideo>,
     params: SessionParams,
+    rate: Arc<std::sync::atomic::AtomicU32>,
     out: Box<dyn Write + Send>,
     on_first_input: Box<dyn FnOnce() + Send>,
 ) -> Res<SyncSender<usize>> {
@@ -417,7 +424,7 @@ pub fn spawn_session(
     std::thread::Builder::new()
         .name("mf-encoder".into())
         .spawn(move || {
-            if let Err(err) = run_session(hw, params, out, on_first_input, rx, &ready_tx) {
+            if let Err(err) = run_session(hw, params, rate, out, on_first_input, rx, &ready_tx) {
                 // Setup errors are reported through `ready_tx`; runtime errors here.
                 let _ = ready_tx.try_send(Err(err.clone()));
                 eprintln!("hardware encoder stopped: {err}");
@@ -461,8 +468,19 @@ fn media_type(subtype: &GUID, w: u32, h: u32, fps: (u32, u32)) -> Res<IMFMediaTy
     }
 }
 
-/// Activate the first hardware H.264 encoder that accepts our D3D11 device.
+/// The encoded format's subtype and name.
+fn codec_of(params: &SessionParams) -> (GUID, &'static str) {
+    if params.hevc {
+        (MFVideoFormat_HEVC, "HEVC")
+    } else {
+        (MFVideoFormat_H264, "H.264")
+    }
+}
+
+/// Activate the first hardware H.264 / HEVC encoder that accepts our
+/// D3D11 device.
 fn create_encoder(hw: &HwVideo, params: SessionParams) -> Res<IMFTransform> {
+    let (subtype, name) = codec_of(&params);
     unsafe {
         let input = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
@@ -470,7 +488,7 @@ fn create_encoder(hw: &HwVideo, params: SessionParams) -> Res<IMFTransform> {
         };
         let output = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
-            guidSubtype: MFVideoFormat_H264,
+            guidSubtype: subtype,
         };
         let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
         let mut count = 0u32;
@@ -493,7 +511,7 @@ fn create_encoder(hw: &HwVideo, params: SessionParams) -> Res<IMFTransform> {
             CoTaskMemFree(Some(list as *const c_void));
         }
         if activates.is_empty() {
-            return Err("no hardware H.264 encoder found".into());
+            return Err(format!("no hardware {name} encoder found"));
         }
 
         let mut last_err = String::new();
@@ -512,7 +530,9 @@ unsafe fn configure(act: &IMFActivate, hw: &HwVideo, params: SessionParams) -> R
         size: (width, height),
         bitrate_kbps,
         keyint_sec,
+        hevc,
     } = params;
+    let (subtype, _) = codec_of(&params);
     let t: IMFTransform = act.ActivateObject().map_err(e)?;
     // Hardware MFTs are asynchronous and must be unlocked explicitly.
     let attrs = t.GetAttributes().map_err(e)?;
@@ -528,13 +548,20 @@ unsafe fn configure(act: &IMFActivate, hw: &HwVideo, params: SessionParams) -> R
 
     // Encoders want the output type first.
     let rate = (hw.fps_num, hw.fps_den);
-    let out_type = media_type(&MFVideoFormat_H264, width, height, rate)?;
+    let out_type = media_type(&subtype, width, height, rate)?;
     out_type
         .SetUINT32(&MF_MT_AVG_BITRATE, bitrate_kbps * 1000)
         .map_err(e)?;
-    out_type
-        .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)
-        .map_err(e)?;
+    if hevc {
+        // Main (8-bit 4:2:0): what NV12 input makes anyway.
+        out_type
+            .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8.0 as u32)
+            .map_err(e)?;
+    } else {
+        out_type
+            .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)
+            .map_err(e)?;
+    }
     t.SetOutputType(0, &out_type, 0).map_err(e)?;
     let in_type = media_type(&MFVideoFormat_NV12, width, height, rate)?;
     t.SetInputType(0, &in_type, 0).map_err(e)?;
@@ -571,8 +598,9 @@ unsafe fn configure(act: &IMFActivate, hw: &HwVideo, params: SessionParams) -> R
     Ok(t)
 }
 
-/// True if the Annex B buffer starts with an SPS NAL unit.
-fn starts_with_sps(data: &[u8]) -> bool {
+/// True if the Annex B buffer starts with the stream's headers: an SPS
+/// NAL unit (H.264), or a VPS (HEVC).
+fn starts_with_header(data: &[u8], hevc: bool) -> bool {
     let nal = if data.starts_with(&[0, 0, 0, 1]) {
         data.get(4)
     } else if data.starts_with(&[0, 0, 1]) {
@@ -580,12 +608,17 @@ fn starts_with_sps(data: &[u8]) -> bool {
     } else {
         None
     };
-    nal.is_some_and(|b| b & 0x1f == 7)
+    if hevc {
+        nal.is_some_and(|b| (b >> 1) & 0x3f == 32)
+    } else {
+        nal.is_some_and(|b| b & 0x1f == 7)
+    }
 }
 
 fn run_session(
     hw: Arc<HwVideo>,
     params: SessionParams,
+    rate: Arc<std::sync::atomic::AtomicU32>,
     mut out: Box<dyn Write + Send>,
     on_first_input: Box<dyn FnOnce() + Send>,
     rx: Receiver<usize>,
@@ -616,6 +649,10 @@ fn run_session(
         }
     };
 
+    // Bitrate changes (adaptive bitrate) go through the codec API.
+    let codec_api: Option<ICodecAPI> = transform.cast().ok();
+    let mut current_kbps = params.bitrate_kbps;
+
     // 100 ns units; times are computed from the index so 29.97 fps doesn't drift.
     let (num, den) = (hw.fps_num as i64, hw.fps_den as i64);
     let frame_duration = 10_000_000 * den / num;
@@ -637,6 +674,17 @@ fn run_session(
                 }
                 match rx.recv() {
                     Ok(slot) => {
+                        let want = rate.load(std::sync::atomic::Ordering::Relaxed);
+                        if want != current_kbps && want > 0 {
+                            if let Some(api) = &codec_api {
+                                set_codec(
+                                    api,
+                                    &CODECAPI_AVEncCommonMeanBitRate,
+                                    VARIANT::from(want * 1000),
+                                );
+                            }
+                            current_kbps = want;
+                        }
                         let (tex, view) = &pool[next_tex];
                         next_tex = (next_tex + 1) % pool.len();
                         hw.convert(slot, view, params.size)?;
@@ -682,8 +730,9 @@ fn run_session(
                         let mut bytes = unsafe { sample_bytes(&sample)? };
                         if !wrote_header {
                             wrote_header = true;
-                            // Make sure the stream opens with SPS/PPS.
-                            if !starts_with_sps(&bytes) {
+                            // Make sure the stream opens with its headers
+                            // (SPS/PPS, plus VPS for HEVC).
+                            if !starts_with_header(&bytes, params.hevc) {
                                 if let Some(header) = unsafe { sequence_header(&transform) } {
                                     let mut with_header = header;
                                     with_header.extend_from_slice(&bytes);

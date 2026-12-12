@@ -21,6 +21,8 @@ enum StripAction {
     Remove(usize),
     /// Open the channel's audio filters.
     Filters(usize),
+    /// Open Advanced Audio Properties.
+    Advanced,
 }
 
 impl ObsNextApp {
@@ -39,6 +41,9 @@ impl ObsNextApp {
                     .color(MUTED),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::icon_button(ui, Icon::Sliders, "Advanced Audio Properties").clicked() {
+                    self.audio_props_open = true;
+                }
                 let resp = widgets::icon_button(ui, Icon::Plus, "Add audio channel");
                 let id = ui.make_persistent_id("mixer_add");
                 widgets::popup_menu(ui, &resp, id, PopupCloseBehavior::CloseOnClick, |ui| {
@@ -150,6 +155,9 @@ impl ObsNextApp {
             self.mixer.sources.push(AudioSource::new(name, device, 0.0));
             changed = true;
         }
+        if let Some(StripAction::Advanced) = action {
+            self.audio_props_open = true;
+        }
         if let Some(StripAction::Filters(i)) = action {
             if let Some(src) = self.mixer.sources.get(i) {
                 self.props_window = Some(super::properties::PropsWindow::container(format!(
@@ -170,6 +178,171 @@ impl ObsNextApp {
         }
     }
 }
+
+impl ObsNextApp {
+    /// Every channel's audio settings in one table, like OBS's Advanced
+    /// Audio Properties: volume, mono, balance, sync offset, monitoring and
+    /// tracks; plus where monitoring plays.
+    pub(super) fn advanced_audio_window(&mut self, ctx: &egui::Context) {
+        if !self.audio_props_open {
+            return;
+        }
+        let mut open = true;
+        let mut changed = false;
+        let mut device = self.monitoring_device.clone();
+        let outputs = crate::core::audio::Monitor::outputs();
+        let max_h = (ctx.screen_rect().height() - 200.0).max(200.0);
+        egui::Window::new(RichText::new("Advanced Audio Properties").font(font_sb(16.0)))
+            .id(egui::Id::new("advanced_audio_props"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(980.0)
+            .pivot(Align2::CENTER_CENTER)
+            .default_pos(ctx.screen_rect().center())
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Monitoring device").color(TEXT_DIM));
+                    egui::ComboBox::from_id_salt("monitoring_device")
+                        .width(320.0)
+                        .selected_text(device.clone().unwrap_or_else(|| "Default".into()))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut device, None, "Default");
+                            for name in &outputs {
+                                ui.selectable_value(&mut device, Some(name.clone()), name);
+                            }
+                        });
+                });
+                ui.add_space(8.0);
+                egui::ScrollArea::both()
+                    .id_salt("advanced_audio_scroll")
+                    .max_height(max_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        egui::Grid::new("advanced_audio_grid")
+                            .num_columns(7)
+                            .spacing(vec2(14.0, 8.0))
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for h in [
+                                    "Channel",
+                                    "Volume",
+                                    "Mono",
+                                    "Balance",
+                                    "Sync offset",
+                                    "Monitoring",
+                                    "Tracks",
+                                ] {
+                                    ui.label(RichText::new(h).font(font_sb(12.0)).color(MUTED));
+                                }
+                                ui.end_row();
+                                for (i, src) in self.mixer.sources.iter_mut().enumerate() {
+                                    let name = RichText::new(&src.name).color(if src.active {
+                                        TEXT
+                                    } else {
+                                        MUTED
+                                    });
+                                    ui.label(name).on_hover_text(if src.active {
+                                        src.device.label()
+                                    } else {
+                                        "Hidden right now (its source isn't shown)".to_string()
+                                    });
+                                    // Volume in dB, like OBS.
+                                    let mut db = src.volume_db().max(MIN_DB);
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut db)
+                                                .range(MIN_DB..=0.0)
+                                                .speed(0.1)
+                                                .fixed_decimals(1)
+                                                .suffix(" dB"),
+                                        )
+                                        .changed()
+                                    {
+                                        src.volume = if db <= MIN_DB { 0.0 } else { db_to_lin(db) };
+                                        changed = true;
+                                    }
+                                    changed |= ui.checkbox(&mut src.mono, "").changed();
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("L").font(font(11.0)).color(MUTED));
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(&mut src.balance, 0.0..=1.0)
+                                                    .show_value(false),
+                                            )
+                                            .changed();
+                                        ui.label(RichText::new("R").font(font(11.0)).color(MUTED));
+                                        if (src.balance - 0.5).abs() > 1e-3
+                                            && ui.small_button("Center").clicked()
+                                        {
+                                            src.balance = 0.5;
+                                            changed = true;
+                                        }
+                                    });
+                                    changed |= ui
+                                        .add(
+                                            egui::DragValue::new(&mut src.sync_ms)
+                                                .range(0..=crate::core::audio::MAX_SYNC_MS)
+                                                .speed(1.0)
+                                                .suffix(" ms"),
+                                        )
+                                        .changed();
+                                    // Off / Monitor only / Monitor and output.
+                                    let mode = match (src.monitor, src.monitor_only) {
+                                        (false, _) => 0,
+                                        (true, true) => 1,
+                                        (true, false) => 2,
+                                    };
+                                    let mut pick = mode;
+                                    egui::ComboBox::from_id_salt(("monitoring_mode", i))
+                                        .width(180.0)
+                                        .selected_text(MONITOR_MODES[mode])
+                                        .show_ui(ui, |ui| {
+                                            for (k, label) in MONITOR_MODES.iter().enumerate() {
+                                                ui.selectable_value(&mut pick, k, *label);
+                                            }
+                                        });
+                                    if pick != mode {
+                                        src.monitor = pick != 0;
+                                        src.monitor_only = pick == 1;
+                                        changed = true;
+                                    }
+                                    ui.horizontal(|ui| {
+                                        for t in 0..crate::core::audio_bus::TRACKS {
+                                            let bit = 1u8 << t;
+                                            let mut on = src.tracks & bit != 0;
+                                            if ui.checkbox(&mut on, format!("{}", t + 1)).changed()
+                                            {
+                                                src.tracks ^= bit;
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                    ui.end_row();
+                                    if changed {
+                                        src.sync_gain();
+                                    }
+                                }
+                            });
+                    });
+            });
+        if device != self.monitoring_device {
+            self.monitoring_device = device;
+            self.save_settings_quietly();
+        }
+        if changed {
+            self.mixer_dirty = true;
+        }
+        self.audio_props_open = open;
+    }
+}
+
+/// Monitoring choices, like OBS.
+const MONITOR_MODES: [&str; 3] = [
+    "Monitor Off",
+    "Monitor Only (mute output)",
+    "Monitor and Output",
+];
 
 #[allow(clippy::too_many_arguments)]
 fn channel_strip(
@@ -242,6 +415,16 @@ fn channel_strip(
             src.monitor = !src.monitor;
             *changed = true;
         }
+        if src.monitor
+            && widgets::menu_check(ui, src.monitor_only, "Monitor only (mute output)").clicked()
+        {
+            src.monitor_only = !src.monitor_only;
+            *changed = true;
+        }
+        if widgets::menu_check(ui, src.mono, "Mono").clicked() {
+            src.mono = !src.mono;
+            *changed = true;
+        }
         if widgets::menu_item(ui, Some(Icon::Refresh), "Reset to 0 dB").clicked() {
             src.volume = 1.0;
             *changed = true;
@@ -258,6 +441,21 @@ fn channel_strip(
             && widgets::menu_item(ui, Some(Icon::Sliders), &label).clicked()
         {
             *action = Some(StripAction::Filters(i));
+        }
+        if widgets::menu_item(ui, Some(Icon::Sliders), "Advanced Audio Properties…").clicked() {
+            *action = Some(StripAction::Advanced);
+        }
+        // Which audio tracks it's mixed into (outputs pick their tracks in
+        // Settings → Output), like OBS's Advanced Audio Properties.
+        widgets::menu_separator(ui);
+        widgets::menu_label(ui, "TRACKS");
+        for t in 0..crate::core::audio_bus::TRACKS {
+            let bit = 1u8 << t;
+            if widgets::menu_check(ui, src.tracks & bit != 0, &format!("Track {}", t + 1)).clicked()
+            {
+                src.tracks ^= bit;
+                *changed = true;
+            }
         }
         widgets::menu_separator(ui);
         widgets::menu_label(ui, "DEVICE");
@@ -416,10 +614,62 @@ fn channel_strip(
         if src.muted { REC } else { TEXT_DIM },
     );
 
-    let btn = Rect::from_center_size(
-        pos2(inner.center().x, inner.bottom() - 20.0),
-        vec2(inner.width().min(60.0), 32.0),
-    );
+    // Mute, and next to it a quick monitoring toggle (not for desktop
+    // audio: hearing it again in the headphones would echo).
+    let can_monitor = !src.device.is_output();
+    let row_y = inner.bottom() - 20.0;
+    let (btn, mon_btn) = if can_monitor {
+        let w = ((inner.width() - 6.0) / 2.0).min(44.0);
+        let gap = 6.0;
+        let left = inner.center().x - w - gap / 2.0;
+        (
+            Rect::from_min_size(pos2(left, row_y - 16.0), vec2(w, 32.0)),
+            Some(Rect::from_min_size(
+                pos2(left + w + gap, row_y - 16.0),
+                vec2(w, 32.0),
+            )),
+        )
+    } else {
+        (
+            Rect::from_center_size(
+                pos2(inner.center().x, row_y),
+                vec2(inner.width().min(60.0), 32.0),
+            ),
+            None,
+        )
+    };
+    if let Some(mb) = mon_btn {
+        let mresp = ui.interact(mb, ui.id().with(("monitor", i)), Sense::click());
+        // Monitor and output: accent; monitor only: amber (not in the mix).
+        let on_color = if src.monitor_only { WARN } else { ACCENT };
+        let (bg, stroke, fg) = if src.monitor {
+            (
+                on_color.linear_multiply(0.18),
+                on_color.linear_multiply(0.7),
+                on_color,
+            )
+        } else if mresp.hovered() {
+            (SURFACE_HI, BORDER_HI, TEXT)
+        } else {
+            (SURFACE, BORDER, TEXT_DIM)
+        };
+        painter.rect(mb, 8.0, bg, Stroke::new(1.0, stroke), StrokeKind::Inside);
+        icons::paint(
+            &painter,
+            Rect::from_center_size(mb.center(), vec2(17.0, 17.0)),
+            Icon::Headphones,
+            fg,
+        );
+        let tip = match (src.monitor, src.monitor_only) {
+            (false, _) => "Monitor: hear it in your headphones",
+            (true, true) => "Monitoring only (left out of streams and recordings) — click to stop",
+            (true, false) => "Monitoring (also in streams and recordings) — click to stop",
+        };
+        if mresp.on_hover_text(tip).clicked() {
+            src.monitor = !src.monitor;
+            *changed = true;
+        }
+    }
     let resp = ui.interact(btn, ui.id().with(("mute", i)), Sense::click());
     let (bg, stroke, fg) = if src.muted {
         (REC.linear_multiply(0.18), REC.linear_multiply(0.7), REC)

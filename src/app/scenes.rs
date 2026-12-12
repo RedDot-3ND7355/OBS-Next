@@ -16,6 +16,13 @@ enum SceneAction {
     Rename(usize, String),
     /// Filters on the whole scene.
     Filters(usize),
+    /// Record it on its own too (ISO) on / off.
+    ToggleIso(usize),
+    /// Vertical canvas (9:16) scene on / off.
+    ToggleVertical(usize),
+    AddVertical,
+    /// Keep its sources loaded off screen on / off.
+    ToggleKeep(usize),
 }
 
 impl ObsNextApp {
@@ -35,6 +42,9 @@ impl ObsNextApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if widgets::icon_button(ui, Icon::Plus, "Add scene").clicked() {
                     action = Some(SceneAction::Add);
+                }
+                if widgets::icon_button(ui, Icon::Monitor, "Add vertical scene (9:16)").clicked() {
+                    action = Some(SceneAction::AddVertical);
                 }
             });
         });
@@ -94,7 +104,17 @@ impl ObsNextApp {
         let n_src = scene.items.len();
         let is_program = self.compositor.program_scene == Some(i);
         let is_preview = self.studio_mode && self.preview_scene == Some(i);
-        let selected = if self.studio_mode {
+        // A vertical scene is selected while it's the one being edited;
+        // main scenes step back meanwhile.
+        let vertical_size = scene.size;
+        let on_vertical =
+            vertical_size.is_some() && self.vertical.program.as_deref() == Some(name.as_str());
+        let editing_vertical = self.vertical.editing && self.vertical_scene_index().is_some();
+        let selected = if vertical_size.is_some() {
+            on_vertical && editing_vertical
+        } else if editing_vertical {
+            false
+        } else if self.studio_mode {
             is_preview
         } else {
             is_program
@@ -133,20 +153,36 @@ impl ObsNextApp {
             let thumb = Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(thumb_w, thumb_h));
             // A snapshot (every few seconds on screen, and as it leaves);
             // the live canvas only until the first one exists.
-            let live = self.scene_thumbnail(&name).or_else(|| {
-                if is_program {
-                    self.canvas_texture(Canvas::Program)
-                } else if is_preview {
-                    self.canvas_texture(Canvas::Preview)
-                } else {
-                    None
-                }
-            });
+            // Vertical scenes: the vertical canvas itself (main-canvas
+            // snapshots would squeeze the portrait layout into 16:9).
+            let (cw, ch) = match vertical_size {
+                Some([w, h]) => (w, h),
+                None => crate::core::video::canvas_f(),
+            };
+            let live = if vertical_size.is_some() {
+                on_vertical
+                    .then(|| {
+                        self.engine
+                            .as_ref()
+                            .and_then(|e| e.iso_preview(vertical::KEY))
+                    })
+                    .flatten()
+                    .map(|(tex, _)| tex)
+            } else {
+                self.scene_thumbnail(&name).or_else(|| {
+                    if is_program {
+                        self.canvas_texture(Canvas::Program)
+                    } else if is_preview {
+                        self.canvas_texture(Canvas::Preview)
+                    } else {
+                        None
+                    }
+                })
+            };
             match live {
                 Some(tex) => {
                     // Letterbox canvases that aren't 16:9 (vertical, ultrawide).
                     p.rect_filled(thumb, 7.0, Color32::BLACK);
-                    let (cw, ch) = crate::core::video::canvas_f();
                     p.image(
                         tex,
                         widgets::fit_aspect(thumb, cw / ch),
@@ -160,7 +196,11 @@ impl ObsNextApp {
                     p.text(
                         thumb.center(),
                         egui::Align2::CENTER_CENTER,
-                        "Not shown yet",
+                        if vertical_size.is_some() {
+                            "Vertical (9:16)"
+                        } else {
+                            "Not shown yet"
+                        },
                         font(10.5),
                         MUTED,
                     );
@@ -185,7 +225,10 @@ impl ObsNextApp {
                     ui,
                     &format!(
                         "{} · {n_src} source{}",
-                        crate::core::video::current().label(),
+                        match vertical_size {
+                            Some([w, h]) => format!("{}×{} vertical", w as u32, h as u32),
+                            None => crate::core::video::current().label(),
+                        },
                         if n_src == 1 { "" } else { "s" }
                     ),
                     font(12.0),
@@ -197,10 +240,18 @@ impl ObsNextApp {
                 p.galley(pos2(tx, cy - 20.0), title, TEXT);
                 p.galley(pos2(tx, cy + 1.0), sub, MUTED);
 
+                let iso = self.compositor.scenes[i].iso;
+                let vertical = vertical_size.is_some();
+                // LIVE only while a vertical stream / recording runs.
+                let vertical_live = on_vertical && !self.vertical.running.is_empty();
                 let badge = match (self.studio_mode, is_program, is_preview) {
+                    _ if vertical_live => Some(("9:16 LIVE", REC)),
+                    _ if on_vertical => Some(("9:16 ACTIVE", ACCENT)),
+                    _ if vertical => Some(("9:16", MUTED)),
                     (_, true, _) if self.is_streaming() => Some(("LIVE", REC)),
                     (true, true, _) => Some(("PROGRAM", REC)),
                     (true, false, true) => Some(("PREVIEW", LIVE)),
+                    _ if iso => Some(("ISO", WARN)),
                     _ => None,
                 };
                 if let Some((text, color)) = badge {
@@ -226,6 +277,9 @@ impl ObsNextApp {
         }
 
         let last = self.compositor.scenes.len().saturating_sub(1);
+        let iso_on = self.compositor.scenes[i].iso;
+        let vertical_on = self.compositor.scenes[i].size.is_some();
+        let keep_on = self.compositor.scenes[i].keep_loaded;
         let rename_buf = &mut self.rename_buf;
         resp.context_menu(|ui| {
             ui.set_min_width(220.0);
@@ -248,6 +302,41 @@ impl ObsNextApp {
             }
             if ui.button("Duplicate").clicked() {
                 *action = Some(SceneAction::Duplicate(i));
+                ui.close_menu();
+            }
+            let mut keep = keep_on;
+            if ui
+                .checkbox(&mut keep, "Keep in memory")
+                .on_hover_text(
+                    "Its sources keep running while it's off screen: instant switch, videos and \
+                     browser animations don't restart (uses more memory / GPU)",
+                )
+                .clicked()
+            {
+                *action = Some(SceneAction::ToggleKeep(i));
+                ui.close_menu();
+            }
+            let mut vertical = vertical_on;
+            if ui
+                .checkbox(&mut vertical, "Vertical canvas (9:16)")
+                .on_hover_text(
+                    "Lay it out on the portrait canvas (Vertical panel) instead of the main one",
+                )
+                .clicked()
+            {
+                *action = Some(SceneAction::ToggleVertical(i));
+                ui.close_menu();
+            }
+            let mut iso = iso_on;
+            if ui
+                .checkbox(&mut iso, "Record separately (ISO)")
+                .on_hover_text(
+                    "While recording, this scene is also saved to its own file (video only), \
+                     whatever is on Program",
+                )
+                .clicked()
+            {
+                *action = Some(SceneAction::ToggleIso(i));
                 ui.close_menu();
             }
             if ui
@@ -277,6 +366,15 @@ impl ObsNextApp {
 
     fn apply_scene_action(&mut self, action: SceneAction) {
         let len = self.compositor.scenes.len();
+        // Vertical scenes go on the vertical canvas, not Program.
+        match action {
+            SceneAction::Select(i) | SceneAction::Activate(i) if self.is_vertical_scene(i) => {
+                self.select_vertical_scene(i);
+                return;
+            }
+            SceneAction::Select(_) | SceneAction::Activate(_) => self.vertical.editing = false,
+            _ => {}
+        }
         match action {
             SceneAction::Select(i) => {
                 if self.studio_mode {
@@ -302,7 +400,14 @@ impl ObsNextApp {
             SceneAction::Duplicate(i) if i < len => {
                 let base = format!("{} copy", self.compositor.scenes[i].name);
                 let name = self.unique_scene_name(&base);
-                let copy = self.compositor.scenes[i].duplicate(name);
+                let mut copy = self.compositor.scenes[i].duplicate(name);
+                // The copy has its own sources: start the native ones (plugin
+                // sources start when they're shown).
+                for it in &mut copy.items {
+                    if !it.source.is_plugin() {
+                        let _ = it.source.start();
+                    }
+                }
                 self.compositor.insert_scene(i + 1, copy);
                 if let Some(p) = self.preview_scene {
                     if p > i {
@@ -313,6 +418,22 @@ impl ObsNextApp {
             SceneAction::Filters(i) if i < len => {
                 let key = format!("scene:{}", self.compositor.scenes[i].name);
                 self.props_window = Some(super::properties::PropsWindow::container(key));
+            }
+            SceneAction::ToggleVertical(i) if i < len => self.toggle_vertical_scene(i),
+            SceneAction::AddVertical => self.add_vertical_scene(),
+            SceneAction::ToggleKeep(i) if i < len => {
+                let s = &mut self.compositor.scenes[i];
+                s.keep_loaded = !s.keep_loaded;
+            }
+            SceneAction::ToggleIso(i) if i < len => {
+                let s = &mut self.compositor.scenes[i];
+                s.iso = !s.iso;
+                let msg = if s.iso {
+                    format!("\"{}\" will also be recorded on its own (ISO)", s.name)
+                } else {
+                    format!("\"{}\" is no longer recorded on its own", s.name)
+                };
+                self.notify(msg);
             }
             SceneAction::MoveUp(i) if i > 0 && i < len => self.swap_scenes(i, i - 1),
             SceneAction::MoveDown(i) if i + 1 < len => self.swap_scenes(i, i + 1),

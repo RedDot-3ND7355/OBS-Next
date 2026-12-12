@@ -10,6 +10,11 @@ use egui::{
 };
 
 enum MenuAction {
+    Undo,
+    Redo,
+    Projector(super::projectors::ProjectorKind),
+    Screenshot,
+    Wizard,
     Import,
     TogglePanel(Panel),
     SaveLayout,
@@ -245,6 +250,7 @@ impl ObsNextApp {
             .map(|p| (p.clone(), self.panel_open(p)))
             .collect();
         let layouts = self.available_layouts.clone();
+        let (can_undo, can_redo) = (self.can_undo(), self.can_redo());
         let mut action = None;
 
         widgets::popup_menu(
@@ -253,10 +259,33 @@ impl ObsNextApp {
             id,
             PopupCloseBehavior::CloseOnClickOutside,
             |ui| {
+                widgets::menu_label(ui, "EDIT");
+                if ui
+                    .add_enabled_ui(can_undo, |ui| {
+                        widgets::menu_item(ui, Some(Icon::ChevronLeft), "Undo  (Ctrl+Z)")
+                    })
+                    .inner
+                    .clicked()
+                {
+                    action = Some(MenuAction::Undo);
+                }
+                if ui
+                    .add_enabled_ui(can_redo, |ui| {
+                        widgets::menu_item(ui, Some(Icon::ChevronRight), "Redo  (Ctrl+Y)")
+                    })
+                    .inner
+                    .clicked()
+                {
+                    action = Some(MenuAction::Redo);
+                }
+                widgets::menu_separator(ui);
                 if widgets::menu_item(ui, Some(Icon::Folder), "Import OBS scene collection…")
                     .clicked()
                 {
                     action = Some(MenuAction::Import);
+                }
+                if widgets::menu_item(ui, Some(Icon::Help), "Setup wizard…").clicked() {
+                    action = Some(MenuAction::Wizard);
                 }
                 widgets::menu_separator(ui);
                 widgets::menu_label(ui, "PANELS");
@@ -264,6 +293,23 @@ impl ObsNextApp {
                     if widgets::menu_check(ui, *open, panel.title()).clicked() {
                         action = Some(MenuAction::TogglePanel(panel.clone()));
                     }
+                }
+                widgets::menu_separator(ui);
+                widgets::menu_label(ui, "VIEW");
+                {
+                    use super::projectors::ProjectorKind as K;
+                    for (kind, label) in [
+                        (K::Program, "Program projector"),
+                        (K::Preview, "Preview projector"),
+                        (K::Multiview, "Multiview projector"),
+                    ] {
+                        if widgets::menu_item(ui, Some(Icon::Monitor), label).clicked() {
+                            action = Some(MenuAction::Projector(kind));
+                        }
+                    }
+                }
+                if widgets::menu_item(ui, Some(Icon::Image), "Screenshot of Program").clicked() {
+                    action = Some(MenuAction::Screenshot);
                 }
                 widgets::menu_separator(ui);
                 widgets::menu_label(ui, "LAYOUTS");
@@ -294,6 +340,26 @@ impl ObsNextApp {
 
         let Some(action) = action else { return };
         match action {
+            MenuAction::Projector(kind) => {
+                widgets::close_popup(ui);
+                self.open_projector(kind);
+            }
+            MenuAction::Wizard => {
+                widgets::close_popup(ui);
+                self.wizard = Some(super::wizard::Wizard::new());
+            }
+            MenuAction::Screenshot => {
+                widgets::close_popup(ui);
+                self.take_screenshot();
+            }
+            MenuAction::Undo => {
+                widgets::close_popup(ui);
+                self.undo();
+            }
+            MenuAction::Redo => {
+                widgets::close_popup(ui);
+                self.redo();
+            }
             MenuAction::Import => {
                 widgets::close_popup(ui);
                 self.show_import_dialog = true;

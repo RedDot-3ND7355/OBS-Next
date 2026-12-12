@@ -22,9 +22,9 @@
 
 use super::audio_bus::{AudioBlock, AudioBus, SAMPLE_RATE};
 use super::capture::SharedTextures;
-use super::encode::EncoderMode;
+use super::encode::{is_av1, is_hevc, EncoderMode};
 use super::mf_encoder::{self, HwVideo};
-use super::output::{Output, OutputSink};
+use super::output::{Output, OutputSink, RecFormat};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -76,15 +76,17 @@ pub enum SessionKind {
 
 /// A running replay buffer's segments (see `SessionKind::Replay`).
 #[derive(Clone)]
-struct ReplayRing {
+pub(crate) struct ReplayRing {
     /// Temporary folder with the segments ("seg_000.ts"…).
-    dir: std::path::PathBuf,
+    pub(crate) dir: std::path::PathBuf,
     /// Seconds to keep, and each segment's length (the keyframe interval).
     seconds: u32,
     segment_sec: u32,
     /// Where saved replays go, and the output's name (for messages).
     folder: String,
     name: String,
+    /// Saved files are "<prefix> <date>.mkv".
+    pub(crate) prefix: String,
 }
 
 impl ReplayRing {
@@ -92,6 +94,23 @@ impl ReplayRing {
     /// written and a spare so saving never reads one being overwritten.
     fn wrap(&self) -> u32 {
         self.seconds.div_ceil(self.segment_sec.max(1)) + 3
+    }
+
+    /// FFmpeg output options writing the segments: (muxer, target, options
+    /// that go before `-f`).
+    pub(crate) fn segment_output(&self) -> (&'static str, String, Vec<String>) {
+        (
+            "segment",
+            self.dir.join("seg_%03d.ts").display().to_string(),
+            vec![
+                "-segment_format".into(),
+                "mpegts".into(),
+                "-segment_time".into(),
+                self.segment_sec.to_string(),
+                "-segment_wrap".into(),
+                self.wrap().to_string(),
+            ],
+        )
     }
 }
 
@@ -118,7 +137,31 @@ struct Session {
     replay: Option<ReplayRing>,
     /// Recordings: the files written (none known when splitting).
     files: Vec<RecFile>,
+    /// When FFmpeg was started (how long a dropped stream had run).
+    spawned: Instant,
+    /// Adaptive bitrate (GPU streams that asked for it).
+    adapt: Option<Adapt>,
 }
+
+/// Adaptive bitrate for one GPU stream: frames dropped because the
+/// connection can't keep up lower the encoder's bitrate; calm brings it back.
+struct Adapt {
+    /// What the encoder follows (kbps), and the output's own bitrate.
+    rate: Arc<std::sync::atomic::AtomicU32>,
+    base: u32,
+    /// Last look: when, and the frame counters then.
+    at: Instant,
+    sent: u64,
+    dropped: u64,
+    /// No drops since (raise again after a while).
+    calm_since: Instant,
+}
+
+/// How often adaptive bitrate looks, and how long it must be calm to raise.
+const ADAPT_EVERY: Duration = Duration::from_secs(2);
+const ADAPT_CALM: Duration = Duration::from_secs(10);
+/// Lowest it goes, as a share of the output's bitrate.
+const ADAPT_FLOOR: f32 = 0.4;
 
 /// A recording file a session writes.
 #[derive(Clone, Debug)]
@@ -126,6 +169,8 @@ struct RecFile {
     output: String,
     path: String,
     remux: bool,
+    /// The format's `-movflags` (kept when parts are joined).
+    movflags: Option<&'static str>,
 }
 
 /// What finishing a recording (stop) does once FFmpeg has exited.
@@ -145,6 +190,8 @@ pub struct SessionEnded {
     pub kind: SessionKind,
     pub outputs: Vec<String>,
     pub message: String,
+    /// How long it ran.
+    pub ran: Duration,
 }
 
 pub struct EncodeManager {
@@ -198,6 +245,12 @@ impl EncodeManager {
             .iter()
             .find_map(|s| s.replay.clone())
             .ok_or("The replay buffer isn't running")?;
+        self.save_replay_ring(ring)
+    }
+
+    /// Save a replay ring's last seconds (also the vertical canvas's,
+    /// which run outside these sessions); results as for `save_replay`.
+    pub(crate) fn save_replay_ring(&self, ring: ReplayRing) -> Result<(), String> {
         let results = self.replay_saves.clone();
         std::thread::Builder::new()
             .name("replay-save".into())
@@ -300,6 +353,62 @@ impl EncodeManager {
         self.sessions.iter().map(|s| s.dropped).sum()
     }
 
+    /// Adaptive bitrate: per GPU stream, more than 2% of frames dropped in
+    /// the last look → bitrate down a quarter (not below 40%); calm for
+    /// 10 s → back up a tenth, up to the output's bitrate.
+    fn adapt_bitrates(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        for s in &mut self.sessions {
+            let Some(a) = s.adapt.as_mut() else { continue };
+            if a.at.elapsed() < ADAPT_EVERY {
+                continue;
+            }
+            let (ds, dd) = (
+                s.sent.saturating_sub(a.sent),
+                s.dropped.saturating_sub(a.dropped),
+            );
+            a.at = Instant::now();
+            a.sent = s.sent;
+            a.dropped = s.dropped;
+            let now = a.rate.load(Relaxed);
+            let floor = (a.base as f32 * ADAPT_FLOOR) as u32;
+            let next = if ds + dd > 0 && dd * 100 > (ds + dd) * 2 {
+                a.calm_since = Instant::now();
+                (now * 3 / 4).max(floor)
+            } else if dd == 0 && now < a.base && a.calm_since.elapsed() >= ADAPT_CALM {
+                a.calm_since = Instant::now();
+                (now + a.base / 10).min(a.base)
+            } else {
+                if dd > 0 {
+                    a.calm_since = Instant::now();
+                }
+                now
+            };
+            if next != now {
+                a.rate.store(next, Relaxed);
+                note(format!(
+                    "{}: bitrate {} to {next} kbps ({})",
+                    s.outputs.join(", "),
+                    if next < now { "lowered" } else { "raised" },
+                    if next < now {
+                        "the connection can't keep up"
+                    } else {
+                        "the connection is keeping up again"
+                    }
+                ));
+            }
+        }
+    }
+
+    /// Frames handed to the encoders of `kind` so far, and frames dropped
+    /// because an encoder (or the connection behind it) was behind.
+    pub fn frame_counts(&self, kind: SessionKind) -> (u64, u64) {
+        self.sessions
+            .iter()
+            .filter(|s| s.kind == kind)
+            .fold((0, 0), |(a, b), s| (a + s.sent, b + s.dropped))
+    }
+
     /// Start encoding for `outputs`. Returns per-output results by name.
     pub fn start(
         &mut self,
@@ -321,7 +430,8 @@ impl EncodeManager {
         for group in groups {
             let names: Vec<String> = group.iter().map(|o| o.name.clone()).collect();
             // Hardware presets try the zero-copy path first, then fall back.
-            let wants_hw = group[0].encoder.codec != "x264";
+            // AV1 goes through FFmpeg's encoders (no Media Foundation path).
+            let wants_hw = group[0].encoder.codec != "x264" && !is_av1(&group[0].encoder.codec);
             let hw = if wants_hw { self.ensure_hw() } else { None };
             let attempt = match hw {
                 Some(hw) => match spawn_session(kind, &group, &self.audio, Some(hw)) {
@@ -345,7 +455,9 @@ impl EncodeManager {
                         self.record_since
                             .get_or_insert_with(std::time::SystemTime::now);
                         // Split files have names FFmpeg picks: found later.
-                        for o in group.iter().filter(|o| o.remux_mp4 && o.split_minutes > 0) {
+                        for o in group.iter().filter(|o| {
+                            o.remux_mp4 && o.split_minutes > 0 && o.file_format() == RecFormat::Mkv
+                        }) {
                             if let OutputSink::File { path } = &o.sink {
                                 let folder = recordings_folder(path);
                                 if !self.record_scan.contains(&folder) {
@@ -437,6 +549,7 @@ impl EncodeManager {
     /// Feed each session up to its constant-rate frame count, and report
     /// sessions that ended on their own.
     pub fn pump(&mut self) -> Vec<SessionEnded> {
+        self.adapt_bitrates();
         let mut ended = Vec::new();
         let mut i = 0;
         while i < self.sessions.len() {
@@ -464,6 +577,7 @@ impl EncodeManager {
                     kind: s.kind,
                     outputs: s.outputs,
                     message,
+                    ran: s.spawned.elapsed(),
                 });
                 continue;
             }
@@ -509,7 +623,7 @@ impl Drop for EncodeManager {
 }
 
 /// `ffmpeg.exe` next to our executable wins; otherwise rely on PATH.
-fn ffmpeg_path() -> std::path::PathBuf {
+pub(crate) fn ffmpeg_path() -> std::path::PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         let name = if cfg!(windows) {
             "ffmpeg.exe"
@@ -524,11 +638,18 @@ fn ffmpeg_path() -> std::path::PathBuf {
     "ffmpeg".into()
 }
 
-fn video_args(codec: &str, bitrate: u32, keyint_sec: u32) -> Vec<String> {
+pub(crate) fn video_args(codec: &str, bitrate: u32, keyint_sec: u32) -> Vec<String> {
     let mut a: Vec<String> = match codec {
         "NVENC" => vec!["-c:v", "h264_nvenc", "-preset", "p4"],
         "AMF" => vec!["-c:v", "h264_amf", "-quality", "speed"],
         "QSV" => vec!["-c:v", "h264_qsv", "-preset", "veryfast"],
+        "NVENC HEVC" => vec!["-c:v", "hevc_nvenc", "-preset", "p4"],
+        "AMF HEVC" => vec!["-c:v", "hevc_amf", "-quality", "speed"],
+        "QSV HEVC" => vec!["-c:v", "hevc_qsv", "-preset", "veryfast"],
+        // AV1 needs an RTX 40 / RX 7000 / Arc (or newer) GPU.
+        "NVENC AV1" => vec!["-c:v", "av1_nvenc", "-preset", "p4"],
+        "AMF AV1" => vec!["-c:v", "av1_amf", "-quality", "speed"],
+        "QSV AV1" => vec!["-c:v", "av1_qsv", "-preset", "veryfast"],
         _ => vec!["-c:v", "libx264", "-preset", "veryfast"],
     }
     .into_iter()
@@ -556,11 +677,20 @@ fn video_args(codec: &str, bitrate: u32, keyint_sec: u32) -> Vec<String> {
 }
 
 /// Destination for one output: (muxer, target).
-fn destination(o: &Output) -> Result<(&'static str, String), String> {
+pub(crate) fn destination(o: &Output) -> Result<(&'static str, String), String> {
     match &o.sink {
         OutputSink::Rtmp { server, key } => {
             if server.trim().is_empty() {
                 return Err(format!("{}: no server URL set", o.name));
+            }
+            // Twitch's RTMP ingest closes the connection on HEVC / AV1.
+            if o.service == super::output::Service::Twitch
+                && (is_hevc(&o.encoder.codec) || is_av1(&o.encoder.codec))
+            {
+                return Err(format!(
+                    "{}: only H.264 works on Twitch — pick an H.264 encoder",
+                    o.name
+                ));
             }
             // SRT: the whole address is the URL (stream id inside it).
             if server.trim().starts_with("srt://") {
@@ -580,14 +710,20 @@ fn destination(o: &Output) -> Result<(&'static str, String), String> {
                 format!("{}/{}", server.trim().trim_end_matches('/'), key.trim()),
             ))
         }
-        OutputSink::File { path } => Ok(("matroska", recording_file(&o.name, path)?)),
+        OutputSink::File { path } => {
+            let format = o.file_format();
+            Ok((
+                format.muxer(),
+                recording_file(&o.name, path, format.extension())?,
+            ))
+        }
         OutputSink::VirtualCam => Err("Virtual camera isn't an FFmpeg output".into()),
     }
 }
 
-/// A new recording file in `folder` (default: Videos): "OBS-Next <date>.mkv".
-/// MKV survives crashes (MP4 doesn't); remux later if needed.
-pub fn recording_file(output: &str, folder: &str) -> Result<String, String> {
+/// A new recording file in `folder` (default: Videos): "OBS-Next
+/// <date>.<ext>". MKV survives crashes (plain MP4 doesn't).
+pub fn recording_file(output: &str, folder: &str, ext: &str) -> Result<String, String> {
     let dir = if folder.trim().is_empty() {
         default_recordings_dir()
     } else {
@@ -595,9 +731,16 @@ pub fn recording_file(output: &str, folder: &str) -> Result<String, String> {
     };
     std::fs::create_dir_all(&dir).map_err(|e| format!("{output}: {e}"))?;
     Ok(dir
-        .join(format!("OBS-Next {}.mkv", timestamp()))
+        .join(format!("OBS-Next {}.{ext}", timestamp()))
         .display()
         .to_string())
+}
+
+/// A new screenshot file in `folder` (default: Videos): "Screenshot
+/// <date>.png".
+pub fn screenshot_file(folder: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(recordings_folder(folder))
+        .join(format!("Screenshot {}.png", timestamp()))
 }
 
 /// The folder recordings and replays go to (`folder`, or Videos).
@@ -617,7 +760,7 @@ fn default_recordings_dir() -> std::path::PathBuf {
 }
 
 /// UTC "YYYY-MM-DD HH-MM-SS" without pulling in a date crate.
-fn timestamp() -> String {
+pub(crate) fn timestamp() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -672,8 +815,9 @@ fn spawn_session(
         "-loglevel".into(),
         "level+warning".into(),
     ];
+    let hevc = is_hevc(&lead.encoder.codec);
     if hw.is_some() {
-        // Video: H.264 already encoded on the GPU, on stdin. Raw H.264 has
+        // Video: H.264 / HEVC already encoded on the GPU, on stdin. Raw H.264 has
         // no timestamps, and without them FFmpeg stops reading the audio
         // after a few seconds (no sound) and holds the stream back: each
         // packet is stamped with the time it arrives. Probing is kept
@@ -691,7 +835,7 @@ fn spawn_session(
                 "-analyzeduration",
                 "500000",
                 "-f",
-                "h264",
+                if hevc { "hevc" } else { "h264" },
                 "-framerate",
             ]
             .iter()
@@ -728,11 +872,20 @@ fn spawn_session(
             "-".into(),
         ]);
     }
+    // Audio tracks: every track any output here carries, in order; each
+    // destination then takes its own (tee `select`).
+    let mut tracks: Vec<usize> = group.iter().flat_map(|o| o.tracks()).collect();
+    tracks.sort_unstable();
+    tracks.dedup();
+    if tracks.is_empty() {
+        tracks.push(0);
+    }
     args.extend([
-        // Audio: the mixer's 48 kHz stereo float stream. The format is
-        // given, so it's barely probed: FFmpeg's default (0 here means the
-        // default too) reads ~4 s of it in real time first, and the video
-        // waiting meanwhile lost the start of recordings.
+        // Audio: the mixer's 48 kHz float tracks, interleaved as one
+        // stream (stereo per track). The format is given, so it's barely
+        // probed: FFmpeg's default (0 here means the default too) reads
+        // ~4 s of it in real time first, and the video waiting meanwhile
+        // lost the start of recordings.
         "-thread_queue_size".into(),
         "1024".into(),
         "-probesize".into(),
@@ -744,14 +897,33 @@ fn spawn_session(
         "-ar".into(),
         SAMPLE_RATE.to_string(),
         "-ac".into(),
-        "2".into(),
+        (tracks.len() * 2).to_string(),
         "-i".into(),
         format!("tcp://127.0.0.1:{audio_port}"),
         "-map".into(),
         "0:v".into(),
-        "-map".into(),
-        "1:a".into(),
     ]);
+    if tracks.len() == 1 {
+        args.extend(["-map".to_string(), "1:a".into()]);
+    } else {
+        // Split the interleaved tracks into one stereo stream each.
+        let n = tracks.len();
+        let mut graph = format!("[1:a]asplit={n}");
+        for k in 0..n {
+            graph.push_str(&format!("[s{k}]"));
+        }
+        for k in 0..n {
+            graph.push_str(&format!(
+                ";[s{k}]pan=stereo|c0=c{}|c1=c{}[a{k}]",
+                2 * k,
+                2 * k + 1
+            ));
+        }
+        args.extend(["-filter_complex".to_string(), graph]);
+        for k in 0..n {
+            args.extend(["-map".to_string(), format!("[a{k}]")]);
+        }
+    }
     if hw.is_some() {
         args.extend(["-c:v".to_string(), "copy".into()]);
     } else {
@@ -806,22 +978,32 @@ fn spawn_session(
         .flatten();
     let mut files = Vec::new();
     if kind == SessionKind::Record && split.is_none() {
-        for (o, (muxer, target)) in group.iter().zip(&dests) {
-            if *muxer == "matroska" {
+        for (o, (_, target)) in group.iter().zip(&dests) {
+            if matches!(o.sink, OutputSink::File { .. }) {
+                let format = o.file_format();
                 files.push(RecFile {
                     output: o.name.clone(),
                     path: target.clone(),
-                    remux: o.remux_mp4,
+                    // An MP4 copy only makes sense of an MKV.
+                    remux: o.remux_mp4 && format == RecFormat::Mkv,
+                    movflags: format.movflags(),
                 });
             }
         }
     }
     if let Some(folder) = &split {
+        let format = lead.file_format();
+        if let Some(flags) = format.movflags() {
+            args.extend([
+                "-segment_format_options".to_string(),
+                format!("movflags={flags}"),
+            ]);
+        }
         args.extend([
             "-f".to_string(),
             "segment".into(),
             "-segment_format".into(),
-            "matroska".into(),
+            format.muxer().into(),
             "-segment_time".into(),
             (lead.split_minutes.clamp(1, 24 * 60) * 60).to_string(),
             "-reset_timestamps".into(),
@@ -829,7 +1011,7 @@ fn spawn_session(
             "-strftime".into(),
             "1".into(),
             std::path::Path::new(folder)
-                .join("OBS-Next %Y-%m-%d %H-%M-%S.mkv")
+                .join(format!("OBS-Next %Y-%m-%d %H-%M-%S.{}", format.extension()))
                 .display()
                 .to_string(),
         ]);
@@ -848,13 +1030,33 @@ fn spawn_session(
         ]);
     } else if dests.len() == 1 {
         let (muxer, target) = &dests[0];
+        if let Some(flags) = lead.file_format().movflags() {
+            args.extend(["-movflags".to_string(), flags.into()]);
+        }
         args.extend(["-f".to_string(), muxer.to_string(), target.clone()]);
     } else {
         // One encode, many destinations. `onfail=ignore` keeps the others
-        // alive if one destination drops.
-        let tee = dests
+        // alive if one destination drops; `select` gives each its tracks.
+        let tee = group
             .iter()
-            .map(|(muxer, target)| format!("[f={muxer}:onfail=ignore]{}", tee_escape(target)))
+            .zip(&dests)
+            .map(|(o, (muxer, target))| {
+                let mut select = String::from("v");
+                for t in o.tracks() {
+                    if let Some(k) = tracks.iter().position(|&x| x == t) {
+                        select.push_str(&format!(",a:{k}"));
+                    }
+                }
+                let flags = o
+                    .file_format()
+                    .movflags()
+                    .map(|f| format!(":movflags={f}"))
+                    .unwrap_or_default();
+                format!(
+                    "[f={muxer}:onfail=ignore:select=\\'{select}\\'{flags}]{}",
+                    tee_escape(target)
+                )
+            })
             .collect::<Vec<_>>()
             .join("|");
         args.extend([
@@ -885,12 +1087,21 @@ fn spawn_session(
         })
         .collect();
     encoder_log(&format!(
-        "{kind:?} session for {names} ({}): ffmpeg {}",
+        "{kind:?} session for {names} ({}, audio tracks {}): ffmpeg {}",
         if hw.is_some() {
-            "GPU H.264 via Media Foundation"
+            if hevc {
+                "GPU HEVC via Media Foundation"
+            } else {
+                "GPU H.264 via Media Foundation"
+            }
         } else {
             "FFmpeg encodes"
         },
+        tracks
+            .iter()
+            .map(|t| (t + 1).to_string())
+            .collect::<Vec<_>>()
+            .join("+"),
         shown.join(" ")
     ));
 
@@ -957,6 +1168,11 @@ fn spawn_session(
         }
     };
 
+    // Adaptive bitrate: GPU streams whose outputs asked for it (the
+    // encoder's bitrate can change while it runs; FFmpeg's can't).
+    let rate = Arc::new(std::sync::atomic::AtomicU32::new(lead.encoder.bitrate));
+    let adapt =
+        kind == SessionKind::Stream && hw.is_some() && group.iter().all(|o| o.adaptive_bitrate);
     let (tx, hw_tx) = match hw {
         Some(hw) => {
             // Zero-copy: the hardware encoder writes H.264 straight into FFmpeg.
@@ -964,8 +1180,15 @@ fn spawn_session(
                 size: own_size.unwrap_or_else(|| hw.output_size()),
                 bitrate_kbps: lead.encoder.bitrate,
                 keyint_sec: lead.encoder.keyint_sec,
+                hevc,
             };
-            match mf_encoder::spawn_session(hw, params, Box::new(stdin), Box::new(start_clock)) {
+            match mf_encoder::spawn_session(
+                hw,
+                params,
+                rate.clone(),
+                Box::new(stdin),
+                Box::new(start_clock),
+            ) {
                 Ok(slots) => (None, Some(slots)),
                 Err(e) => {
                     let _ = child.kill();
@@ -1002,7 +1225,7 @@ fn spawn_session(
         let stop = audio_stop.clone();
         std::thread::Builder::new()
             .name("ffmpeg-audio".into())
-            .spawn(move || write_audio(listener, arx, stop, names))
+            .spawn(move || write_audio(listener, arx, stop, names, tracks))
             .map_err(|e| e.to_string())?;
     }
 
@@ -1019,6 +1242,15 @@ fn spawn_session(
         log,
         replay,
         files,
+        spawned: Instant::now(),
+        adapt: adapt.then(|| Adapt {
+            rate,
+            base: lead.encoder.bitrate,
+            at: Instant::now(),
+            sent: 0,
+            dropped: 0,
+            calm_since: Instant::now(),
+        }),
     })
 }
 
@@ -1111,7 +1343,11 @@ fn finish_recording(mut f: Finish) {
 /// left the second part unplayable.)
 fn join_parts(parts: &[RecFile]) -> Result<(), String> {
     let first = std::path::PathBuf::from(&parts[0].path);
-    let joined = first.with_extension("joined.mkv");
+    let ext = first
+        .extension()
+        .map_or("mkv".to_string(), |e| e.to_string_lossy().into_owned());
+    let joined = first.with_extension(format!("joined.{ext}"));
+    let flags = parts[0].movflags;
     let mut ts_files = Vec::new();
     let result = (|| {
         for (i, p) in parts.iter().enumerate() {
@@ -1124,16 +1360,18 @@ fn join_parts(parts: &[RecFile]) -> Result<(), String> {
                 "-i", &p.path, "-map", "0", "-c", "copy", "-f", "mpegts", "-y", &ts,
             ])?;
         }
-        run_ffmpeg(&[
-            "-i",
-            &format!("concat:{}", ts_files.join("|")),
-            "-map",
-            "0",
-            "-c",
-            "copy",
-            "-y",
-            &joined.display().to_string(),
-        ])
+        let input = format!("concat:{}", ts_files.join("|"));
+        let out = joined.display().to_string();
+        let mut args = vec!["-i", &input, "-map", "0", "-c", "copy"];
+        // MP4 / MOV want AAC without the ADTS headers MPEG-TS gives it.
+        if ext != "mkv" {
+            args.extend(["-bsf:a", "aac_adtstoasc"]);
+        }
+        if let Some(f) = flags {
+            args.extend(["-movflags", f]);
+        }
+        args.extend(["-y", &out]);
+        run_ffmpeg(&args)
     })();
     for ts in &ts_files {
         let _ = std::fs::remove_file(ts);
@@ -1243,7 +1481,7 @@ fn run_ffmpeg(args: &[&str]) -> Result<(), String> {
 }
 
 /// A fresh temporary folder for a replay buffer's segments.
-fn replay_ring(o: &Output) -> Result<ReplayRing, String> {
+pub(crate) fn replay_ring(o: &Output) -> Result<ReplayRing, String> {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let OutputSink::File { path } = &o.sink else {
         return Err(format!("{}: the replay buffer needs a folder", o.name));
@@ -1273,6 +1511,7 @@ fn replay_ring(o: &Output) -> Result<ReplayRing, String> {
         segment_sec: o.encoder.keyint_sec.clamp(1, 20),
         folder: path.clone(),
         name: o.name.clone(),
+        prefix: "Replay".into(),
     })
 }
 
@@ -1302,7 +1541,7 @@ fn save_replay_file(r: &ReplayRing) -> Result<String, String> {
     };
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let out = dir
-        .join(format!("Replay {}.mkv", timestamp()))
+        .join(format!("{} {}.mkv", r.prefix, timestamp()))
         .display()
         .to_string();
     let mut cmd = Command::new(ffmpeg_path());
@@ -1357,11 +1596,12 @@ fn tee_escape(s: &str) -> String {
 }
 
 /// Accept FFmpeg's audio connection, then stream f32le blocks into it.
-fn write_audio(
+pub(crate) fn write_audio(
     listener: std::net::TcpListener,
     rx: std::sync::mpsc::Receiver<AudioBlock>,
     stop: Arc<AtomicBool>,
     names: String,
+    tracks: Vec<usize>,
 ) {
     // Don't block forever if FFmpeg dies before connecting.
     if listener.set_nonblocking(true).is_err() {
@@ -1397,14 +1637,23 @@ fn write_audio(
     // What went out, for encoder.log: blocks, and the loudest sample.
     let (mut blocks, mut peak) = (0u64, 0.0f32);
     let mut reported = Instant::now();
-    let mut bytes = Vec::with_capacity(480 * 2 * 4);
+    let mut bytes = Vec::with_capacity(480 * 2 * 4 * tracks.len());
     while !stop.load(Ordering::SeqCst) {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(block) => {
+                // Frame by frame: each track's left and right, in order.
                 bytes.clear();
-                for s in block.iter() {
-                    bytes.extend_from_slice(&s.to_le_bytes());
-                    peak = peak.max(s.abs());
+                let frames = block[0].len() / 2;
+                for i in 0..frames {
+                    for &t in &tracks {
+                        let Some(track) = block.get(t) else {
+                            continue;
+                        };
+                        for s in &track[2 * i..2 * i + 2] {
+                            bytes.extend_from_slice(&s.to_le_bytes());
+                            peak = peak.max(s.abs());
+                        }
+                    }
                 }
                 if let Err(e) = stream.write_all(&bytes) {
                     encoder_log(&format!("{names}: audio write failed: {e}"));

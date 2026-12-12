@@ -84,6 +84,7 @@ const REQUESTS: &[&str] = &[
     "GetStudioModeEnabled",
     "SetStudioModeEnabled",
     "TriggerStudioModeTransition",
+    "SaveSourceScreenshot",
     "GetSceneItemList",
     "GetSceneItemId",
     "GetSceneItemEnabled",
@@ -96,6 +97,14 @@ const REQUESTS: &[&str] = &[
     "ToggleInputMute",
     "GetInputVolume",
     "SetInputVolume",
+    "GetInputAudioTracks",
+    "SetInputAudioTracks",
+    "GetInputAudioBalance",
+    "SetInputAudioBalance",
+    "GetInputAudioSyncOffset",
+    "SetInputAudioSyncOffset",
+    "GetInputAudioMonitorType",
+    "SetInputAudioMonitorType",
     "GetSourceActive",
     "GetSceneItemTransform",
     "SetSceneItemTransform",
@@ -699,6 +708,33 @@ impl ObsNextApp {
                 self.transition();
                 Reply::done()
             }
+            // Program only: the source must be the scene on Program (or
+            // Program itself); PNG whatever the format asked for.
+            "SaveSourceScreenshot" => {
+                let Some(path) = str_field(d, "imageFilePath") else {
+                    return Reply::err(status::MISSING_REQUEST_FIELD, "Missing imageFilePath");
+                };
+                let name = str_field(d, "sourceName").unwrap_or_default();
+                let program = self
+                    .compositor
+                    .program_scene
+                    .and_then(|i| self.compositor.scenes.get(i))
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default();
+                if !name.is_empty() && name != program {
+                    return Reply::err(
+                        status::INVALID_REQUEST_FIELD_TYPE,
+                        "Only the scene on Program can be captured",
+                    );
+                }
+                match &self.engine {
+                    Some(e) => {
+                        e.screenshot(Canvas::Program, std::path::PathBuf::from(path));
+                        Reply::done()
+                    }
+                    None => Reply::err(status::GENERIC_ERROR, "No renderer"),
+                }
+            }
             "GetStudioModeEnabled" => Reply::ok(json!({ "studioModeEnabled": self.studio_mode })),
             "SetStudioModeEnabled" => {
                 let on = tryr!(flag("studioModeEnabled"));
@@ -849,6 +885,107 @@ impl ObsNextApp {
                 };
                 // OBS Next's faders top out at 0 dB.
                 self.mixer.sources[a].volume = v.clamp(0.0, 1.0);
+                self.mixer.sources[a].sync_gain();
+                self.mixer_dirty = true;
+                Reply::done()
+            }
+            "GetInputAudioBalance" => {
+                let a = tryr!(self.find_audio(d));
+                Reply::ok(json!({ "inputAudioBalance": self.mixer.sources[a].balance }))
+            }
+            "SetInputAudioBalance" => {
+                let a = tryr!(self.find_audio(d));
+                let Some(b) = d.get("inputAudioBalance").and_then(|v| v.as_f64()) else {
+                    return Reply::err(status::MISSING_REQUEST_FIELD, "Missing inputAudioBalance");
+                };
+                self.mixer.sources[a].balance = (b as f32).clamp(0.0, 1.0);
+                self.mixer.sources[a].sync_gain();
+                self.mixer_dirty = true;
+                Reply::done()
+            }
+            // obs-websocket: milliseconds (OBS Next keeps 0 ..= 2000, delays only).
+            "GetInputAudioSyncOffset" => {
+                let a = tryr!(self.find_audio(d));
+                Reply::ok(json!({ "inputAudioSyncOffset": self.mixer.sources[a].sync_ms }))
+            }
+            "SetInputAudioSyncOffset" => {
+                let a = tryr!(self.find_audio(d));
+                let Some(ms) = d.get("inputAudioSyncOffset").and_then(|v| v.as_i64()) else {
+                    return Reply::err(
+                        status::MISSING_REQUEST_FIELD,
+                        "Missing inputAudioSyncOffset",
+                    );
+                };
+                self.mixer.sources[a].sync_ms =
+                    ms.clamp(0, crate::core::audio::MAX_SYNC_MS as i64) as u32;
+                self.mixer.sources[a].sync_gain();
+                self.mixer_dirty = true;
+                Reply::done()
+            }
+            "GetInputAudioMonitorType" => {
+                let a = tryr!(self.find_audio(d));
+                let src = &self.mixer.sources[a];
+                let t = match (src.monitor, src.monitor_only) {
+                    (false, _) => "OBS_MONITORING_TYPE_NONE",
+                    (true, true) => "OBS_MONITORING_TYPE_MONITOR_ONLY",
+                    (true, false) => "OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT",
+                };
+                Reply::ok(json!({ "monitorType": t }))
+            }
+            "SetInputAudioMonitorType" => {
+                let a = tryr!(self.find_audio(d));
+                let (monitor, only) = match d.get("monitorType").and_then(|v| v.as_str()) {
+                    Some("OBS_MONITORING_TYPE_NONE") => (false, false),
+                    Some("OBS_MONITORING_TYPE_MONITOR_ONLY") => (true, true),
+                    Some("OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT") => (true, false),
+                    _ => {
+                        return Reply::err(
+                            status::INVALID_REQUEST_FIELD_TYPE,
+                            "monitorType: OBS_MONITORING_TYPE_NONE, _MONITOR_ONLY or _MONITOR_AND_OUTPUT",
+                        )
+                    }
+                };
+                let src = &mut self.mixer.sources[a];
+                src.monitor = monitor;
+                src.monitor_only = only;
+                src.sync_gain();
+                self.mixer_dirty = true;
+                Reply::done()
+            }
+            // Tracks as obs-websocket has them: {"1": true, …, "6": false}.
+            "GetInputAudioTracks" => {
+                let a = tryr!(self.find_audio(d));
+                let mask = self.mixer.sources[a].tracks;
+                let tracks: serde_json::Map<String, Value> = (0..crate::core::audio_bus::TRACKS)
+                    .map(|t| ((t + 1).to_string(), Value::Bool(mask & (1 << t) != 0)))
+                    .collect();
+                Reply::ok(json!({ "inputAudioTracks": tracks }))
+            }
+            "SetInputAudioTracks" => {
+                let a = tryr!(self.find_audio(d));
+                let Some(set) = d.get("inputAudioTracks").and_then(|v| v.as_object()) else {
+                    return Reply::err(status::MISSING_REQUEST_FIELD, "Missing inputAudioTracks");
+                };
+                let mut mask = self.mixer.sources[a].tracks;
+                for (k, v) in set {
+                    let (Some(t), Some(on)) = (
+                        k.parse::<usize>()
+                            .ok()
+                            .filter(|t| (1..=crate::core::audio_bus::TRACKS).contains(t)),
+                        v.as_bool(),
+                    ) else {
+                        return Reply::err(
+                            status::INVALID_REQUEST_FIELD_TYPE,
+                            "inputAudioTracks: keys \"1\"–\"6\" with true/false",
+                        );
+                    };
+                    if on {
+                        mask |= 1 << (t - 1);
+                    } else {
+                        mask &= !(1 << (t - 1));
+                    }
+                }
+                self.mixer.sources[a].tracks = mask;
                 self.mixer.sources[a].sync_gain();
                 self.mixer_dirty = true;
                 Reply::done()

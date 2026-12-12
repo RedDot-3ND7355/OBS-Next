@@ -10,23 +10,35 @@
 //! - `settings.rs` — Settings view (Output page per mockup) and Help view
 //! - `import.rs`   — OBS scene-collection import
 
+mod automation;
 mod canvas_edit;
+mod chat;
+mod chat_account;
+mod edit;
+mod emotes;
 mod floating;
 mod hotkeys;
 mod import;
+mod kick_account;
 mod library;
 mod mixer;
+mod move_transition;
 mod obs_outputs;
 mod outputs;
 mod persist;
 mod preview;
+mod projectors;
 mod properties;
 mod remote;
 mod scenes;
 mod settings;
 mod sources;
+mod stats;
+mod tools;
 mod top_bar;
+mod vertical;
 mod video;
+mod wizard;
 
 use crate::core::plugin_host::PluginHost;
 use crate::core::{
@@ -57,16 +69,22 @@ pub enum Panel {
     AudioMixer,
     Controls,
     MultiOutput,
+    Stats,
+    Chat,
+    Vertical,
 }
 
 impl Panel {
     /// Panels the user can show / hide from the main menu.
-    pub const DOCKABLE: [Panel; 5] = [
+    pub const DOCKABLE: [Panel; 8] = [
         Panel::Scenes,
         Panel::Sources,
         Panel::AudioMixer,
         Panel::MultiOutput,
         Panel::Controls,
+        Panel::Stats,
+        Panel::Chat,
+        Panel::Vertical,
     ];
 
     fn title(&self) -> &'static str {
@@ -77,6 +95,9 @@ impl Panel {
             Panel::AudioMixer => "Audio Mixer",
             Panel::Controls => "Controls",
             Panel::MultiOutput => "Outputs",
+            Panel::Stats => "Stats",
+            Panel::Chat => "Chat",
+            Panel::Vertical => "Vertical",
         }
     }
 }
@@ -93,6 +114,8 @@ pub(crate) enum TransitionKind {
     Cut,
     #[default]
     Fade,
+    /// Sources in both scenes glide to their new place (native Move).
+    Move,
     /// An OBS transition (stinger, swipe, slide, luma wipe, plugins…) run in
     /// the plugin host: see `ObsTransitionDef`.
     Obs,
@@ -114,6 +137,49 @@ pub(crate) struct ObsTransitionSource {
     frame: Arc<Mutex<crate::core::capture::CapturedFrame>>,
     def: ObsTransitionDef,
 }
+
+/// A built-in stream that dropped and is being reconnected.
+struct StreamRetry {
+    /// Its outputs (one FFmpeg session can serve several).
+    outputs: Vec<String>,
+    /// Tries so far, and how many failed right away.
+    attempt: u32,
+    quick_fails: u32,
+    /// It had been live for a while: drops are the network, not a bad key,
+    /// so failing right away doesn't end the tries early.
+    proven: bool,
+    /// Next try (None: running again since `started`).
+    due: Option<Instant>,
+    started: Option<Instant>,
+}
+
+/// Settings → Stream → Reconnect (built-in streams; OBS encoders get the
+/// same numbers through libobs).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ReconnectSettings {
+    pub enabled: bool,
+    /// Tries before giving up.
+    pub max_tries: u32,
+    /// Wait before the first try, s (doubles each time, up to 30 s).
+    pub first_wait_s: u32,
+}
+
+impl Default for ReconnectSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_tries: 10,
+            first_wait_s: 2,
+        }
+    }
+}
+
+/// Longest wait between reconnect tries.
+const STREAM_RETRY_MAX: Duration = Duration::from_secs(30);
+/// Up this long again = the connection is back (tries start over).
+const STREAM_STABLE: Duration = Duration::from_secs(60);
+/// Ending sooner than this counts as failing right away.
+const STREAM_QUICK_FAIL: Duration = Duration::from_secs(5);
 
 /// A scene or group with filters, attached in the plugin host as a scene
 /// feed (its image goes in, the filtered image comes back).
@@ -172,7 +238,7 @@ impl TransitionSettings {
         match self.kind {
             TransitionKind::Cut => Duration::ZERO,
             // OBS transitions fall back to a fade when they can't run.
-            TransitionKind::Fade | TransitionKind::Obs => {
+            TransitionKind::Fade | TransitionKind::Move | TransitionKind::Obs => {
                 Duration::from_millis(self.duration_ms as u64)
             }
         }
@@ -189,6 +255,8 @@ pub(crate) enum SettingsPage {
     Advanced,
     Plugins,
     Hotkeys,
+    Automation,
+    Chat,
 }
 
 pub struct ObsNextApp {
@@ -259,6 +327,10 @@ pub struct ObsNextApp {
     scenes_checked: Instant,
     /// Move/resize in progress on the edit canvas.
     canvas_drag: Option<canvas_edit::Drag>,
+    /// A source inside the selected group, edited on its own: (group, index).
+    selected_child: Option<(String, usize)>,
+    /// Dragging that source (in the group's space).
+    child_drag: Option<canvas_edit::Drag>,
     /// Source whose Edit Transform window is open.
     transform_edit: Option<u64>,
     preview_scene: Option<usize>,
@@ -267,6 +339,14 @@ pub struct ObsNextApp {
     record_started: Option<Instant>,
     /// Replay buffer running since.
     replay_started: Option<Instant>,
+    /// A stream key couldn't go to Credential Manager (told once).
+    key_store_warned: bool,
+    /// Built-in streams that dropped, waiting to reconnect (by their
+    /// outputs' names).
+    stream_retries: Vec<StreamRetry>,
+    /// Dropped-frame check: last look (time, sent, dropped) and last warning.
+    drop_check: (Instant, u64, u64),
+    drop_warned: Option<Instant>,
     /// Recording paused since, and time spent paused before that.
     record_paused_at: Option<Instant>,
     record_paused_total: Duration,
@@ -313,6 +393,48 @@ pub struct ObsNextApp {
 
     /// Audio monitoring output (only while a channel is monitored).
     monitor: Option<crate::core::audio::Monitor>,
+    /// Where monitoring plays (None: default output), and the device the
+    /// running monitor was started on.
+    monitoring_device: Option<String>,
+    monitor_on: Option<Option<String>>,
+    /// Advanced Audio Properties window open.
+    audio_props_open: bool,
+    /// Stream reconnect settings (Settings → Stream).
+    reconnect: ReconnectSettings,
+
+    /// Undo / redo history of scene and source edits.
+    undo: edit::UndoState,
+    /// Copied source / transform / filters.
+    clip: edit::Clipboard,
+    /// Open projector windows.
+    projectors: Vec<projectors::Projector>,
+    /// T-bar position while pulled (Studio Mode), and the Program scene
+    /// before it was pulled.
+    tbar: Option<f32>,
+    tbar_from: Option<usize>,
+    /// The running transition is a quick fade of this length.
+    quick_fade: Option<Duration>,
+    /// First-run setup (shown when there were no saved settings).
+    wizard: Option<wizard::Wizard>,
+    /// PCI vendor of the GPU (picks the encoder in the setup).
+    gpu_vendor: Option<u32>,
+    /// Keep every scene's sources loaded while off screen (Settings →
+    /// Advanced).
+    keep_all_loaded: bool,
+    /// Vertical canvas (9:16): settings, its scene, its outputs.
+    vertical: vertical::VerticalState,
+    /// Chat panel: connections, messages and the look.
+    chat: chat::ChatState,
+    /// Twitch sign-in (sending and moderating from the Chat panel).
+    twitch: chat_account::TwitchAccount,
+    kick: kick_account::KickAccount,
+    twitch_lookup_pending: bool,
+    /// Scenes being recorded on their own right now (ISO).
+    iso_running: Vec<String>,
+    /// Automation rules (Settings → Automation).
+    automation: automation::Automation,
+    /// CPU sampling for the Stats panel.
+    cpu: stats::CpuSample,
 
     // --- Global hotkeys ---
     hotkeys: hotkeys::Hotkeys,
@@ -433,12 +555,18 @@ impl ObsNextApp {
             scenes_saved: String::new(),
             scenes_checked: Instant::now(),
             canvas_drag: None,
+            selected_child: None,
+            child_drag: None,
             transform_edit: None,
             preview_scene: None,
             virtual_cam: false,
             stream_started: None,
             record_started: None,
             replay_started: None,
+            key_store_warned: false,
+            stream_retries: Vec::new(),
+            drop_check: (Instant::now(), 0, 0),
+            drop_warned: None,
             record_paused_at: None,
             record_paused_total: Duration::ZERO,
             record_since: std::time::SystemTime::now(),
@@ -463,8 +591,32 @@ impl ObsNextApp {
             canvas_menu_at: None,
             next_float_id: 0,
             workspace_saved: String::new(),
+            undo: Default::default(),
+            clip: Default::default(),
+            projectors: Vec::new(),
+            tbar: None,
+            tbar_from: None,
+            quick_fade: None,
+            wizard: None,
+            gpu_vendor: cc
+                .wgpu_render_state
+                .as_ref()
+                .map(|rs| rs.adapter.get_info().vendor),
+            cpu: Default::default(),
+            automation: Default::default(),
+            iso_running: Vec::new(),
+            chat: Default::default(),
+            vertical: Default::default(),
+            keep_all_loaded: false,
+            twitch: Default::default(),
+            kick: Default::default(),
+            twitch_lookup_pending: false,
             hotkeys: hotkeys::Hotkeys::default(),
             monitor: None,
+            monitoring_device: None,
+            monitor_on: None,
+            audio_props_open: false,
+            reconnect: ReconnectSettings::default(),
             remote: remote::Remote::default(),
             plugin_host: PluginHost::default(),
             obs_dir_override: None,
@@ -478,6 +630,9 @@ impl ObsNextApp {
                 .map(|rs| Engine::new(rs, cc.egui_ctx.clone())),
         };
         app.refresh_layouts();
+        if !persist::settings_path().exists() {
+            app.wizard = Some(wizard::Wizard::new());
+        }
         app.load_saved_settings();
         app.load_profile();
         app.load_scenes();
@@ -634,20 +789,61 @@ impl ObsNextApp {
             }
             _ => None,
         };
+        // Nothing uses the main canvas while a vertical scene is edited:
+        // it draws nothing and its scene unloads (see `main_idle`).
+        let main_idle = self.main_idle();
+        let mut program_items = if main_idle {
+            Vec::new()
+        } else {
+            items(self.compositor.program_scene)
+        };
         let transition = match (&self.transition_from, from_idx, &obs_transition) {
-            (Some((_, start)), Some(idx), None) => Some(crate::core::gpu::TransitionPlan {
-                from: items(Some(idx)),
-                start: *start,
-                duration: self.transition.duration(),
-            }),
+            (Some((_, start)), Some(idx), None) => {
+                let mut from = items(Some(idx));
+                // Move (not quick fades): matched sources glide, the rest
+                // fade; the unmatched old ones go to the fade-out overlay.
+                if self.transition.kind == TransitionKind::Move && self.quick_fade.is_none() {
+                    let d = self.transition_duration().as_secs_f32();
+                    let p = self.tbar.unwrap_or_else(|| {
+                        if d <= 0.0 {
+                            1.0
+                        } else {
+                            start.elapsed().as_secs_f32() / d
+                        }
+                    });
+                    let names = |i: Option<usize>| -> std::collections::HashMap<u64, String> {
+                        i.and_then(|i| self.compositor.scenes.get(i))
+                            .map(|s| {
+                                s.items
+                                    .iter()
+                                    .map(|it| (it.source.id, it.source.name.clone()))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    from = move_transition::apply(
+                        from,
+                        &names(Some(idx)),
+                        &mut program_items,
+                        &names(self.compositor.program_scene),
+                        p,
+                    );
+                }
+                Some(crate::core::gpu::TransitionPlan {
+                    from,
+                    start: *start,
+                    duration: self.transition_duration(),
+                    manual: self.tbar,
+                })
+            }
             _ => None,
         };
         let name = |idx: Option<usize>| {
             idx.and_then(|i| self.compositor.scenes.get(i))
                 .map(|s| s.name.clone())
         };
-        let program_scene = name(self.compositor.program_scene);
-        let preview_scene = name(self.preview_scene).filter(|_| self.studio_mode);
+        let program_scene = name(self.compositor.program_scene).filter(|_| !main_idle);
+        let preview_scene = name(self.preview_scene).filter(|_| self.studio_mode && !main_idle);
         // Thumbnails: the last frame each scene showed on Program / Preview.
         let on_screen: Vec<&str> = [&program_scene, &preview_scene]
             .into_iter()
@@ -661,9 +857,45 @@ impl ObsNextApp {
             .map(|s| s.name.as_str())
             .collect();
         engine.sync_thumbnails(&on_screen, &scenes);
+        let iso = self
+            .iso_running
+            .iter()
+            .filter_map(|name| {
+                let i = self
+                    .compositor
+                    .scenes
+                    .iter()
+                    .position(|s| &s.name == name)?;
+                Some(crate::core::gpu::IsoPlan {
+                    key: name.clone(),
+                    items: items(Some(i)),
+                    canvas: crate::core::video::canvas(),
+                    out: crate::core::video::output(),
+                    encode: true,
+                    preview: false,
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut iso = iso;
+        // The vertical canvas: always drawn (its panel shows it), encoded
+        // while a vertical output runs.
+        if self.vertical.settings.enabled {
+            if let Some(i) = self.vertical_scene_index() {
+                let size = self.vertical.settings.size();
+                iso.push(crate::core::gpu::IsoPlan {
+                    key: vertical::KEY.into(),
+                    items: self.vertical_plan_items(i, &items, &fx),
+                    canvas: size,
+                    out: size,
+                    encode: !self.vertical.running.is_empty(),
+                    preview: true,
+                });
+            }
+        }
         engine.set_plan(RenderPlan {
-            program: items(self.compositor.program_scene),
-            preview: self.studio_mode.then(|| items(self.preview_scene)),
+            iso,
+            program: program_items,
+            preview: (self.studio_mode && !main_idle).then(|| items(self.preview_scene)),
             transition,
             obs_transition,
             program_scene,
@@ -748,9 +980,12 @@ impl ObsNextApp {
                     continue; // a scene can't contain itself
                 }
                 let size = inner.canvas();
-                let t = it
-                    .transform
-                    .unwrap_or_else(|| crate::core::transform::fit_transform(size.0, size.1));
+                // Fitted (no transform yet): fit the scene it's in, which may
+                // be a vertical one, not the main canvas.
+                let (cw, ch) = scene.canvas();
+                let t = it.transform.unwrap_or_else(|| {
+                    crate::core::transform::fit_transform_in(size.0, size.1, cw as f32, ch as f32)
+                });
                 visiting.push(key.clone());
                 // With filters: one image, filtered in the plugin host.
                 match self.plan_filtered(&key, inner, visiting, time, fx) {
@@ -773,10 +1008,28 @@ impl ObsNextApp {
                 continue;
             }
             if let Some(frame) = &it.source.latest_pixels {
+                // Fitted items inside a group / nested scene, or on a vertical
+                // scene: fit that one's canvas (the compositor's own default
+                // is the main canvas).
+                let transform = it.transform.or_else(|| {
+                    if parents.is_empty() && scene.size.is_none() {
+                        return None;
+                    }
+                    let (w, h) = frame
+                        .try_lock()
+                        .ok()
+                        .filter(|f| f.width > 0 && f.height > 0)
+                        .map(|f| (f.width, f.height))
+                        .or_else(|| it.source.last_frame.as_ref().map(|f| (f.width, f.height)))?;
+                    let (cw, ch) = scene.canvas();
+                    Some(crate::core::transform::fit_transform_in(
+                        w, h, cw as f32, ch as f32,
+                    ))
+                });
                 out.push(PlanItem {
                     id: it.source.id,
                     frame: frame.clone(),
-                    transform: it.transform,
+                    transform,
                     keep_alpha: it.source.is_plugin(),
                     // Native sources: GPU filters in the compositor.
                     fx: match (&it.source.obs_origin, it.source.is_plugin()) {
@@ -1000,8 +1253,10 @@ impl ObsNextApp {
         use crate::core::capture::CaptureKind;
         let mut on_air = std::collections::HashSet::new();
         let mut stack: Vec<String> = Vec::new();
-        let program = self.compositor.program_scene;
-        let preview = if self.studio_mode {
+        // Program / Preview, unless nothing needs the main canvas.
+        let main_idle = self.main_idle();
+        let program = self.compositor.program_scene.filter(|_| !main_idle);
+        let preview = if self.studio_mode && !main_idle {
             self.preview_scene
         } else {
             None
@@ -1013,6 +1268,20 @@ impl ObsNextApp {
         }
         if let Some((name, _)) = &self.transition_from {
             stack.push(format!("scene:{name}"));
+        }
+        // Scenes recorded on their own (ISO) render while recording.
+        for name in &self.iso_running {
+            stack.push(format!("scene:{name}"));
+        }
+        // The vertical canvas's scene.
+        if self.vertical.settings.enabled {
+            if let Some(n) = &self.vertical.program {
+                stack.push(format!("scene:{n}"));
+            }
+            // The one it's transitioning from, until the change is done.
+            if let Some((n, _)) = &self.vertical.from {
+                stack.push(format!("scene:{n}"));
+            }
         }
         while let Some(key) = stack.pop() {
             if !on_air.insert(key.clone()) {
@@ -1049,6 +1318,7 @@ impl ObsNextApp {
             .map(|s| s.name.clone());
         if current != self.last_program {
             let previous = std::mem::replace(&mut self.last_program, current.clone());
+            self.quick_fade = None;
             if let (Some(prev), Some(_)) = (previous, &current) {
                 self.obs_tr_run = None;
                 match self.obs_transition_ready() {
@@ -1073,7 +1343,7 @@ impl ObsNextApp {
                         // can't run right now).
                         let fades = matches!(
                             self.transition.kind,
-                            TransitionKind::Fade | TransitionKind::Obs
+                            TransitionKind::Fade | TransitionKind::Move | TransitionKind::Obs
                         );
                         if fades && self.transition.duration_ms > 0 {
                             self.transition_from = Some((prev, Instant::now()));
@@ -1109,10 +1379,15 @@ impl ObsNextApp {
                 self.obs_tr_run = None;
                 self.transition_from = None;
             }
-        } else if self.transition_from.as_ref().is_some_and(|(name, start)| {
-            start.elapsed() >= self.transition.duration() || Some(name) == current.as_ref()
-        }) {
+        } else if self.tbar.is_none()
+            && self.transition_from.as_ref().is_some_and(|(name, start)| {
+                start.elapsed() >= self.transition_duration() || Some(name) == current.as_ref()
+            })
+        {
             self.transition_from = None;
+        }
+        if self.transition_from.is_none() {
+            self.quick_fade = None;
         }
     }
 
@@ -1245,13 +1520,17 @@ impl ObsNextApp {
                     .iter_mut()
                     .map(|g| (format!("group:{}", g.name), g)),
             );
+        let keep_all = self.keep_all_loaded;
         for (key, scene) in containers {
             let live = on_air.contains(&key);
+            // "Keep in memory": rendered (not heard) while off screen.
+            let keep_scene = keep_all || scene.keep_loaded;
             for item in &mut scene.items {
                 if !item.source.is_plugin() {
                     continue;
                 }
-                item.source.set_showing(live && item.visible);
+                let showing = (live || keep_scene) && item.visible || item.keep_loaded;
+                item.source.set_showing(showing);
                 if !item.source.active {
                     let _ = item.source.start();
                 }
@@ -1365,11 +1644,18 @@ impl ObsNextApp {
         }
         if feeds.is_empty() {
             self.monitor = None;
+            self.monitor_on = None;
             return;
         }
+        // Another device chosen: start over on it.
+        if self.monitor_on.as_ref() != Some(&self.monitoring_device) {
+            self.monitor = None;
+        }
+        let device = self.monitoring_device.clone();
         let monitor = self
             .monitor
-            .get_or_insert_with(crate::core::audio::Monitor::start);
+            .get_or_insert_with(|| crate::core::audio::Monitor::start(device.clone()));
+        self.monitor_on = Some(device);
         monitor.set_feeds(feeds);
     }
 
@@ -1431,10 +1717,12 @@ impl ObsNextApp {
 
     fn toggle_streaming(&mut self) {
         if self.stream_started.take().is_some() {
+            self.stream_retries.clear();
             if let Some(e) = &self.engine {
                 e.encoders().stop(SessionKind::Stream);
             }
             self.stop_obs_outputs(SessionKind::Stream);
+            self.stop_vertical_outputs(SessionKind::Stream);
             for o in self.outputs.iter_mut().filter(|o| o.service.is_stream()) {
                 o.stop();
             }
@@ -1452,6 +1740,7 @@ impl ObsNextApp {
                 e.encoders().stop(SessionKind::Record);
             }
             self.stop_obs_outputs(SessionKind::Record);
+            self.stop_vertical_outputs(SessionKind::Record);
             for o in self
                 .outputs
                 .iter_mut()
@@ -1539,6 +1828,7 @@ impl ObsNextApp {
                 e.encoders().stop(SessionKind::Replay);
             }
             self.stop_obs_outputs(SessionKind::Replay);
+            self.stop_vertical_outputs(SessionKind::Replay);
             for o in self
                 .outputs
                 .iter_mut()
@@ -1562,7 +1852,7 @@ impl ObsNextApp {
             .engine
             .as_ref()
             .is_some_and(|e| e.encoders().is_running(SessionKind::Replay));
-        let mut asked = false;
+        let mut asked = self.save_vertical_replays();
         if builtin {
             let saved = self.engine.as_ref().map(|e| e.encoders().save_replay());
             match saved {
@@ -1619,11 +1909,22 @@ impl ObsNextApp {
             });
             return;
         }
-        // One replay buffer at a time (one "Save Replay").
+        // One replay buffer per canvas ("Save Replay" saves both).
         if kind == SessionKind::Replay {
-            targets.truncate(1);
+            let main = targets.iter().position(|o| !o.vertical);
+            let vert = targets.iter().position(|o| o.vertical);
+            let mut k = 0;
+            targets.retain(|_| {
+                let keep = Some(k) == main || Some(k) == vert;
+                k += 1;
+                keep
+            });
         }
 
+        // Vertical-canvas outputs run on their own (see `vertical`).
+        let (vertical, targets): (Vec<&Output>, Vec<&Output>) =
+            targets.into_iter().partition(|o| o.vertical);
+        let vertical: Vec<Output> = vertical.into_iter().cloned().collect();
         // Outputs with OBS encoders run in the plugin host; the rest here.
         let (obs, builtin): (Vec<&Output>, Vec<&Output>) = targets
             .into_iter()
@@ -1639,6 +1940,7 @@ impl ObsNextApp {
             engine.encoders().start(kind, &builtin)
         };
         results.extend(self.start_obs_outputs(kind, &obs));
+        results.extend(self.start_vertical_outputs(kind, &vertical));
         let mut ok = 0;
         let mut first_error = None;
         for (name, result) in results {
@@ -1695,6 +1997,13 @@ impl ObsNextApp {
         let Some(engine) = &self.engine else { return };
         let ended = engine.take_ended();
         for ended in ended {
+            // A built-in stream dropped while live: try again (backoff).
+            if ended.kind == SessionKind::Stream
+                && self.stream_started.is_some()
+                && self.schedule_stream_retry(&ended)
+            {
+                continue;
+            }
             for name in &ended.outputs {
                 if let Some(o) = self.outputs.iter_mut().find(|o| &o.name == name) {
                     o.stop();
@@ -1704,7 +2013,9 @@ impl ObsNextApp {
             let still_running = self
                 .engine
                 .as_ref()
-                .is_some_and(|e| e.encoders().is_running(ended.kind));
+                .is_some_and(|e| e.encoders().is_running(ended.kind))
+                || self.obs_outputs_running(ended.kind)
+                || (ended.kind == SessionKind::Stream && !self.stream_retries.is_empty());
             if !still_running {
                 self.set_session_started(ended.kind, None);
             }
@@ -1714,6 +2025,175 @@ impl ObsNextApp {
                 ended.message
             ));
         }
+    }
+
+    /// Plan another try for a dropped built-in stream. False when it should
+    /// stop instead: too many tries, or it keeps failing right away (a
+    /// wrong stream key, a server refusing it).
+    fn schedule_stream_retry(&mut self, ended: &crate::core::ffmpeg::SessionEnded) -> bool {
+        let pos = self
+            .stream_retries
+            .iter()
+            .position(|r| r.outputs == ended.outputs);
+        let mut r = match pos {
+            Some(i) => self.stream_retries.remove(i),
+            None => StreamRetry {
+                outputs: ended.outputs.clone(),
+                attempt: 0,
+                quick_fails: 0,
+                proven: false,
+                due: None,
+                started: None,
+            },
+        };
+        // Ran a good while: a fresh drop, not the same failure again.
+        if ended.ran >= STREAM_STABLE {
+            r.attempt = 0;
+            r.quick_fails = 0;
+            r.proven = true;
+        }
+        if ended.ran < STREAM_QUICK_FAIL {
+            r.quick_fails += 1;
+        }
+        r.attempt += 1;
+        let rc = self.reconnect;
+        if !rc.enabled || r.attempt > rc.max_tries || (r.quick_fails >= 3 && !r.proven) {
+            return false;
+        }
+        let delay = Duration::from_secs(rc.first_wait_s.clamp(1, 30) as u64)
+            .saturating_mul(1 << (r.attempt - 1).min(5))
+            .min(STREAM_RETRY_MAX);
+        r.due = Some(Instant::now() + delay);
+        r.started = None;
+        for name in &r.outputs {
+            if let Some(o) = self.outputs.iter_mut().find(|o| &o.name == name) {
+                o.status = OutputStatus::Connecting;
+            }
+        }
+        self.notify(format!(
+            "{} dropped ({}) — reconnecting in {} s (try {} of {})",
+            r.outputs.join(", "),
+            ended.message,
+            delay.as_secs(),
+            r.attempt,
+            rc.max_tries
+        ));
+        self.stream_retries.push(r);
+        true
+    }
+
+    /// Start dropped streams whose wait is over; forget the ones that have
+    /// been back up for a while.
+    fn poll_stream_retries(&mut self) {
+        if self.stream_started.is_none() {
+            self.stream_retries.clear();
+            return;
+        }
+        // Back up for a minute: the reconnect worked, stop tracking it.
+        self.stream_retries
+            .retain(|r| r.started.map_or(true, |t| t.elapsed() < STREAM_STABLE));
+        let now = Instant::now();
+        let due: Vec<Vec<String>> = self
+            .stream_retries
+            .iter()
+            .filter(|r| r.due.is_some_and(|d| d <= now))
+            .map(|r| r.outputs.clone())
+            .collect();
+        for names in due {
+            let targets: Vec<Output> = self
+                .outputs
+                .iter()
+                .filter(|o| names.contains(&o.name))
+                .cloned()
+                .collect();
+            let refs: Vec<&Output> = targets.iter().collect();
+            let results = self
+                .engine
+                .as_ref()
+                .map(|e| e.encoders().start(SessionKind::Stream, &refs))
+                .unwrap_or_default();
+            let error = match results.iter().find_map(|(_, r)| r.as_ref().err()) {
+                Some(e) => Some(e.clone()),
+                None if results.is_empty() => Some("no output to restart".to_string()),
+                None => None,
+            };
+            if let Some(r) = self.stream_retries.iter_mut().find(|r| r.outputs == names) {
+                r.due = None;
+                r.started = Some(now);
+            }
+            match error {
+                None => {
+                    for (name, _) in &results {
+                        if let Some(o) = self.outputs.iter_mut().find(|o| &o.name == name) {
+                            let _ = o.start();
+                        }
+                    }
+                    self.notify(format!("{} reconnected", names.join(", ")));
+                }
+                // Couldn't even start: counts as a try that failed at once.
+                Some(message) => {
+                    let ended = crate::core::ffmpeg::SessionEnded {
+                        kind: SessionKind::Stream,
+                        outputs: names.clone(),
+                        message,
+                        ran: Duration::ZERO,
+                    };
+                    if !self.schedule_stream_retry(&ended) {
+                        for name in &names {
+                            if let Some(o) = self.outputs.iter_mut().find(|o| &o.name == name) {
+                                o.stop();
+                                o.status = OutputStatus::Error(ended.message.clone());
+                            }
+                        }
+                        self.notify(format!("{} stopped: {}", names.join(", "), ended.message));
+                        let running = self
+                            .engine
+                            .as_ref()
+                            .is_some_and(|e| e.encoders().is_running(SessionKind::Stream))
+                            || !self.stream_retries.is_empty()
+                            || self.obs_outputs_running(SessionKind::Stream);
+                        if !running {
+                            self.stream_started = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Warn (at most once a minute) when frames are being dropped: the
+    /// encoder or the connection can't keep up.
+    fn check_dropped_frames(&mut self) {
+        if self.drop_check.0.elapsed() < Duration::from_secs(10) {
+            return;
+        }
+        let (sent, dropped) = self
+            .engine
+            .as_ref()
+            .map(|e| e.encoders().frame_counts(SessionKind::Stream))
+            .unwrap_or_default();
+        let (_, last_sent, last_dropped) = self.drop_check;
+        self.drop_check = (Instant::now(), sent, dropped);
+        // Counters restart with each session.
+        if sent < last_sent || dropped < last_dropped {
+            return;
+        }
+        let (ds, dd) = (sent - last_sent, dropped - last_dropped);
+        let total = ds + dd;
+        if total == 0 || dd * 100 < total * 2 {
+            return;
+        }
+        if self
+            .drop_warned
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+        {
+            return;
+        }
+        self.drop_warned = Some(Instant::now());
+        self.notify(format!(
+            "Dropping frames: {:.0}% in the last 10 s — the encoder or the connection can't keep up (try a lower bitrate or a faster preset)",
+            dd as f64 * 100.0 / total as f64
+        ));
     }
 
     fn set_studio_mode(&mut self, on: bool) {
@@ -1735,11 +2215,12 @@ impl ObsNextApp {
 
     /// The scene whose sources are being edited (preview in studio mode).
     fn edit_scene_index(&self) -> Option<usize> {
-        if self.studio_mode {
-            self.preview_scene.or(self.compositor.program_scene)
-        } else {
-            self.compositor.program_scene
+        if self.vertical.editing {
+            if let Some(i) = self.vertical_scene_index() {
+                return Some(i);
+            }
         }
+        self.main_edit_scene()
     }
 
     fn remove_scene(&mut self, index: usize) {
@@ -1916,6 +2397,8 @@ impl eframe::App for ObsNextApp {
         }
         self.compositor.tick();
         self.sync_obs_transition();
+        self.sync_vertical_obs_transition();
+        self.route_vertical_program();
         self.track_transition();
         self.sync_plugin_sources();
         self.sync_container_fx();
@@ -1923,13 +2406,23 @@ impl eframe::App for ObsNextApp {
         self.sync_plugin_audio();
         self.remote_tick(ctx);
         self.hotkeys_tick(ctx);
+        self.chat_tick();
+        self.twitch_tick();
+        self.kick_tick();
+        self.automation_tick();
         self.sync_monitoring();
         self.autosave_scenes(false);
+        self.undo_tick(ctx);
+        self.edit_shortcuts(ctx);
         self.publish_plan();
         self.handle_ended_sessions();
         self.poll_obs_outputs();
         self.poll_replay_saves();
+        self.poll_stream_retries();
+        self.check_dropped_frames();
         self.poll_recording_notes();
+        self.poll_screenshots();
+        self.sync_iso();
         // ~30 fps keeps meters and timers smooth.
         ctx.request_repaint_after(Duration::from_millis(33));
 
@@ -1939,6 +2432,8 @@ impl eframe::App for ObsNextApp {
         self.properties_window(ctx);
         self.transition_properties_window(ctx);
         self.encoder_properties_window(ctx);
+        self.advanced_audio_window(ctx);
+        self.wizard_window(ctx);
         self.transform_window(ctx);
         match self.view {
             View::Studio => self.studio_view(ctx),
@@ -1947,7 +2442,9 @@ impl eframe::App for ObsNextApp {
         }
         self.show_toast(ctx);
         self.paint_drop_target(ctx, floating::WinId::Main);
+        widgets::paint_focus_ring(ctx);
         self.floating_windows(ctx);
+        self.projector_windows(ctx);
 
         // Closing: save everything now (autosave runs every couple of seconds).
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -1998,6 +2495,9 @@ impl TabViewer for ObsNextApp {
             Panel::AudioMixer => self.mixer_panel(ui),
             Panel::Controls => self.controls_panel(ui),
             Panel::MultiOutput => self.outputs_panel(ui),
+            Panel::Stats => self.stats_panel(ui),
+            Panel::Chat => self.chat_panel(ui),
+            Panel::Vertical => self.vertical_panel(ui),
         }
     }
 

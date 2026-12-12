@@ -17,14 +17,33 @@ impl EncoderMode {
     }
 }
 
-/// Encoder presets offered in the UI: (mode, codec).
-pub const ENCODER_CHOICES: [(EncoderMode, &str); 5] = [
+/// Encoder presets offered in the UI: (mode, codec). The GPU ones (all
+/// but x264) encode on the GPU through Media Foundation, whichever vendor's
+/// encoder the PC has; the name picks FFmpeg's encoder if that fails.
+pub const ENCODER_CHOICES: [(EncoderMode, &str); 11] = [
     (EncoderMode::Shared, "x264"),
     (EncoderMode::Independent, "x264"),
     (EncoderMode::Independent, "NVENC"),
     (EncoderMode::Independent, "AMF"),
     (EncoderMode::Independent, "QSV"),
+    (EncoderMode::Independent, "NVENC HEVC"),
+    (EncoderMode::Independent, "AMF HEVC"),
+    (EncoderMode::Independent, "QSV HEVC"),
+    (EncoderMode::Independent, "NVENC AV1"),
+    (EncoderMode::Independent, "AMF AV1"),
+    (EncoderMode::Independent, "QSV AV1"),
 ];
+
+/// A built-in codec choice that makes HEVC (H.265) instead of H.264.
+pub fn is_hevc(codec: &str) -> bool {
+    codec.ends_with("HEVC")
+}
+
+/// A built-in AV1 choice. These run through FFmpeg's GPU encoders (frames
+/// read back from the GPU), not Media Foundation.
+pub fn is_av1(codec: &str) -> bool {
+    codec.ends_with("AV1")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EncoderSession {

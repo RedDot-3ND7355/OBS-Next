@@ -46,6 +46,34 @@ pub(crate) struct ImportedItem {
     /// Audio sync offset (ms; OBS stores nanoseconds, can be negative —
     /// only delays are kept).
     pub sync_ms: u32,
+    /// Audio tracks it's on (OBS `mixers`, bit 0 = track 1).
+    pub tracks: u8,
+    /// Audio balance (0 left … 1 right) and mono downmix.
+    pub balance: f32,
+    pub mono: bool,
+}
+
+/// A source's audio balance (OBS `balance`; 0.5 = center).
+fn balance_of(src: &Value) -> f32 {
+    src.get("balance")
+        .and_then(|v| v.as_f64())
+        .map_or(0.5, |b| (b as f32).clamp(0.0, 1.0))
+}
+
+/// "Downmix to Mono" (OBS source flag `OBS_SOURCE_FLAG_FORCE_MONO`, 1 << 1).
+fn mono_of(src: &Value) -> bool {
+    src.get("flags")
+        .and_then(|v| v.as_u64())
+        .is_some_and(|f| f & (1 << 1) != 0)
+}
+
+/// A source's audio tracks (OBS `mixers`; every track when missing).
+fn tracks_of(src: &Value) -> u8 {
+    src.get("mixers")
+        .and_then(|v| v.as_u64())
+        .map_or(crate::core::audio_bus::ALL_TRACKS, |m| {
+            (m as u8) & crate::core::audio_bus::ALL_TRACKS
+        })
 }
 
 /// A source's audio sync offset in ms (OBS: `sync`, in nanoseconds).
@@ -109,10 +137,16 @@ pub(crate) struct ImportedAudio {
     pub muted: bool,
     /// Heard in headphones (OBS "Audio Monitoring" on).
     pub monitor: bool,
+    /// "Monitor Only (mute output)".
+    pub monitor_only: bool,
+    pub balance: f32,
+    pub mono: bool,
     /// OBS audio filters on it (raw entries).
     pub filters: Vec<Value>,
     /// Sync offset (ms).
     pub sync_ms: u32,
+    /// Audio tracks (bit 0 = track 1).
+    pub tracks: u8,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -334,6 +368,9 @@ pub(crate) fn parse_collection(path: &Path) -> Result<ImportSummary, String> {
                     monitoring: 0,
                     blend: blend_of(entry),
                     sync_ms: 0,
+                    tracks: crate::core::audio_bus::ALL_TRACKS,
+                    balance: 0.5,
+                    mono: false,
                 });
                 continue;
             };
@@ -354,6 +391,9 @@ pub(crate) fn parse_collection(path: &Path) -> Result<ImportSummary, String> {
                 monitoring: 0,
                 blend: blend_of(entry),
                 sync_ms: 0,
+                tracks: crate::core::audio_bus::ALL_TRACKS,
+                balance: 0.5,
+                mono: false,
             };
             if t == "group" && depth < 8 {
                 // A real group: its items (in group space) + its size.
@@ -388,6 +428,9 @@ pub(crate) fn parse_collection(path: &Path) -> Result<ImportSummary, String> {
                     monitoring: monitoring_of(src),
                     blend: blend_of(entry),
                     sync_ms: sync_of(src),
+                    tracks: tracks_of(src),
+                    balance: balance_of(src),
+                    mono: mono_of(src),
                     type_id: t,
                     visible,
                     locked,
@@ -449,8 +492,12 @@ pub(crate) fn parse_collection(path: &Path) -> Result<ImportSummary, String> {
                 volume: src.get("volume").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
                 muted: src.get("muted").and_then(|v| v.as_bool()).unwrap_or(false),
                 monitor: monitoring_of(src) != 0,
+                monitor_only: monitoring_of(src) == 1,
+                balance: balance_of(src),
+                mono: mono_of(src),
                 filters: raw_filters(src),
                 sync_ms: sync_of(src),
+                tracks: tracks_of(src),
             });
         }
     }
@@ -466,14 +513,23 @@ pub(crate) fn parse_collection(path: &Path) -> Result<ImportSummary, String> {
                             volume: it.volume,
                             muted: it.muted,
                             monitor: it.monitoring != 0,
+                            monitor_only: it.monitoring == 1,
+                            balance: it.balance,
+                            mono: it.mono,
                             filters: it.filters.clone(),
                             sync_ms: it.sync_ms,
+                            tracks: it.tracks,
                         });
                     }
                 }
                 Mapping::Obs if it.container.is_none() => {
-                    let custom =
-                        it.volume != 1.0 || it.muted || it.monitoring != 0 || it.sync_ms != 0;
+                    let custom = it.volume != 1.0
+                        || it.muted
+                        || it.monitoring != 0
+                        || it.mono
+                        || (it.balance - 0.5).abs() > 1e-4
+                        || it.sync_ms != 0
+                        || it.tracks != crate::core::audio_bus::ALL_TRACKS;
                     if custom
                         && plugin_has_audio(&it.type_id, &it.settings)
                         && !summary.plugin_audio.iter().any(|a| a.name == it.name)
@@ -484,9 +540,13 @@ pub(crate) fn parse_collection(path: &Path) -> Result<ImportSummary, String> {
                             volume: it.volume,
                             muted: it.muted,
                             monitor: it.monitoring != 0,
+                            monitor_only: it.monitoring == 1,
+                            balance: it.balance,
+                            mono: it.mono,
                             // (A plugin source's filters stay on the source.)
                             filters: Vec::new(),
                             sync_ms: it.sync_ms,
+                            tracks: it.tracks,
                         });
                     }
                 }
@@ -766,6 +826,7 @@ fn profile_hotkeys(raw: &[(String, Vec<Value>)]) -> (Vec<super::hotkeys::Binding
             | "OBSBasic.DisablePreviewProgram"
             | "OBSBasic.TogglePreviewProgram" => Some(HotkeyAction::ToggleStudioMode),
             "OBSBasic.Transition" => Some(HotkeyAction::Transition),
+            "OBSBasic.Screenshot" => Some(HotkeyAction::Screenshot),
             _ => None,
         };
         match action {
@@ -1109,6 +1170,10 @@ impl ObsNextApp {
                         src.monitor = a.monitor;
                         src.filters = obs_filters(&a.filters);
                         src.sync_ms = a.sync_ms;
+                        src.tracks = a.tracks;
+                        src.monitor_only = a.monitor_only;
+                        src.balance = a.balance;
+                        src.mono = a.mono;
                         src
                     })
                     .collect();

@@ -22,6 +22,12 @@ struct SavedSettings {
     /// OBS Studio install chosen for plugins (None = auto-detect).
     #[serde(default)]
     obs_dir: Option<String>,
+    /// Where audio monitoring plays (an output's name; None: the default).
+    #[serde(default)]
+    monitoring_device: Option<String>,
+    /// Stream reconnect settings (None: defaults).
+    #[serde(default)]
+    reconnect: Option<super::ReconnectSettings>,
     /// WebSocket remote control (None = defaults).
     #[serde(default)]
     remote: Option<super::remote::RemoteSettings>,
@@ -41,6 +47,18 @@ struct SavedSettings {
     current_collection: Option<String>,
     #[serde(default)]
     hotkeys: Option<Vec<super::hotkeys::Binding>>,
+    /// Automation rules.
+    #[serde(default)]
+    automation: Vec<super::automation::Rule>,
+    /// Chat channels and look.
+    #[serde(default)]
+    chat: super::chat::ChatSettings,
+    /// Vertical canvas (9:16).
+    #[serde(default)]
+    vertical: super::vertical::VerticalSettings,
+    /// Keep every scene's sources loaded while off screen.
+    #[serde(default)]
+    keep_all_loaded: bool,
 }
 
 /// A profile: stream/recording outputs (services, keys, encoders) and
@@ -68,10 +86,41 @@ struct SavedChannel {
     /// Sync offset (ms).
     #[serde(default, skip_serializing_if = "is_zero")]
     sync_ms: u32,
+    /// Audio tracks it's on (bit 0 = track 1); every track if missing.
+    #[serde(default = "all_tracks", skip_serializing_if = "is_all_tracks")]
+    tracks: u8,
+    /// Monitored only (left out of the mix).
+    #[serde(default, skip_serializing_if = "is_false")]
+    monitor_only: bool,
+    /// Balance 0 (left) ..= 1 (right); centered if missing.
+    #[serde(default = "center", skip_serializing_if = "is_center")]
+    balance: f32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    mono: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn center() -> f32 {
+    0.5
+}
+
+fn is_center(v: &f32) -> bool {
+    (*v - 0.5).abs() < 1e-4
 }
 
 fn is_zero(v: &u32) -> bool {
     *v == 0
+}
+
+fn all_tracks() -> u8 {
+    crate::core::audio_bus::ALL_TRACKS
+}
+
+fn is_all_tracks(v: &u8) -> bool {
+    *v == crate::core::audio_bus::ALL_TRACKS
 }
 
 pub(super) fn settings_path() -> PathBuf {
@@ -107,9 +156,15 @@ impl ObsNextApp {
                     self.outputs_draft = self.outputs.clone();
                 }
                 self.obs_dir_override = saved.obs_dir.map(PathBuf::from);
+                self.monitoring_device = saved.monitoring_device.clone();
+                self.reconnect = saved.reconnect.unwrap_or_default();
                 if let Some(h) = saved.hotkeys.clone() {
                     self.hotkeys.bindings = h;
                 }
+                self.automation.rules = saved.automation.clone();
+                self.chat.settings = saved.chat.clone();
+                self.vertical.settings = saved.vertical;
+                self.keep_all_loaded = saved.keep_all_loaded;
                 if let Some(t) = saved.transition {
                     self.transition = t;
                 }
@@ -134,6 +189,10 @@ impl ObsNextApp {
                             src.monitor = c.monitor;
                             src.filters = c.filters.iter().map(loaded_filter).collect();
                             src.sync_ms = c.sync_ms.min(crate::core::audio::MAX_SYNC_MS);
+                            src.tracks = c.tracks & crate::core::audio_bus::ALL_TRACKS;
+                            src.monitor_only = c.monitor_only;
+                            src.balance = c.balance.clamp(0.0, 1.0);
+                            src.mono = c.mono;
                             src
                         })
                         .collect();
@@ -166,10 +225,16 @@ impl ObsNextApp {
             obs_transition: self.obs_transition.clone(),
             obs_transition_stash: self.obs_transition_stash.clone(),
             hotkeys: Some(self.hotkeys.bindings.clone()),
+            automation: self.automation.rules.clone(),
+            chat: self.chat.settings.clone(),
+            vertical: self.vertical.settings,
+            keep_all_loaded: self.keep_all_loaded,
             obs_dir: self
                 .obs_dir_override
                 .as_ref()
                 .map(|p| p.display().to_string()),
+            monitoring_device: self.monitoring_device.clone(),
+            reconnect: Some(self.reconnect),
             // The mixer belongs to the scene collection now.
             mixer: None,
         };
@@ -215,6 +280,9 @@ struct SavedScenes {
     /// are rescaled when loaded onto a different canvas.
     #[serde(default)]
     canvas: Option<[u32; 2]>,
+    /// The scene on the vertical canvas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vertical: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -227,6 +295,12 @@ struct SavedScene {
     /// OBS filters on the whole scene / group.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     filters: Vec<SavedFilter>,
+    /// Recorded on its own too (ISO).
+    #[serde(default, skip_serializing_if = "is_false")]
+    iso: bool,
+    /// Kept loaded while off screen.
+    #[serde(default, skip_serializing_if = "is_false")]
+    keep: bool,
 }
 
 fn scene_to_saved(s: &Scene) -> SavedScene {
@@ -234,6 +308,8 @@ fn scene_to_saved(s: &Scene) -> SavedScene {
         name: s.name.clone(),
         size: s.size,
         filters: s.filters.iter().map(saved_filter).collect(),
+        iso: s.iso,
+        keep: s.keep_loaded,
         items: s
             .items
             .iter()
@@ -244,6 +320,7 @@ fn scene_to_saved(s: &Scene) -> SavedScene {
                 locked: it.locked,
                 transform: it.transform,
                 blend: it.blend,
+                keep: it.keep_loaded,
                 obs: it.source.obs_origin.as_ref().map(|o| SavedObs {
                     type_id: o.type_id.clone(),
                     settings: o.settings.clone(),
@@ -257,30 +334,38 @@ fn scene_to_saved(s: &Scene) -> SavedScene {
 fn saved_to_scene(scene: &SavedScene) -> Scene {
     let mut s = Scene::new(&scene.name);
     s.size = scene.size;
+    s.iso = scene.iso;
+    s.keep_loaded = scene.keep;
     s.filters = scene.filters.iter().map(loaded_filter).collect();
     for it in &scene.items {
-        let mut source = CaptureSource::from_kind(&it.name, it.kind.clone());
-        // (Old placeholder kinds already got OBS settings from `from_kind`.)
-        if let Some(o) = &it.obs {
-            source.obs_origin = Some(crate::core::capture::ObsOrigin {
-                type_id: o.type_id.clone(),
-                settings: o.settings.clone(),
-                filters: o.filters.iter().map(loaded_filter).collect(),
-            });
-        }
-        if matches!(it.kind, crate::core::capture::CaptureKind::Display { .. }) {
-            let _ = source.start();
-        }
-        // Plugin sources start via `sync_plugin_sources`.
-        s.add_item(source);
+        s.add_item(saved_to_source(it));
         if let Some(last) = s.items.last_mut() {
             last.visible = it.visible;
             last.locked = it.locked;
             last.transform = it.transform;
             last.blend = it.blend;
+            last.keep_loaded = it.keep;
         }
     }
     s
+}
+
+/// A fresh source from its saved form (display captures start right away;
+/// plugin sources start via `sync_plugin_sources`).
+fn saved_to_source(it: &SavedItem) -> CaptureSource {
+    let mut source = CaptureSource::from_kind(&it.name, it.kind.clone());
+    // (Old placeholder kinds already got OBS settings from `from_kind`.)
+    if let Some(o) = &it.obs {
+        source.obs_origin = Some(crate::core::capture::ObsOrigin {
+            type_id: o.type_id.clone(),
+            settings: o.settings.clone(),
+            filters: o.filters.iter().map(loaded_filter).collect(),
+        });
+    }
+    if matches!(it.kind, crate::core::capture::CaptureKind::Display { .. }) {
+        let _ = source.start();
+    }
+    source
 }
 
 #[derive(Serialize, Deserialize)]
@@ -296,6 +381,9 @@ struct SavedItem {
     blend: crate::core::gpu::BlendMode,
     #[serde(default)]
     obs: Option<SavedObs>,
+    /// Kept loaded while off screen.
+    #[serde(default, skip_serializing_if = "is_false")]
+    keep: bool,
 }
 
 fn is_normal(b: &crate::core::gpu::BlendMode) -> bool {
@@ -366,6 +454,10 @@ impl ObsNextApp {
                         monitor: s.monitor,
                         filters: s.filters.iter().map(saved_filter).collect(),
                         sync_ms: s.sync_ms,
+                        tracks: s.tracks,
+                        monitor_only: s.monitor_only,
+                        balance: s.balance,
+                        mono: s.mono,
                     })
                     .collect(),
             ),
@@ -375,6 +467,7 @@ impl ObsNextApp {
                 let (w, h) = crate::core::video::canvas();
                 Some([w, h])
             },
+            vertical: self.vertical.program.clone(),
         };
         serde_json::to_string_pretty(&saved).ok()
     }
@@ -455,6 +548,8 @@ impl ObsNextApp {
         self.last_program = Some(self.compositor.scenes[program].name.clone());
         self.transition_from = None;
         self.selected_source = None;
+        self.vertical.program = saved.vertical.clone();
+        self.vertical.editing = false;
         if let Some(channels) = saved.mixer {
             self.mixer.sources = channels
                 .into_iter()
@@ -465,11 +560,161 @@ impl ObsNextApp {
                     src.monitor = c.monitor;
                     src.filters = c.filters.iter().map(loaded_filter).collect();
                     src.sync_ms = c.sync_ms.min(crate::core::audio::MAX_SYNC_MS);
+                    src.tracks = c.tracks & crate::core::audio_bus::ALL_TRACKS;
+                    src.monitor_only = c.monitor_only;
+                    src.balance = c.balance.clamp(0.0, 1.0);
+                    src.mono = c.mono;
                     src
                 })
                 .collect();
         }
         self.mixer_dirty = true;
         self.scenes_saved = text;
+    }
+}
+
+// ---- Undo / redo snapshots --------------------------------------------------
+
+/// Scenes and groups as they were (not the mixer, not which scene is live).
+#[derive(Serialize, Deserialize)]
+struct UndoSnap {
+    scenes: Vec<SavedScene>,
+    groups: Vec<SavedScene>,
+}
+
+fn same_json<A: Serialize, B: Serialize>(a: &A, b: &B) -> bool {
+    match (serde_json::to_value(a), serde_json::to_value(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+impl ObsNextApp {
+    /// The scenes and groups, compact (for undo).
+    pub(super) fn undo_snapshot(&self) -> Option<String> {
+        serde_json::to_string(&UndoSnap {
+            scenes: self.compositor.scenes.iter().map(scene_to_saved).collect(),
+            groups: self.compositor.groups.iter().map(scene_to_saved).collect(),
+        })
+        .ok()
+    }
+
+    /// Put the scenes and groups back as in `text` (an `undo_snapshot`).
+    /// Sources that still match (same scene, name, kind and type) are kept
+    /// running, with their settings and filters brought back; the rest are
+    /// stopped or created. Program / Preview stay on the same scenes.
+    pub(super) fn restore_snapshot(&mut self, text: &str) -> bool {
+        let Ok(snap) = serde_json::from_str::<UndoSnap>(text) else {
+            return false;
+        };
+        if snap.scenes.is_empty() {
+            return false;
+        }
+        let scene_name = |i: Option<usize>, c: &Compositor| {
+            i.and_then(|i| c.scenes.get(i)).map(|s| s.name.clone())
+        };
+        let program = scene_name(self.compositor.program_scene, &self.compositor);
+        let preview = scene_name(self.preview_scene, &self.compositor);
+
+        // Everything running now, by the scene / group it was in.
+        let mut pool: Vec<(String, CaptureSource)> = Vec::new();
+        let mut old_filters: std::collections::HashMap<
+            String,
+            Vec<crate::core::capture::ObsFilter>,
+        > = Default::default();
+        let old: Vec<Scene> = self
+            .compositor
+            .scenes
+            .drain(..)
+            .chain(self.compositor.groups.drain(..))
+            .collect();
+        for scene in old {
+            let name = scene.name.clone();
+            old_filters.insert(name.clone(), scene.filters.clone());
+            for it in scene.items {
+                pool.push((name.clone(), it.source));
+            }
+        }
+
+        let mut build = |saved: &SavedScene, pool: &mut Vec<(String, CaptureSource)>| -> Scene {
+            let mut s = Scene::new(&saved.name);
+            s.size = saved.size;
+            s.iso = saved.iso;
+            s.keep_loaded = saved.keep;
+            s.filters = match old_filters.remove(&saved.name) {
+                Some(f)
+                    if same_json(
+                        &f.iter().map(saved_filter).collect::<Vec<_>>(),
+                        &saved.filters,
+                    ) =>
+                {
+                    f
+                }
+                _ => saved.filters.iter().map(loaded_filter).collect(),
+            };
+            for it in &saved.items {
+                let fits = |src: &CaptureSource| {
+                    src.name == it.name
+                        && same_json(&src.kind, &it.kind)
+                        && src.obs_origin.as_ref().map(|o| o.type_id.as_str())
+                            == it.obs.as_ref().map(|o| o.type_id.as_str())
+                };
+                let pos = pool
+                    .iter()
+                    .position(|(sn, src)| *sn == saved.name && fits(src))
+                    .or_else(|| pool.iter().position(|(_, src)| fits(src)));
+                let source = match pos {
+                    Some(p) => {
+                        let (_, mut src) = pool.remove(p);
+                        if let (Some(now), Some(want)) = (src.obs_origin.clone(), &it.obs) {
+                            if now.settings != want.settings {
+                                src.set_obs_settings(want.settings.clone());
+                            }
+                            let now_f: Vec<SavedFilter> =
+                                now.filters.iter().map(saved_filter).collect();
+                            if !same_json(&now_f, &want.filters) {
+                                for f in &now.filters {
+                                    src.remove_filter(f.id);
+                                }
+                                for f in &want.filters {
+                                    src.add_filter(loaded_filter(f));
+                                }
+                            }
+                        }
+                        src
+                    }
+                    None => saved_to_source(it),
+                };
+                s.items.push(crate::core::composite::SceneItem {
+                    source,
+                    visible: it.visible,
+                    locked: it.locked,
+                    transform: it.transform,
+                    blend: it.blend,
+                    keep_loaded: it.keep,
+                });
+            }
+            s
+        };
+        let scenes: Vec<Scene> = snap.scenes.iter().map(|s| build(s, &mut pool)).collect();
+        let groups: Vec<Scene> = snap.groups.iter().map(|s| build(s, &mut pool)).collect();
+        for (_, mut src) in pool {
+            src.stop();
+        }
+        self.compositor.scenes = scenes;
+        self.compositor.groups = groups;
+
+        let find = |name: &Option<String>, c: &Compositor| {
+            name.as_ref()
+                .and_then(|n| c.scenes.iter().position(|s| &s.name == n))
+        };
+        let p = find(&program, &self.compositor).unwrap_or(0);
+        self.compositor.program_scene = Some(p);
+        // A vanished Program scene: switch without a transition.
+        self.last_program = Some(self.compositor.scenes[p].name.clone());
+        self.preview_scene = Some(find(&preview, &self.compositor).unwrap_or(p));
+        self.selected_source = None;
+        self.canvas_drag = None;
+        true
     }
 }

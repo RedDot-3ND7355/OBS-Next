@@ -12,13 +12,15 @@ use egui::{
 };
 
 impl SettingsPage {
-    pub(crate) const ALL: [SettingsPage; 8] = [
+    pub(crate) const ALL: [SettingsPage; 10] = [
         SettingsPage::General,
         SettingsPage::Stream,
         SettingsPage::Output,
         SettingsPage::Audio,
         SettingsPage::Video,
         SettingsPage::Hotkeys,
+        SettingsPage::Automation,
+        SettingsPage::Chat,
         SettingsPage::Advanced,
         SettingsPage::Plugins,
     ];
@@ -31,6 +33,8 @@ impl SettingsPage {
             SettingsPage::Audio => "Audio",
             SettingsPage::Video => "Video",
             SettingsPage::Hotkeys => "Hotkeys",
+            SettingsPage::Automation => "Automation",
+            SettingsPage::Chat => "Chat",
             SettingsPage::Advanced => "Advanced",
             SettingsPage::Plugins => "Plugins",
         }
@@ -44,6 +48,8 @@ impl SettingsPage {
             SettingsPage::Audio => Icon::Waveform,
             SettingsPage::Video => Icon::Monitor,
             SettingsPage::Hotkeys => Icon::Bell,
+            SettingsPage::Automation => Icon::Refresh,
+            SettingsPage::Chat => Icon::User,
             SettingsPage::Advanced => Icon::Sliders,
             SettingsPage::Plugins => Icon::Layers,
         }
@@ -57,6 +63,8 @@ impl SettingsPage {
             SettingsPage::Audio => "Devices, sample rate and monitoring.",
             SettingsPage::Video => "Resolution, frame rate and scene transitions.",
             SettingsPage::Hotkeys => "Global shortcuts: stream, record, scenes, audio and sources.",
+            SettingsPage::Automation => "Rules: when this happens, do that (no plugin needed).",
+            SettingsPage::Chat => "Twitch and Kick chat in a panel, styled your way.",
             SettingsPage::Advanced => "Remote control (WebSocket) and other advanced options.",
 
             SettingsPage::Plugins => "Manage native plugins and compatibility.",
@@ -328,11 +336,36 @@ impl ObsNextApp {
             SettingsPage::General => self.general_settings(ui),
             SettingsPage::Plugins => self.plugins_settings(ui),
             SettingsPage::Hotkeys => self.hotkeys_settings(ui),
+            SettingsPage::Automation => self.automation_settings(ui),
+            SettingsPage::Chat => self.chat_settings(ui),
             SettingsPage::Video => self.video_settings(ui),
+            SettingsPage::Audio => self.audio_settings(ui),
+            SettingsPage::Stream => self.stream_settings(ui),
             SettingsPage::Advanced => {
                 settings_card(ui, "Remote control", |ui| self.remote_settings_card(ui));
+                ui.add_space(14.0);
+                let mut keep = self.keep_all_loaded;
+                settings_card(ui, "Memory", |ui| {
+                    ui.checkbox(&mut keep, "Keep every scene loaded")
+                        .on_hover_text(
+                            "Sources of scenes that aren't on screen keep running: switching is \
+                             instant and videos / browser animations don't restart, at the cost of \
+                             memory and GPU time. Per scene or source: their right-click menus.",
+                        );
+                    ui.label(
+                        RichText::new(
+                            "Off: like OBS, sources of scenes off screen pause (faster, lighter). \
+                             Single scenes and sources can be kept from their right-click menus.",
+                        )
+                        .font(font(12.0))
+                        .color(MUTED),
+                    );
+                });
+                if keep != self.keep_all_loaded {
+                    self.keep_all_loaded = keep;
+                    self.save_settings_quietly();
+                }
             }
-            other => placeholder_page(ui, other),
         }
     }
 
@@ -745,6 +778,34 @@ impl ObsNextApp {
                                     ui.end_row();
 
                                     if o.service == crate::core::output::Service::Recording {
+                                        ui.label(RichText::new("Format").color(TEXT_DIM));
+                                        ui.vertical(|ui| {
+                                            egui::ComboBox::from_id_salt(("rec_format", i))
+                                                .width(160.0)
+                                                .selected_text(o.format.label())
+                                                .show_ui(ui, |ui| {
+                                                    for f in crate::core::output::RecFormat::ALL {
+                                                        changed |= ui
+                                                            .selectable_value(
+                                                                &mut o.format,
+                                                                f,
+                                                                f.label(),
+                                                            )
+                                                            .changed();
+                                                    }
+                                                });
+                                            if !o.format.crash_safe() {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "The whole file is lost if recording doesn't stop cleanly (crash, power cut). MKV and Fragmented MP4 survive that.",
+                                                    )
+                                                    .font(font(12.0))
+                                                    .color(WARN),
+                                                );
+                                            }
+                                        });
+                                        ui.end_row();
+
                                         // Plain checkboxes + numbers: 0 means off
                                         // in the saved settings.
                                         ui.label(RichText::new("Split file").color(TEXT_DIM));
@@ -785,17 +846,20 @@ impl ObsNextApp {
                                         });
                                         ui.end_row();
 
-                                        ui.label(RichText::new("MP4 copy").color(TEXT_DIM));
-                                        changed |= ui
-                                            .checkbox(
-                                                &mut o.remux_mp4,
-                                                "Make an MP4 copy of each file when recording stops",
-                                            )
-                                            .on_hover_text(
-                                                "Recordings are MKV (they survive crashes); the MP4 copy is for editors that want MP4",
-                                            )
-                                            .changed();
-                                        ui.end_row();
+                                        // MP4 copies are of MKV recordings.
+                                        if o.format == crate::core::output::RecFormat::Mkv {
+                                            ui.label(RichText::new("MP4 copy").color(TEXT_DIM));
+                                            changed |= ui
+                                                .checkbox(
+                                                    &mut o.remux_mp4,
+                                                    "Make an MP4 copy of each file when recording stops",
+                                                )
+                                                .on_hover_text(
+                                                    "MKV survives crashes; the MP4 copy is for editors that want MP4",
+                                                )
+                                                .changed();
+                                            ui.end_row();
+                                        }
                                     }
                                     if o.service == crate::core::output::Service::ReplayBuffer {
                                         ui.label(RichText::new("Keep last").color(TEXT_DIM));
@@ -826,6 +890,52 @@ impl ObsNextApp {
                                 )
                                 .changed();
                             ui.end_row();
+
+                            // Which canvas it sends (replay buffers too:
+                            // one per canvas, "Save Replay" saves both).
+                            {
+                                ui.label(RichText::new("Canvas").color(TEXT_DIM));
+                                ui.horizontal(|ui| {
+                                    changed |= ui
+                                        .radio_value(&mut o.vertical, false, "Main")
+                                        .changed();
+                                    changed |= ui
+                                        .radio_value(&mut o.vertical, true, "Vertical (9:16)")
+                                        .on_hover_text(
+                                            "Sends the vertical canvas (Settings → Video), on its own encoder: \
+                                             the output's codec through FFmpeg (OBS encoders: your GPU's H.264)",
+                                        )
+                                        .changed();
+                                });
+                                ui.end_row();
+                            }
+
+                            // Streams: bitrate that follows the connection.
+                            if o.service.is_stream() {
+                                ui.label(RichText::new("Adaptive bitrate").color(TEXT_DIM));
+                                let works = o.encoder.obs_encoder().is_some()
+                                    || !matches!(o.encoder.codec.as_str(), "x264")
+                                        && !crate::core::encode::is_av1(&o.encoder.codec);
+                                ui.horizontal(|ui| {
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut o.adaptive_bitrate,
+                                            "Lower the bitrate while the connection can't keep up",
+                                        )
+                                        .changed();
+                                    if o.adaptive_bitrate && !works {
+                                        ui.label(
+                                            RichText::new("(not with this encoder)")
+                                                .font(font(12.0))
+                                                .color(WARN),
+                                        )
+                                        .on_hover_text(
+                                            "x264 and AV1 are encoded by FFmpeg, which can't change bitrate while running; pick a GPU encoder or an OBS encoder",
+                                        );
+                                    }
+                                });
+                                ui.end_row();
+                            }
 
                             ui.label(RichText::new("Encoder").color(TEXT_DIM));
                             ui.horizontal(|ui| {
@@ -880,6 +990,52 @@ impl ObsNextApp {
                                             .changed();
                                     }
                                 });
+                            ui.end_row();
+
+                            // Audio tracks: a stream carries one, files
+                            // any (mixer channel menu → Tracks decides
+                            // what's on each).
+                            ui.label(RichText::new("Audio tracks").color(TEXT_DIM));
+                            ui.vertical(|ui| {
+                                let single = o.service.is_stream();
+                                ui.horizontal(|ui| {
+                                    for t in 0..crate::core::audio_bus::TRACKS {
+                                        let bit = 1u8 << t;
+                                        let on = if single {
+                                            o.tracks().first() == Some(&t)
+                                        } else {
+                                            o.audio_tracks & bit != 0
+                                        };
+                                        let mut v = on;
+                                        if ui.checkbox(&mut v, format!("{}", t + 1)).changed() {
+                                            if single {
+                                                o.audio_tracks = bit;
+                                            } else if o.audio_tracks & !bit != 0 || v {
+                                                // At least one stays on.
+                                                o.audio_tracks ^= bit;
+                                            }
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                                let hint = if single {
+                                    "A stream carries one track."
+                                } else {
+                                    "Each ticked track is its own audio stream in the file."
+                                };
+                                let obs = if o.encoder.obs_encoder().is_some() {
+                                    " OBS encoders: tracks 1–5."
+                                } else {
+                                    ""
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{hint}{obs} Pick each mixer channel's tracks in its menu (gear → Tracks)."
+                                    ))
+                                    .font(font(12.0))
+                                    .color(MUTED),
+                                );
+                            });
                             ui.end_row();
 
                             // Own size: outputs with their own encoder
@@ -1124,6 +1280,8 @@ impl ObsNextApp {
     fn video_settings(&mut self, ui: &mut Ui) {
         self.video_card(ui);
         ui.add_space(16.0);
+        self.vertical_settings_card(ui);
+        ui.add_space(16.0);
         let mut changed = false;
         // Every transition the plugin host offers (from the last scan).
         let types = self.obs_transition_types();
@@ -1146,6 +1304,7 @@ impl ObsNextApp {
                             .map(|d| format!("{} (OBS)", d.name));
                         let mut kinds = vec![
                             (TransitionKind::Fade, "Fade".to_string()),
+                            (TransitionKind::Move, "Move".to_string()),
                             (TransitionKind::Cut, "Cut".to_string()),
                         ];
                         if let Some(label) = obs_label {
@@ -1222,7 +1381,20 @@ impl ObsNextApp {
                             ui.end_row();
                         }
                     }
-                    if matches!(self.transition.kind, TransitionKind::Fade | TransitionKind::Obs) {
+                    if self.transition.kind == TransitionKind::Move {
+                        ui.label("");
+                        ui.label(
+                            RichText::new(
+                                "Sources with the same name in both scenes glide to their new place, size and rotation; the others fade. Built in, no plugin needed.",
+                            )
+                            .color(TEXT_DIM),
+                        );
+                        ui.end_row();
+                    }
+                    if matches!(
+                        self.transition.kind,
+                        TransitionKind::Fade | TransitionKind::Move | TransitionKind::Obs
+                    ) {
                         ui.label(RichText::new("Duration").color(TEXT_DIM));
                         let r = ui.add(
                             egui::Slider::new(&mut self.transition.duration_ms, 50..=2000)
@@ -1423,6 +1595,7 @@ impl ObsNextApp {
     pub(super) fn help_view(&mut self, ctx: &Context) {
         let mut back = false;
         let mut import = false;
+        let mut open_chat_settings = false;
         egui::CentralPanel::default()
             .frame(Frame::new().fill(egui::Color32::TRANSPARENT).inner_margin(Margin::symmetric(32, 32)))
             .show(ctx, |ui| {
@@ -1459,7 +1632,8 @@ impl ObsNextApp {
                                 (Icon::MoreVertical, "The menu button at the far right of the top bar shows or hides panels and saves named layouts."),
                                 (Icon::Duplicate, "Right-click a scene to rename, duplicate, reorder or delete it."),
                                 (Icon::Eye, "Click the eye on a source to hide it; lock a source to protect it from edits."),
-                                (Icon::Transition, "Studio Mode puts Preview beside Program; click a scene to stage it, then Cut."),
+                                (Icon::Transition, "Studio Mode puts Preview beside Program; click a scene to stage it, then press the transition button, a quick Cut / Fade, or pull the T-bar down by hand."),
+                                (Icon::Monitor, "Projectors (Program, Preview, Multiview) are in the menu: double-click or F11 for fullscreen on whichever display the window is on; Esc leaves fullscreen."),
                                 (Icon::Broadcast, "Start Streaming goes live on every enabled output in Settings → Output."),
                             ] {
                                 ui.horizontal(|ui| {
@@ -1469,6 +1643,129 @@ impl ObsNextApp {
                                 });
                                 ui.add_space(4.0);
                             }
+                        });
+                        ui.add_space(16.0);
+                        settings_card(ui, "Twitch chat: sign in to type and moderate", |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Reading chat needs nothing. To type and moderate from the Chat panel, OBS Next needs a \
+                                     Twitch \"application\" of your own (free, about 2 minutes, done once):",
+                                )
+                                .color(TEXT_DIM),
+                            );
+                            ui.add_space(8.0);
+                            for (n, step) in [
+                                "Open the Twitch developer console (button below) and log in with your Twitch account. \
+                                 Twitch may ask you to turn on two-factor authentication first.",
+                                "Click \"Register Your Application\".",
+                                "Name: anything, e.g. \"OBS Next - yourname\" (it must be unique on Twitch).",
+                                "OAuth Redirect URLs: http://localhost",
+                                "Category: Broadcaster Suite.",
+                                "Client Type: Public (important: OBS Next has no secret to keep).",
+                                "Click Create, then \"Manage\" on your new app and copy its Client ID.",
+                                "In OBS Next: Settings → Chat → Twitch account, paste the Client ID and choose \
+                                 \"Use my account\". Also set your channel under Channels.",
+                                "Click \"Sign in with Twitch\". Your browser opens twitch.tv/activate and OBS Next shows a \
+                                 short code: check it matches, approve, and you're signed in. Your password never goes \
+                                 through OBS Next; the sign-in is kept in Windows Credential Manager and renews itself.",
+                                "Open the Chat panel (menu → Panels → Chat). As the streamer or one of their moderators \
+                                 you can now send, reply and announce, right-click a message to delete it, time out, ban \
+                                 or unban, and switch slow / followers / subs / emote-only mode.",
+                            ]
+                            .iter()
+                            .enumerate()
+                            {
+                                ui.horizontal_top(|ui| {
+                                    ui.label(RichText::new(format!("{}.", n + 1)).font(font_sb(13.5)).color(ACCENT));
+                                    ui.add(egui::Label::new(RichText::new(*step).color(TEXT)).wrap());
+                                });
+                                ui.add_space(3.0);
+                            }
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Open the Twitch developer console").clicked() {
+                                    super::chat_account::open_url("https://dev.twitch.tv/console/apps/create");
+                                }
+                                if ui.button("Go to Settings → Chat").clicked() {
+                                    open_chat_settings = true;
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "Trouble? \"Twitch refused the sign-in\" usually means the Client ID was mistyped or the \
+                                     app isn't a Public client. Moderation errors come from Twitch (e.g. you're not a \
+                                     moderator of that channel). Signing out (Settings → Chat) also revokes the sign-in.",
+                                )
+                                .font(font(12.0))
+                                .color(MUTED),
+                            );
+                        });
+                        ui.add_space(16.0);
+                        settings_card(ui, "Kick chat: sign in to type and moderate", |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Reading Kick chat needs nothing. To type and moderate, OBS Next needs a Kick app \
+                                     of your own (free, a few minutes, done once):",
+                                )
+                                .color(TEXT_DIM),
+                            );
+                            ui.add_space(8.0);
+                            for (n, step) in [
+                                "On kick.com, log in and open Settings → Developer (button below), then create a new app. \
+                                 Kick may ask you to turn on two-factor authentication first.",
+                                "Name and description: anything, e.g. \"OBS Next - yourname\".",
+                                "Redirect URL: http://localhost:47423/callback (exactly; there's a Copy button next to it in \
+                                 Settings → Chat).",
+                                "Permissions (scopes): read user info, read channel info, write to chat, ban / moderate \
+                                 users, and manage chat messages.",
+                                "Create it, then copy its Client ID and Client Secret.",
+                                "In OBS Next: Settings → Chat → Kick account, paste both and set your Kick channel under \
+                                 Channels. The secret is kept in Windows Credential Manager, not in the settings file.",
+                                "Click \"Sign in with Kick\". Your browser opens kick.com: allow OBS Next, and the tab says \
+                                 you're signed in. (If something else uses port 47423, close it and try again.)",
+                                "In the Chat panel you can now send and reply to Kick chat (pick Twitch or Kick next to the \
+                                 box when signed in to both), and right-click a Kick message to delete it, time out, ban \
+                                 or unban.",
+                            ]
+                            .iter()
+                            .enumerate()
+                            {
+                                ui.horizontal_top(|ui| {
+                                    ui.label(RichText::new(format!("{}.", n + 1)).font(font_sb(13.5)).color(ACCENT));
+                                    ui.add(egui::Label::new(RichText::new(*step).color(TEXT)).wrap());
+                                });
+                                ui.add_space(3.0);
+                            }
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Open Kick's developer settings").clicked() {
+                                    super::chat_account::open_url("https://kick.com/settings/developer");
+                                }
+                                if ui.button("Go to Settings → Chat").clicked() {
+                                    open_chat_settings = true;
+                                }
+                            });
+                        });
+                        ui.add_space(16.0);
+                        settings_card(ui, "Keyboard shortcuts", |ui| {
+                            egui::Grid::new("help_shortcuts").num_columns(2).spacing(vec2(24.0, 6.0)).show(ui, |ui| {
+                                for (keys, what) in [
+                                    ("Ctrl+Z", "Undo the last scene / source edit"),
+                                    ("Ctrl+Y  ·  Ctrl+Shift+Z", "Redo"),
+                                    ("Ctrl+C  ·  Ctrl+V", "Copy / paste the selected source (a new copy each time)"),
+                                    ("Delete", "Remove the selected source (Ctrl+Z brings it back)"),
+                                    ("Arrows  ·  Shift+Arrows", "Nudge the selected source 1 px / 10 px (pointer over the canvas)"),
+                                    ("Tab  ·  Enter / Space", "Move between buttons, press the focused one"),
+                                    ("F11  ·  Esc", "Projector fullscreen / leave it, then close"),
+                                ] {
+                                    ui.label(RichText::new(keys).monospace().color(ACCENT));
+                                    ui.label(RichText::new(what).color(TEXT));
+                                    ui.end_row();
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Global hotkeys (stream, record, scenes, screenshot…) are set in Settings → Hotkeys.").color(TEXT_DIM));
                         });
                         ui.add_space(16.0);
                         settings_card(ui, "Documentation", |ui| {
@@ -1495,6 +1792,10 @@ impl ObsNextApp {
         }
         if import {
             self.show_import_dialog = true;
+        }
+        if open_chat_settings {
+            self.settings_page = SettingsPage::Chat;
+            self.set_view(View::Settings);
         }
     }
 }
@@ -1595,23 +1896,296 @@ pub(super) fn settings_card(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui))
         });
 }
 
-fn placeholder_page(ui: &mut Ui, page: SettingsPage) {
-    settings_card(ui, &format!("{} settings", page.label()), |ui| {
-        ui.horizontal(|ui| {
-            widgets::icon(ui, page.icon(), 26.0, ACCENT);
-            ui.add_space(8.0);
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Not wired up yet").font(font_sb(14.5)).color(TEXT));
+impl ObsNextApp {
+    // ---- Stream page ----------------------------------------------------
+
+    /// Stream destinations' keys and servers at a glance (the same outputs
+    /// as Settings → Output, saved with its Save button), and reconnecting.
+    fn stream_settings(&mut self, ui: &mut Ui) {
+        let mut changed = false;
+        let mut toggle_reveal = None;
+        let mut open_output = false;
+        let reveal = self.reveal_key;
+        settings_card(ui, "Destinations", |ui| {
+            ui.label(
+                RichText::new(
+                    "Where Start Streaming goes. Encoders, bitrate and tracks are in Settings → Output.",
+                )
+                .color(TEXT_DIM),
+            );
+            ui.add_space(10.0);
+            let streams: Vec<usize> = (0..self.outputs_draft.len())
+                .filter(|&i| self.outputs_draft[i].service.is_stream())
+                .collect();
+            if streams.is_empty() {
+                ui.label(RichText::new("No stream outputs yet").color(MUTED));
+            }
+            egui::Grid::new("stream_destinations")
+                .num_columns(4)
+                .spacing(vec2(14.0, 10.0))
+                .show(ui, |ui| {
+                    for i in streams {
+                        let o = &mut self.outputs_draft[i];
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .checkbox(&mut o.enabled, "")
+                                .on_hover_text("On: included in Start Streaming")
+                                .changed();
+                            ui.label(RichText::new(&o.name).font(font_sb(14.0)).color(TEXT));
+                            ui.label(
+                                RichText::new(o.service.label())
+                                    .font(font(12.0))
+                                    .color(MUTED),
+                            );
+                        });
+                        match &mut o.sink {
+                            OutputSink::Rtmp { server, key } => {
+                                // Fixed sizes: in a grid, a text field
+                                // otherwise shrinks to its column.
+                                changed |= ui
+                                    .add_sized(
+                                        [320.0, 28.0],
+                                        egui::TextEdit::singleline(server)
+                                            .hint_text("rtmp://…, srt://… or https://… (WHIP)"),
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .add_sized(
+                                        [300.0, 28.0],
+                                        egui::TextEdit::singleline(key)
+                                            .password(reveal != Some(i))
+                                            .hint_text("Stream key"),
+                                    )
+                                    .changed();
+                                let shown = reveal == Some(i);
+                                if widgets::icon_button(
+                                    ui,
+                                    if shown { Icon::EyeOff } else { Icon::Eye },
+                                    if shown { "Hide key" } else { "Show key" },
+                                )
+                                .clicked()
+                                {
+                                    toggle_reveal = Some(i);
+                                }
+                            }
+                            _ => {
+                                ui.label("");
+                                ui.label("");
+                                ui.label("");
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("Add or edit outputs…").clicked() {
+                    open_output = true;
+                }
                 ui.label(
-                    RichText::new(format!(
-                        "This page will hold {}. It's planned for the core-integration phase (see docs/ROADMAP.md).",
-                        page.subtitle().trim_end_matches('.').to_lowercase()
-                    ))
-                    .color(TEXT_DIM),
+                    RichText::new("Keys are kept in Windows Credential Manager.")
+                        .font(font(12.0))
+                        .color(MUTED),
                 );
             });
         });
-    });
+        ui.add_space(16.0);
+        let mut rc = self.reconnect;
+        settings_card(ui, "Reconnect", |ui| {
+            ui.label(
+                RichText::new("When a stream drops, try again instead of stopping (OBS encoders and the built-in ones).")
+                    .color(TEXT_DIM),
+            );
+            ui.add_space(8.0);
+            ui.checkbox(&mut rc.enabled, "Reconnect automatically");
+            ui.add_enabled_ui(rc.enabled, |ui| {
+                egui::Grid::new("reconnect_grid")
+                    .num_columns(2)
+                    .spacing(vec2(16.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Tries").color(TEXT_DIM));
+                        ui.add(egui::DragValue::new(&mut rc.max_tries).range(1..=100).speed(0.2));
+                        ui.end_row();
+                        ui.label(RichText::new("First wait").color(TEXT_DIM));
+                        ui.add(
+                            egui::DragValue::new(&mut rc.first_wait_s)
+                                .range(1..=30)
+                                .speed(0.1)
+                                .suffix(" s"),
+                        )
+                        .on_hover_text("Doubles after each try (up to 30 s) for built-in encoders; OBS encoders wait this long each time");
+                        ui.end_row();
+                    });
+            });
+        });
+        if rc != self.reconnect {
+            self.reconnect = rc;
+            self.save_settings_quietly();
+        }
+        if let Some(i) = toggle_reveal {
+            self.reveal_key = if reveal == Some(i) { None } else { Some(i) };
+        }
+        if changed {
+            self.draft_dirty = true;
+        }
+        if self.draft_dirty {
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                if widgets::action_button(ui, Some(Icon::Check), None, "Save", Tone::Primary, 40.0)
+                    .clicked()
+                {
+                    self.save_output_settings();
+                }
+                ui.label(RichText::new("Unsaved changes").color(WARN));
+            });
+        }
+        if open_output {
+            self.settings_page = SettingsPage::Output;
+        }
+    }
+
+    // ---- Audio page -----------------------------------------------------
+
+    /// Mixer channels and their devices, monitoring, and the audio format.
+    fn audio_settings(&mut self, ui: &mut Ui) {
+        use crate::core::audio::{AudioDevice, AudioSource};
+        let mut changed = false;
+        let mut remove = None;
+        let mut add = None;
+        let mut refresh = false;
+        let devices = self.audio_devices.clone();
+        settings_card(ui, "Format", |ui| {
+            ui.label(
+                RichText::new("48 kHz, stereo. Every channel is converted to this; streams and recordings use it.")
+                    .color(TEXT_DIM),
+            );
+        });
+        ui.add_space(16.0);
+        settings_card(ui, "Mixer channels", |ui| {
+            ui.label(
+                RichText::new(
+                    "Mics, desktop audio and other devices in the mixer. OBS sources with sound (media, browsers, app capture) add their own channels.",
+                )
+                .color(TEXT_DIM),
+            );
+            ui.add_space(10.0);
+            egui::Grid::new("audio_channels")
+                .num_columns(3)
+                .spacing(vec2(14.0, 8.0))
+                .show(ui, |ui| {
+                    for (i, src) in self.mixer.sources.iter_mut().enumerate() {
+                        if let AudioDevice::Plugin(_) = src.device {
+                            ui.label(RichText::new(&src.name).color(TEXT));
+                            ui.label(RichText::new("OBS source").color(MUTED));
+                            ui.label("");
+                            ui.end_row();
+                            continue;
+                        }
+                        // (Names are what hotkeys and filters refer to.)
+                        ui.label(RichText::new(&src.name).color(TEXT));
+                        let mut pick = None;
+                        egui::ComboBox::from_id_salt(("audio_dev", i))
+                            .width(320.0)
+                            .selected_text(src.device.label())
+                            .show_ui(ui, |ui| {
+                                for dev in [AudioDevice::DefaultInput, AudioDevice::DefaultOutput]
+                                    .into_iter()
+                                    .chain(devices.iter().cloned())
+                                    .chain(std::iter::once(AudioDevice::None))
+                                {
+                                    if ui
+                                        .selectable_label(src.device == dev, dev.label())
+                                        .clicked()
+                                    {
+                                        pick = Some(dev);
+                                    }
+                                }
+                            });
+                        if let Some(dev) = pick {
+                            if dev != src.device {
+                                src.set_device(dev);
+                                changed = true;
+                            }
+                        }
+                        if widgets::icon_button(ui, Icon::Trash, "Remove channel").clicked() {
+                            remove = Some(i);
+                        }
+                        ui.end_row();
+                    }
+                });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("Add mic").clicked() {
+                    add = Some(AudioDevice::DefaultInput);
+                }
+                if ui.button("Add desktop audio").clicked() {
+                    add = Some(AudioDevice::DefaultOutput);
+                }
+                if ui.button("Refresh devices").clicked() {
+                    refresh = true;
+                }
+            });
+        });
+        ui.add_space(16.0);
+        let mut device = self.monitoring_device.clone();
+        let mut open_advanced = false;
+        settings_card(ui, "Monitoring", |ui| {
+            ui.label(
+                RichText::new(
+                    "Where channels you monitor (headphones button in the mixer) are played.",
+                )
+                .color(TEXT_DIM),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Monitoring device").color(TEXT_DIM));
+                egui::ComboBox::from_id_salt("settings_monitoring_device")
+                    .width(320.0)
+                    .selected_text(device.clone().unwrap_or_else(|| "Default".into()))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut device, None, "Default");
+                        for name in crate::core::audio::Monitor::outputs() {
+                            let label = name.clone();
+                            ui.selectable_value(&mut device, Some(name), label);
+                        }
+                    });
+            });
+            ui.add_space(8.0);
+            if ui.button("Advanced Audio Properties…").clicked() {
+                open_advanced = true;
+            }
+        });
+        if device != self.monitoring_device {
+            self.monitoring_device = device;
+            self.save_settings_quietly();
+        }
+        if open_advanced {
+            self.audio_props_open = true;
+        }
+        if refresh {
+            self.audio_devices = crate::core::audio::list_devices();
+            self.notify(format!("Found {} audio devices", self.audio_devices.len()));
+        }
+        if let Some(i) = remove {
+            if i < self.mixer.sources.len() {
+                let gone = self.mixer.sources.remove(i);
+                self.notify(format!("Removed \"{}\"", gone.name));
+                changed = true;
+            }
+        }
+        if let Some(device) = add {
+            let base = match &device {
+                AudioDevice::DefaultInput => "Mic/Aux".to_string(),
+                _ => "Desktop Audio".to_string(),
+            };
+            let name = unique_name(&base, self.mixer.sources.iter().map(|s| s.name.as_str()));
+            self.mixer.sources.push(AudioSource::new(name, device, 0.0));
+            changed = true;
+        }
+        if changed {
+            self.mixer_dirty = true;
+        }
+    }
 }
 
 fn plugin_report_ui(ui: &mut Ui, r: &crate::plugin_protocol::HostReport) {

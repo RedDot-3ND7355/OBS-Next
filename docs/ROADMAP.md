@@ -80,7 +80,8 @@ on real hardware · `[ ]` planned
       outputs that share an encoder)
 - [x] Zero-copy hardware H.264 (Media Foundation: NVENC / AMF / QuickSync),
       falling back to the CPU path
-- [x] Virtual camera (feeds OBS Studio's "OBS Virtual Camera" device)
+- [x] Virtual camera (feeds OBS Studio's "OBS Virtual Camera" device;
+      works in regular Discord)
 
 ### 7. Audio
 - [x] Mic and desktop-audio capture, meters, faders, mute
@@ -210,6 +211,50 @@ on real hardware · `[ ]` planned
       helper now starts Windows' real-time work queues (`RtwqStartup`) like
       OBS Studio's own `main`, so win-wasapi sources use them instead of
       falling back to their own capture thread
+- [x] Smoother display capture: zero-copy took at most one frame per
+      15 ms, so a 144 Hz screen gave ~48 uneven fps. Now (nearly) every
+      monitor frame is copied (5-slot ring) and the newest is used
+- [x] Keys stalling system-wide while OBS Next runs (held keys stop, then
+      resume): the plugin host's thread, where plugins live, now handles
+      window messages between commands like OBS Studio's UI thread, so a
+      keyboard hook a plugin installs there answers Windows right away
+- [x] Smoother window/game capture: the render loop phase-locks to plugin
+      frame arrivals (renders half a frame after libobs's frames, nudging
+      ≤0.5 ms per frame) so the two 60 Hz clocks stop beating
+- [x] Game capture: the helper enables SeDebugPrivilege and the GPU
+      priority privilege at startup like OBS Studio (`load_debug_privilege`;
+      only granted as administrator, logged either way). Works on CS2
+- [x] frame-timing.log (next to plugin-host.log): every 5 s, rendered fps,
+      late ticks, and per source how many captured frames it moved per
+      render (one bucket only = even pacing), longest render, and where our
+      ticks land after libobs's frames
+- [x] Display capture picks frames by screen time, not arrival: each
+      frame's SystemRelativeTime is kept with its slot and the compositor
+      uses the one shown 10 ms before the render was due, so a 240 Hz
+      screen moves exactly 4 screen frames per 60 fps frame regardless of
+      delivery jitter. frame-timing.log: "screen time moved per render"
+      (one value = even motion)
+- [x] Native window capture with the same timing: OBS window capture
+      sources (Windows 10 1903+ method, no enabled filters) are captured by
+      OBS Next itself from the source's own settings (window, cursor, client
+      area); the OBS source keeps its properties, audio and import. Falls
+      back to OBS's frames while the window isn't found (e.g. an elevated
+      app when OBS Next isn't admin). Cursor shows whenever it's over the
+      window (OBS hides it unless the window is in front)
+- [ ] Smooth window captures with OBS filters too: feed OBS Next's own
+      frames through the source's filter chain in the plugin host
+- [x] Recordings/streams with OBS encoders: renders now land a quarter
+      frame (not half) after libobs's frames, so the copy into the Program
+      feed finishes well before libobs's next tick reads it (stutter in
+      recordings that the preview didn't fully show)
+- [x] 240 Hz screens: display capture keeps every monitor frame (8-slot
+      ring), and libobs runs at the exact output rate (60000/1001 for 59.94,
+      was rounded up to 60). A 239.76 Hz screen needs 59.94 fps output to
+      avoid a skipped frame every ~17 s
+- [x] Window capture cursor: OBS's window capture only draws the cursor
+      while the captured app is the foreground window (same as OBS Studio)
+- [x] No yellow capture border on native display capture (Windows 11;
+      falls back to the border if Windows refuses)
 - [x] Interact with browser sources (and any source OBS marks interactive):
       source menu → "Interact"; mouse (move, clicks, double clicks, wheel)
       and keyboard (typing, paste, Backspace/arrows/Enter…, Ctrl
@@ -232,10 +277,13 @@ on real hardware · `[ ]` planned
 - [~] Hotkeys: switch scene, show/hide item, mute/unmute, push-to-talk/-mute,
       start/stop streaming & recording, Studio Mode, transition
 - [~] Import report: what came over and what didn't (and why)
-- [ ] Profile import: recording format, audio sample rate, stream delay,
-      reconnect settings (listed in the report until those features exist)
+- [ ] Profile import: recording format and split settings, reconnect
+      settings, replay buffer length (OBS Next has these now; the importer
+      doesn't bring them over yet), audio sample rate, stream delay
+      (listed in the report until then)
 - [~] Audio sync offsets come over with the mixer channels (delays only)
-- [ ] Balance, tracks per source (needs area E)
+- [~] Tracks per source (OBS `mixers` bit mask → the channel's tracks)
+- [x] Balance (`balance`, see E)
 - [~] Filters on scenes and groups come over with them
 
 ### C. Video and canvas
@@ -248,11 +296,54 @@ on real hardware · `[ ]` planned
 - [~] Blend modes per item (Normal, Additive, Subtract, Screen, Multiply,
       Lighten, Darken), imported from OBS, set in Edit Transform
 - [ ] Scale filtering per item
-- [ ] Second canvas for vertical video (9:16), streamed and recorded separately
+- [x] Vertical canvas (9:16), native: Settings → Video → "Vertical canvas"
+      (on, 1080×1920 / 720×1280 / 1440×2560). Vertical scenes (Scenes panel
+      "Add vertical scene" button, or a scene's menu → "Vertical canvas
+      (9:16)", which converts its layout) are laid out on the portrait
+      canvas and shown in the Vertical panel (menu → Panels → Vertical),
+      edited there like the main canvas (click it: the Sources panel follows
+      it; click the main canvas to come back). Clicking a vertical scene
+      puts it on the vertical canvas (Program never takes one; hotkeys,
+      automation and remote control are rerouted). Outputs: Settings →
+      Output → an output's Canvas → "Vertical (9:16)": streamed / recorded
+      with the main ones (Start Streaming / Recording), each its own FFmpeg
+      (the output's codec and bitrate; OBS encoders: the GPU's H.264),
+      recordings "OBS-Next Vertical <date>", audio: the output's first
+      track. Drawn every frame as an extra GPU canvas (shared with ISO),
+      read back only while a vertical output runs. [x] Replay buffer on the
+      vertical canvas: a Replay Buffer output's Canvas → "Vertical (9:16)"
+      (one replay buffer per canvas; "Save Replay" saves both, the vertical
+      one as "Vertical Replay <date>.mkv"; same segments-in-a-circle as the
+      main one). [x] Fitted items (no transform yet) inside groups and
+      nested scenes fit that group's / scene's own canvas (a vertical scene
+      nested in another is portrait), on screen and when editing.
+      Fixed after first tests: picking a
+      vertical scene switches the main preview to the vertical canvas
+      (edited there; "← Main canvas" or picking a main scene comes back;
+      the Vertical panel is a monitor, click it to edit), highlights the
+      scene and turns the canvas on; badge "9:16 ACTIVE" on the canvas,
+      "9:16 LIVE" only while a vertical output runs; its card shows the
+      vertical canvas
+      Scene changes on the vertical canvas use the main transition (Fade;
+      Move: matching sources glide; Cut: cut; OBS transitions — stinger,
+      swipe, slide, luma wipe, plugins — run as their own copy in the
+      plugin host at the vertical size, between two scene feeds of their
+      own; a fade if it isn't ready). Stingers fit the height: they run at
+      the main canvas's shape at the vertical height (e.g. 3414×1920) with
+      the scenes in the middle, and the vertical canvas shows the middle
+      1080 columns (the video keeps its proportions, sides cropped).
+      Selection lines stay inside the canvas (handles may sit just
+      outside); "← Main canvas" no longer pushes the control bar up.
+      Two canvases: transitions run within each (horizontal ↔ vertical is
+      a change of view, not of Program). While a vertical scene is edited
+      and nothing uses the main canvas (no stream, recording, replay,
+      virtual camera, ISO, projector or transition), the main scene
+      unloads like any scene left (unless "Keep in memory") and its card
+      stops updating; it comes back when you return to it.
 
 - [x] Real scene thumbnails: each scene card shows the last frame the scene
-      had on Program/Preview (redrawn at 384 px wide twice a second while
-      it's on screen); scenes not shown yet say so instead of placeholder art
+      had on Program/Preview (384 px wide; every 3 s while on screen, see
+      D); scenes not shown yet say so instead of placeholder art
 - [ ] Keep thumbnails between runs (save them as small images on exit)
 
 ### D. Recording and streaming
@@ -285,52 +376,246 @@ on real hardware · `[ ]` planned
       split / OBS-encoder files are found by name and time in the folder
 - [x] Remux tool: Settings → Output → "Remux to MP4…" picks recordings
       (MKV, FLV, TS, MOV) and makes MP4 copies next to them in the background
-- [ ] More formats and codecs: MKV/MP4/fragmented MP4, HEVC, AV1
-- [ ] Multiple audio tracks per output and per-source track routing
-- [ ] Auto-reconnect, bitrate adapting to the network, dropped-frame warnings
-- [ ] Stream keys stored in Windows Credential Manager instead of plain JSON
+- [x] Audio tracks 1–6, like OBS: each mixer channel's gear menu →
+      "TRACKS" picks the tracks it's mixed into (all six by default, like
+      OBS; imported from OBS's per-source `mixers`; obs-websocket
+      Get/SetInputAudioTracks). Settings → Output → an output's "Audio
+      tracks": recordings and replay buffers carry any (each its own audio
+      stream in the file), streams one. Built-in pipeline: the mixer makes
+      one mix per track; the session's tracks go to FFmpeg interleaved on
+      the one audio socket (2 channels per track) and are split there
+      (`asplit` + `pan`); shared encoders with different tracks per output
+      give each destination its own (`tee` `select`). OBS encoders: one
+      program audio feed per track in the plugin host, OBS Next track t on
+      libobs mix t, one audio encoder per track; tracks 1–5 only (mix 0
+      stays the transitions')
+- [x] Recording formats: MKV, MP4, fragmented MP4, MOV (Settings → Output
+      → Recording → Format; plain MP4/MOV warn that a crash loses the
+      file). Both pipelines (OBS encoders: `ffmpeg_muxer` by extension,
+      fragmented MP4 through its muxer settings). Pausing joins parts in
+      the same format; "MP4 copy" is offered for MKV only. Replay saves
+      stay MKV. Tried in FFmpeg here: MP4 / fMP4 / MOV with two AAC
+      tracks from raw H.264 + split audio; joining MPEG-TS parts into MP4
+      needs `aac_adtstoasc` (added)
+- [x] HEVC on the built-in GPU path: "Independent (NVENC/AMF/QSV HEVC)";
+      Media Foundation's hardware HEVC encoder (`MFVideoFormat_HEVC`,
+      Main profile), FFmpeg `-f hevc` + copy; falls back to FFmpeg's
+      hevc_nvenc / hevc_amf / hevc_qsv. Refused on Twitch (H.264 only).
+      HEVC to YouTube / custom RTMP needs an FFmpeg with Enhanced FLV
+      (6.1+). Imported OBS HEVC encoders map to these
+- [~] AV1 on the built-in encoders: "Independent (NVENC / AMF / QSV AV1)"
+      through FFmpeg's av1_nvenc / av1_amf / av1_qsv (frames read back from
+      the GPU; no Media Foundation path). Needs an RTX 40 / RX 7000 / Arc GPU;
+      refused for Twitch; RTMP to YouTube needs FFmpeg 6.1+ (enhanced FLV)
+- [x] Auto-reconnect for built-in streams: a stream whose FFmpeg ends while
+      live is restarted after 2, 4, 8… s (max 30 s, 10 tries), output shown
+      as Connecting; tries start over once it's been up 60 s. Failing within
+      5 s three times stops it (bad key / refused) unless it had already
+      been live a minute (then it's the network: keep trying). OBS-encoder
+      streams reconnect inside libobs (see the A section)
+- [x] Dropped-frame warning (built-in streams): over 2% of frames dropped in
+      10 s → a notice, at most once a minute
+- [x] Adaptive bitrate (per stream output: "Lower the bitrate while the
+      connection can't keep up"). OBS encoders: rtmp_output's `dyn_bitrate`.
+      Built-in GPU encoders (H.264/HEVC via Media Foundation): over 2% of
+      frames dropped in 2 s → bitrate −25% (floor 40%), 10 s calm → +10% up
+      to the set bitrate, changed live through CODECAPI_AVEncCommonMeanBitRate
+      (if the vendor's encoder takes it); messages say when it changes.
+      x264 / AV1 (FFmpeg encodes) can't change bitrate mid-stream
+- [x] Stream keys in Windows Credential Manager (Generic credentials,
+      "OBS-Next/stream-key/<id>"): saving a profile stores each key there,
+      reads it back, and only then leaves it out of the profile file (which
+      keeps the id); a key that can't be stored stays in the file. Opening a
+      profile fills the keys back in. A copied profile gets its own ids;
+      deleting a profile or clearing a key removes its stored key
 
 - [x] Controls panel lists only outputs that are on
 - [x] Scene thumbnails: a snapshot every 3 s of the Program / Preview scene
       (was every 0.5 s, and the cards showed the live canvas), one more as a
       scene leaves the screen, and the new scene's first one 0.5 s after
 
+- [ ] Stream delay (OBS's Advanced → Stream Delay)
+
 ### E. Audio
-- [~] Mixer with many channels: strips keep a minimum width (96 px) and
+- [x] Mixer with many channels: strips keep a minimum width (96 px) and
       the mixer scrolls sideways instead of squeezing them
-- [~] Sync offset per mixer channel (0–2000 ms, in "Filters & sync offset…"):
+- [x] Sync offset per mixer channel (0–2000 ms, in "Filters & sync offset…"):
       delays the channel so it lines up with slower video, e.g. a webcam
       coming through the plugin host
-- [ ] Balance, mono downmix, per-channel tracks
-- [ ] Less webcam latency: libobs's async-video buffering ("Use buffering"
-      on Video Capture Devices) plus one frame in the helper's ring
-- [ ] Advanced audio properties window
-- [ ] Choice of monitoring device; "monitor only (mute output)" mode
+- [x] Mono downmix; [x] balance — per channel (gear menu → Mono; balance in
+      Advanced Audio Properties): applied in the encoder mix and in
+      monitoring (`ChannelFeed::shape`; OBS's "Linear" balance, center keeps
+      both sides full). Saved with the collection, imported from OBS
+      (`balance`, flag `OBS_SOURCE_FLAG_FORCE_MONO`)
+- [x] Per-channel tracks (see D)
+- [x] Less webcam latency: the plugin host now announces each frame in
+      the same libobs tick once its GPU copy is done (waits up to 2.5 ms,
+      else next tick as before): one frame (~17 ms) less for webcams and
+      every other OBS source. Turning off "Use buffering" in a Video Capture
+      Device's properties removes libobs's own buffering too (OBS's option)
+- [x] Advanced Audio Properties window (mixer header's sliders button, or a
+      channel's gear menu): every channel's volume (dB), mono, balance, sync
+      offset, monitoring mode and tracks in one table. obs-websocket:
+      Get/SetInputAudioBalance, …SyncOffset, …MonitorType
+- [x] Monitoring (monitor-only confirmed); [x] device choice (Advanced Audio Properties → "Monitoring device",
+      saved in settings.json; falls back to the default if it's gone) and
+      "Monitor Only (mute output)" (heard, left out of streams/recordings;
+      imported from OBS's monitoring_type 1)
+- [x] Mixer strips: a headphones button next to mute toggles monitoring
+      (accent = monitor and output, amber = monitor only); not on desktop
+      audio (it would echo)
+- [x] Settings → Audio: format (48 kHz stereo), mixer channels and their
+      devices (add / change / remove), monitoring device, a shortcut to
+      Advanced Audio Properties
+- [x] Settings → Stream: stream destinations' on/off, server and key (the
+      Output page's draft, same Save) and reconnecting: on/off, tries, first
+      wait, saved in settings.json; OBS encoders get them through
+      `obs_output_set_reconnect_settings`
 
 ### F. Everyday usability
 - [x] Hidden plugin audio sources (app audio capture, media…) are silent and
       leave the mixer while hidden, like OBS (their volume, filters and sync
       offset are kept); also when their scene isn't on screen
-- [~] Groups expand in the Sources panel (arrow on the group row): their
+- [x] Groups expand in the Sources panel (arrow on the group row): their
       sources listed under it with show/hide, lock, Properties & filters,
-      move up/down and remove. Selecting them on the canvas isn't
-      possible yet
-- [ ] Undo/redo for scene and source edits
-- [ ] Copy/paste of sources, transforms and filters; duplicate scenes
-- [ ] Projectors: fullscreen or windowed Preview, Program, a single source,
-      Multiview
-- [ ] Stats panel: render time, encoder load, dropped frames, CPU/GPU
-- [ ] Quick transitions and a T-bar in Studio Mode
-- [ ] Screenshots (of the canvas and of single sources; also over remote control)
-- [ ] Setup wizard on first run (pick the GPU encoder, bitrate test)
-- [ ] Translations; keyboard navigation and screen reader labels
+      move up/down and remove. Click one (or double-click it on the
+      canvas) to select it: move, resize by the corners (Shift: free
+      aspect), arrow-key nudge and snapping to the group's edges, all in
+      the group's own space; click elsewhere to go back to the scene
+- [x] Canvas editing: rotated items resize by their corners too (in their
+      own frame, opposite corner stays put); handles just outside the
+      canvas edge can be grabbed (items sticking out of the narrow vertical
+      canvas); a duplicated scene starts its own native sources (they had
+      no size, so couldn't be picked or resized)
+- [x] Undo/redo for scene and source edits: Ctrl+Z / Ctrl+Y (or
+      Ctrl+Shift+Z), menu → Edit. Snapshots of the scenes and groups (not
+      the mixer, not which scene is live) are taken once an edit settles
+      (mouse up, not typing; checked every 0.3 s), 60 deep, per collection.
+      Undoing restores in place: sources that still match (scene, name,
+      kind, type) keep running, with settings and filters put back; the
+      rest are stopped or created. Program / Preview stay where they are
+- [x] Copy/paste: Ctrl+C / Ctrl+V on the selected source (pasted above the
+      selected one in the scene being edited, as a new copy each time;
+      works across scenes), Delete removes it. Source menu (row and canvas
+      right-click): Copy / Paste, Copy / Paste transform, Copy / Paste
+      filters (added after the target's own). [x] Duplicate scenes (was
+      already there)
+- [x] Projectors: Program, Preview and Multiview windows (menu → View, or
+      the canvas "Preview" chip). Double-click or F11: fullscreen on the
+      display the window is on; Esc leaves fullscreen, then closes; right-
+      click menu. Multiview: Preview + Program live on top, the first 8
+      scenes below (live when on screen, else their latest snapshot); click
+      = Preview in Studio Mode (Program otherwise), double-click = Program.
+      [ ] Single-source projectors
+- [~] Stats panel (dockable, menu → Panels → Stats): canvas, rendering fps,
+      render time avg / max against the frame budget, late frames, OBS
+      Next's CPU and memory, and per output (stream, recording, replay)
+      time and dropped frames (built-in encoders; OBS encoders count in
+      libobs). Shown as tiles that flow into as many columns as fit and
+      wrap their text (a narrow panel squeezed the grid and hid values)
+- [x] Quick transitions and a T-bar in Studio Mode: "Cut" and "Fade"
+      (300 ms) buttons above the transition button (which now shows the
+      chosen transition's name), and a T-bar below it: pull down to blend
+      Preview in by hand (it goes live as you pull, like OBS), let go past
+      the middle to keep it, before the middle to go back
+- [x] Screenshots of Program as PNG (menu → View → Screenshot of Program,
+      a "Screenshot of Program" hotkey, imported OBS `OBSBasic.Screenshot`,
+      obs-websocket SaveSourceScreenshot for the Program scene): saved as
+      "Screenshot <date>.png" in the recording folder. [ ] Single sources
+- [x] Setup wizard on first run (no settings.json yet; menu → Setup
+      wizard… any time): import from OBS Studio, or streaming/recording,
+      video size and fps, service, server and key; the encoder follows the
+      GPU (NVENC / AMF / QSV, else x264) and the stream bitrate the size,
+      fps and service. [ ] Bandwidth test
+- [~] Keyboard navigation and screen reader labels: icon buttons and menu
+      items carry their labels for screen readers; while moving with Tab a
+      ring follows whatever has focus (every widget, built-in or custom;
+      some had none), a mouse press hides it; Help lists the shortcuts. [ ] Translations
+
+- [ ] Export / back up settings, profiles and collections in one file
 
 ### G. Native features (OBS Studio needs plugins for these)
-- [ ] Per-source recording (ISO): record any source or scene on its own
-- [ ] Source animations / Move-style transitions between scenes
-- [ ] Simple automation rules (if this window is focused / it's 9 pm / a
-      donation arrives → switch scene, toggle source, …)
-- [ ] Chat and activity docks for Twitch, YouTube and Kick
+- [x] ISO recordings: a scene's right-click menu → "Record separately
+      (ISO)" (scene card shows an ISO badge). While recording, each such
+      scene is also drawn into its own canvas (whatever is on Program),
+      converted to NV12 on the GPU, read back and piped to its own FFmpeg:
+      "<scene> ISO <date>.mkv" in the recording folder, video only (the main
+      recording has the audio; they start together), the recording output's
+      encoder and bitrate (OBS / AV1 encoders: the GPU's H.264 through
+      FFmpeg). Also switched on / off mid-recording. Stats panel: one tile
+      per ISO. A single source: put it in a scene of its own. [x] Audio:
+      the recording's first track from the mixer (AAC 160k, loopback TCP
+      like the main recordings). [ ] Following pause
+- [x] Move transition (Settings → Video → Transition → Move): sources with
+      the same name in both scenes glide to their new place, size, rotation
+      and crop (eased); the others fade out / in. Works with the T-bar.
+      Only items placed straight on the scene move (not inside groups)
+- [x] Automation (Settings → Automation): rules "when → then (otherwise)".
+      When: a window is in front (title or program name contains…), a
+      scene is live, while streaming, while recording, a time of day, every
+      N minutes. Then / otherwise: switch scene (Program, also in Studio
+      Mode), show / hide a source, start / stop / pause streaming,
+      recording, replay buffer, save replay, mute / unmute, screenshot,
+      Studio Mode. Checked 4× a second, fire on the change (not at
+      startup), saved in settings.json. [x] "A chat message contains…"
+      (Twitch / Kick, from the Chat panel's channels; fires per message,
+      e.g. !brb → switch scene). Window rules ignore OBS Next's own
+      window (clicking around in it doesn't count as "the game left the
+      front"). [ ] Donation / chat triggers
+- [x] Chat panel (dockable, menu → Panels → Chat; Settings → Chat):
+      Twitch (anonymous IRC over WebSocket, no account) and Kick (its
+      public Pusher channel; chatroom id looked up from kick.com, or typed
+      in if kick.com refuses), read-only, reconnecting by itself. Badges
+      (host, mod, VIP, sub), subs / raids / gifts highlighted, /me, Kick
+      emotes shown by name. Look, with a live preview and "back to the
+      default" (clean and dark): font (regular / monospace) and size,
+      background, text, names (viewers' colours, too-dark ones lightened,
+      or one colour; bold), badges / platform / time on or off, message
+      cards and their colour, highlight colour, spacing, how many kept.
+      New dependencies: tungstenite, native-tls (SChannel on Windows).
+      [x] Twitch sign-in (Settings → Chat → Twitch account; "Read-only"
+      or "Use my account"): device-code sign-in on twitch.tv/activate (no
+      password through OBS Next; needs a Twitch app's Client ID, public
+      client, from dev.twitch.tv/console), tokens in Credential Manager,
+      refreshed when they expire. Then the panel has a typing box (Send,
+      Announce, Reply from a message's menu) and, as streamer / moderator:
+      delete message, time out (1 min, 10 min, 1 h, 1 day), ban, unban,
+      slow / followers / subs / emote-only toggles (shown live from Twitch's
+      room state), clear chat (double-click). Deleted and timed-out
+      messages show struck through. Helix API through a small built-in
+      HTTPS client. Links open in the default browser (ShellExecute; was
+      `explorer <url>`, which opened Documents). Channel names apply once
+      typing pauses (~1 s): chat used to reconnect and look the channel up
+      on every key, so a lookup for a half-typed name ("no Twitch user")
+      could land last; stale lookups are now dropped. [~] Emote images:
+      Twitch (from the message's emote tags, static PNG from Twitch's CDN)
+      and Kick ("[emote:id:name]", PNG / GIF / WebP first frame), fetched
+      once each in the background (4 at a time, ≤2 MB, scaled to ≤112 px),
+      drawn inline at 1.6× the text size; their name shows until loaded or
+      if it fails; Settings → Chat → Show → "Emotes". BTTV / 7TV / FFZ not
+      yet. [~] YouTube chat (Settings → Chat → YouTube: @handle, channel
+      link / id or video link), read like youtube.com does (no key,
+      read-only, unofficial): the channel's /live page → video → its chat
+      page (starts on "Live chat", not "Top chat") → YouTube's own
+      get_live_chat every 1–10 s as it asks. Messages with YouTube emoji as
+      images, MOD / HOST / MEMBER badges, Super Chats / Stickers,
+      memberships and gifted memberships highlighted, deleted messages
+      struck through. Not live: checks again (2 → 30 s); stream ends: finds
+      the next. [~] Kick sign-in (Settings → Chat → Kick account: your
+      Kick app's Client ID + Secret, redirect http://localhost:47423/callback;
+      OAuth 2.1 + PKCE in the browser, answer caught on that port; tokens
+      and secret in Credential Manager, refreshed when expired): send and
+      reply in Kick chat (Twitch / Kick picker by the typing box when signed
+      in to both), right-click a Kick message: delete, time out (minutes,
+      1–10080), ban, unban. Help → "Kick chat" guide. [ ]
+      user cards (account age, follow date, past messages); pinned
+      messages, polls, predictions
+      Spacing: gaps between badges and before the name, small text
+      centred on the line, room for Send + Announce.
+- [~] Help → "Twitch chat: sign in to type and moderate": the steps to
+      register a Twitch app (public client, redirect http://localhost) and
+      sign in, with buttons to the developer console and Settings → Chat
+      (which links back to it), plus what common errors mean
 
 ### H. Performance (beat OBS)
 - [~] No stutter with floating panels / in Settings: windows are presented
@@ -344,6 +629,12 @@ on real hardware · `[ ]` planned
       did without vsync: stutter, GPU time taken from the compositor) and
       the preview keeps an even pace (fast mouse moves can still make the
       preview judder a little: no vsync)
+- [x] Keep in memory: a scene's menu → "Keep in memory", a plugin
+      source's menu → "Keep loaded off screen", or Settings → Advanced →
+      "Keep every scene loaded": their sources keep rendering (not heard)
+      while off screen, so switching is instant and videos / browser
+      animations don't restart. Off by default (like OBS: off-screen
+      sources pause)
 - [ ] Scenes autosave: the collection is serialized every 2 s to check for
       changes (cheap now; switch to change tracking if collections grow)
 - [ ] Frame-time and GPU-time measurement in the stats panel
@@ -365,12 +656,12 @@ on real hardware · `[ ]` planned
 ## Known issues
 - Dragging a tab from one floating window into another only works some of
   the time (works reliably into the main window).
-- The virtual camera's shared-memory format was written to match OBS's
-  source but hasn't been tried with Zoom/Discord yet.
+- Virtual camera in the "Discord Phoenix" client: viewers see horizontal
+  streaks and green bands. Regular Discord is fine, so it's that client.
 - Plugins that build Qt docks or windows (they need OBS Studio's main
   window) aren't supported, by design.
 - A source used in several scenes is shared; editing its settings from one
   scene item applies to all of them right away, but the other items' saved
   copies only catch up after they're edited too.
-- Remote-control screenshots aren't available yet (needs an image-encoding
-  crate).
+- Remote-control screenshots (SaveSourceScreenshot) cover the Program
+  scene only; GetSourceScreenshot (base64 image in the reply) isn't there.

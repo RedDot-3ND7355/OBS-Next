@@ -52,6 +52,7 @@ pub enum Icon {
     WinMinimize,
     WinMaximize,
     WinRestore,
+    Headphones,
 }
 
 struct Pen<'a> {
@@ -372,6 +373,11 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::WinMinimize => pen.line(&[(3.0, 8.5), (13.0, 8.5)]),
         Icon::WinMaximize => pen.rrect(3.0, 3.0, 13.0, 13.0, 1.0),
+        Icon::Headphones => {
+            pen.arc(8.0, 9.0, 5.5, PI, 2.0 * PI);
+            pen.fill_rrect(1.8, 8.5, 5.0, 14.0, 1.2);
+            pen.fill_rrect(11.0, 8.5, 14.2, 14.0, 1.2);
+        }
         Icon::WinRestore => {
             pen.rrect(3.0, 5.5, 10.5, 13.0, 1.0);
             pen.line(&[

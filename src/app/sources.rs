@@ -68,10 +68,23 @@ enum SourceAction {
     ToggleExpand(usize),
     /// Click and type into the source on the canvas (browser…).
     Interact(usize),
+    Copy(usize),
+    Paste,
+    CopyTransform(usize),
+    PasteTransform(usize),
+    CopyFilters(usize),
+    PasteFilters(usize),
+    /// Keep it loaded off screen on / off.
+    ToggleKeep(usize),
 }
 
 /// Something done to a source inside a group (by its index in the group).
 enum GroupAction {
+    /// Select it for editing on the canvas (the group's row index).
+    Select {
+        parent: usize,
+        k: usize,
+    },
     ToggleVisible(usize),
     ToggleLock(usize),
     Properties(usize),
@@ -292,7 +305,7 @@ impl ObsNextApp {
                         _ => None,
                     };
                     if let Some(g) = group {
-                        self.group_rows(ui, &g, &mut group_action);
+                        self.group_rows(ui, j, &g, &mut group_action);
                     }
                     ui.add_space(4.0);
                 }
@@ -366,6 +379,12 @@ impl ObsNextApp {
         j: usize,
         action: &mut Option<SourceAction>,
     ) {
+        let keep = self.compositor.scenes[scene_idx].items[j].keep_loaded;
+        let clip = (
+            self.clip.has_source(),
+            self.clip.has_transform(),
+            self.clip.has_filters(),
+        );
         let item = &self.compositor.scenes[scene_idx].items[j];
         let name = item.source.name.clone();
         let kind_label = match &item.source.kind {
@@ -559,11 +578,33 @@ impl ObsNextApp {
 
         let menu_id = ui.make_persistent_id(("src_more_popup", scene_idx, j));
         widgets::popup_menu(ui, &more, menu_id, PopupCloseBehavior::CloseOnClick, |ui| {
-            row_menu(ui, j, visible, locked, is_plugin, interactive, last, action);
+            row_menu(
+                ui,
+                j,
+                visible,
+                locked,
+                is_plugin,
+                interactive,
+                last,
+                clip,
+                keep,
+                action,
+            );
         });
         // Right-click the row: same menu.
         resp.context_menu(|ui| {
-            if row_menu(ui, j, visible, locked, is_plugin, interactive, last, action) {
+            if row_menu(
+                ui,
+                j,
+                visible,
+                locked,
+                is_plugin,
+                interactive,
+                last,
+                clip,
+                keep,
+                action,
+            ) {
                 ui.close_menu();
             }
         });
@@ -576,7 +617,13 @@ impl ObsNextApp {
     }
 
     /// The sources of an expanded group, indented under its row.
-    fn group_rows(&mut self, ui: &mut Ui, group: &str, action: &mut Option<(String, GroupAction)>) {
+    fn group_rows(
+        &mut self,
+        ui: &mut Ui,
+        parent: usize,
+        group: &str,
+        action: &mut Option<(String, GroupAction)>,
+    ) {
         let Some(g) = self.compositor.groups.iter().find(|g| g.name == group) else {
             return;
         };
@@ -616,6 +663,11 @@ impl ObsNextApp {
                 None => resp,
             };
             let hovered = ui.rect_contains_pointer(rect);
+            let selected = self.selected_source == Some(parent)
+                && self
+                    .selected_child
+                    .as_ref()
+                    .is_some_and(|(g, c)| g == group && *c == k);
             if ui.is_rect_visible(outer) {
                 let p = ui.painter();
                 // Tree line from the group row.
@@ -626,12 +678,22 @@ impl ObsNextApp {
                     Stroke::new(1.0, BORDER),
                 );
                 p.hline(x..=rect.left(), rect.center().y, Stroke::new(1.0, BORDER));
-                let bg = if hovered {
+                let bg = if selected {
+                    SURFACE_HI
+                } else if hovered {
                     widgets::mix(PANEL, SURFACE_HI, 0.6)
                 } else {
                     PANEL
                 };
                 p.rect_filled(rect, 8.0, bg);
+                if selected {
+                    p.rect_stroke(
+                        rect,
+                        8.0,
+                        Stroke::new(1.0, ACCENT.linear_multiply(0.5)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 let badge = Rect::from_center_size(
                     pos2(rect.left() + 48.0, rect.center().y),
                     vec2(24.0, 24.0),
@@ -747,6 +809,8 @@ impl ObsNextApp {
             });
             if resp.double_clicked() {
                 picked = Some(GroupAction::Properties(k));
+            } else if resp.clicked() && picked.is_none() {
+                picked = Some(GroupAction::Select { parent, k });
             }
             if let Some(a) = picked {
                 *action = Some((group.to_string(), a));
@@ -755,6 +819,19 @@ impl ObsNextApp {
     }
 
     fn apply_group_action(&mut self, group: &str, action: GroupAction) {
+        match action {
+            GroupAction::Select { parent, k } => {
+                self.selected_source = Some(parent);
+                self.selected_child = Some((group.to_string(), k));
+                return;
+            }
+            // The order changes: nothing inside the group stays selected.
+            GroupAction::MoveUp(_) | GroupAction::MoveDown(_) | GroupAction::Remove(_) => {
+                self.selected_child = None;
+                self.child_drag = None;
+            }
+            _ => {}
+        }
         let Some(g) = self.compositor.groups.iter_mut().find(|g| g.name == group) else {
             return;
         };
@@ -799,18 +876,49 @@ impl ObsNextApp {
     }
 
     fn apply_source_action(&mut self, scene_idx: usize, action: SourceAction) {
+        // Clipboard actions work on the selected source.
+        match action {
+            SourceAction::Copy(j) => {
+                self.selected_source = Some(j);
+                return self.copy_source();
+            }
+            SourceAction::Paste => return self.paste_source(),
+            SourceAction::CopyTransform(j) => {
+                self.selected_source = Some(j);
+                return self.copy_transform();
+            }
+            SourceAction::PasteTransform(j) => {
+                self.selected_source = Some(j);
+                return self.paste_transform();
+            }
+            SourceAction::CopyFilters(j) => {
+                self.selected_source = Some(j);
+                return self.copy_filters();
+            }
+            SourceAction::PasteFilters(j) => {
+                self.selected_source = Some(j);
+                return self.paste_filters();
+            }
+            _ => {}
+        }
         let Some(scene) = self.compositor.scenes.get_mut(scene_idx) else {
             return;
         };
         let len = scene.items.len();
         let mut message = None;
         match action {
-            SourceAction::Select(j) => self.selected_source = Some(j),
+            SourceAction::Select(j) => {
+                self.selected_source = Some(j);
+                self.selected_child = None;
+            }
             SourceAction::ToggleVisible(j) if j < len => {
                 scene.items[j].visible = !scene.items[j].visible
             }
             SourceAction::ToggleLock(j) if j < len => {
                 scene.items[j].locked = !scene.items[j].locked
+            }
+            SourceAction::ToggleKeep(j) if j < len => {
+                scene.items[j].keep_loaded = !scene.items[j].keep_loaded
             }
             SourceAction::Delete(j) if j < len => {
                 if scene.items[j].locked {
@@ -837,6 +945,7 @@ impl ObsNextApp {
                         locked: false,
                         transform,
                         blend,
+                        keep_loaded: false,
                     },
                 );
                 self.selected_source = Some(j + 1);
@@ -935,6 +1044,8 @@ fn row_menu(
     is_plugin: bool,
     interactive: bool,
     last: usize,
+    clip: (bool, bool, bool),
+    keep: bool,
     action: &mut Option<SourceAction>,
 ) -> bool {
     let before = action.is_some();
@@ -960,12 +1071,48 @@ fn row_menu(
     {
         *action = Some(SourceAction::Properties(j));
     }
+    if is_plugin
+        && widgets::menu_check(ui, keep, "Keep loaded off screen")
+            .on_hover_text(
+                "Keeps running while hidden or off screen: instant to show, videos don't restart",
+            )
+            .clicked()
+    {
+        *action = Some(SourceAction::ToggleKeep(j));
+    }
     if interactive && widgets::menu_item(ui, Some(Icon::Globe), "Interact").clicked() {
         *action = Some(SourceAction::Interact(j));
     }
     if widgets::menu_item(ui, Some(Icon::Duplicate), "Duplicate").clicked() {
         *action = Some(SourceAction::Duplicate(j));
     }
+    widgets::menu_separator(ui);
+    let (has_source, has_transform, has_filters) = clip;
+    if widgets::menu_item(ui, Some(Icon::Duplicate), "Copy  (Ctrl+C)").clicked() {
+        *action = Some(SourceAction::Copy(j));
+    }
+    if has_source && widgets::menu_item(ui, Some(Icon::Duplicate), "Paste  (Ctrl+V)").clicked() {
+        *action = Some(SourceAction::Paste);
+    }
+    if widgets::menu_item(ui, Some(Icon::Layout), "Copy transform").clicked() {
+        *action = Some(SourceAction::CopyTransform(j));
+    }
+    if has_transform
+        && !locked
+        && widgets::menu_item(ui, Some(Icon::Layout), "Paste transform").clicked()
+    {
+        *action = Some(SourceAction::PasteTransform(j));
+    }
+    if is_plugin && widgets::menu_item(ui, Some(Icon::Sliders), "Copy filters").clicked() {
+        *action = Some(SourceAction::CopyFilters(j));
+    }
+    if is_plugin
+        && has_filters
+        && widgets::menu_item(ui, Some(Icon::Sliders), "Paste filters").clicked()
+    {
+        *action = Some(SourceAction::PasteFilters(j));
+    }
+    widgets::menu_separator(ui);
     if j > 0 && widgets::menu_item(ui, Some(Icon::ArrowUp), "Move up").clicked() {
         *action = Some(SourceAction::MoveUp(j));
     }

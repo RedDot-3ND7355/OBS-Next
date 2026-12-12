@@ -2,12 +2,16 @@ pub mod audio;
 pub mod audio_bus;
 pub mod audio_devices;
 pub mod capture;
+pub mod chat;
 pub mod composite;
 pub mod encode;
 pub mod engine;
 pub mod ffmpeg;
 pub mod gpu;
 pub mod hotkeys;
+pub mod http;
+pub mod iso;
+pub mod kick;
 #[cfg(windows)]
 pub mod mf_encoder;
 #[cfg(not(windows))]
@@ -18,10 +22,13 @@ pub mod obs_config;
 pub mod output;
 pub mod plugin_host;
 pub mod plugin_runtime;
+pub mod secrets;
 pub mod transform;
+pub mod twitch;
 pub mod video;
 pub mod virtualcam;
 pub mod websocket;
+pub mod youtube;
 
 pub use audio::AudioMixer;
 pub use capture::CaptureSource;

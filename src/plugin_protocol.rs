@@ -161,6 +161,13 @@ pub enum HostCmd {
         /// can't end this one.
         #[serde(default)]
         run: u64,
+        /// Its own two scenes instead of the canvas-sized pair: "scene feed"
+        /// sources (`CreateFeed`), outgoing then incoming (vertical canvas).
+        #[serde(default)]
+        feeds: Option<[u64; 2]>,
+        /// Its size for this run (default: the canvas).
+        #[serde(default)]
+        size: Option<[u32; 2]>,
     },
     /// A "scene feed" source: OBS Next copies an image (a scene or group
     /// with filters) into its texture (see `FeedTexture`); filters added
@@ -180,9 +187,14 @@ pub enum HostCmd {
         id: u64,
         name: String,
         /// OBS Next's own audio mix for outputs run in the plugin host
-        /// (`OutputStart`): mixed into libobs's track 2, not sent back.
+        /// (`OutputStart`): mixed into a libobs track, not sent back.
         #[serde(default)]
         program: bool,
+        /// With `program`: which of OBS Next's tracks (1–5) this feed
+        /// carries; it goes to libobs mix `track` (mix 0 is the
+        /// transitions'). 0: track 1.
+        #[serde(default)]
+        track: u8,
     },
     /// Mouse / keyboard input for an interactive source (OBS's "Interact").
     Interact {
@@ -224,7 +236,15 @@ pub struct OutputSpec {
     pub video_settings: serde_json::Value,
     pub audio_encoder: String,
     pub audio_settings: serde_json::Value,
+    /// OBS Next audio tracks to carry (1–5, in order), one audio encoder
+    /// each; their program audio feeds must exist. Empty: track 1.
+    #[serde(default)]
+    pub audio_tracks: Vec<u8>,
     pub target: OutputTarget,
+    /// Streams: (tries, seconds between) for libobs's reconnecting; (0, _)
+    /// turns it off. None: libobs's defaults.
+    #[serde(default)]
+    pub reconnect: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,6 +252,10 @@ pub enum OutputTarget {
     Rtmp {
         server: String,
         key: String,
+        /// libobs's dynamic bitrate (lower it while the connection is
+        /// congested).
+        #[serde(default)]
+        dyn_bitrate: bool,
     },
     Srt {
         url: String,
@@ -252,6 +276,9 @@ pub enum OutputTarget {
         split_mb: u32,
         #[serde(default)]
         directory: String,
+        /// FFmpeg muxer options (e.g. `movflags=…` for fragmented MP4).
+        #[serde(default)]
+        muxer_settings: String,
     },
     /// Replay buffer: keeps `seconds` in memory; saves go to `directory`.
     Replay {

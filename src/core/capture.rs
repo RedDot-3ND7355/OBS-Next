@@ -110,6 +110,14 @@ pub struct CapturedFrame {
     pub slot: usize,
     /// Bumped on every new frame so readers can skip work when nothing changed.
     pub seq: u64,
+    /// Native display capture: recent slots and when the screen showed them
+    /// (oldest first). The compositor picks by time, not arrival, so a
+    /// 240 Hz screen sampled at 60 fps moves exactly 4 screen frames each
+    /// time. Empty: just use `slot`.
+    pub times: Vec<(usize, std::time::Instant)>,
+    /// OBS Next's own window capture is feeding this frame: the plugin
+    /// host's frames for the same source are ignored meanwhile.
+    pub native: bool,
 }
 
 /// Where an imported source came from in OBS Studio: its type id and full
@@ -386,6 +394,7 @@ impl CaptureSource {
                     filters,
                 ));
                 self.active = true;
+                self.sync_native_window();
                 Ok(())
             }
             _ => {
@@ -414,6 +423,65 @@ impl CaptureSource {
         if self.active && self.is_plugin() {
             super::plugin_runtime::update(self.id, settings);
         }
+        // The window (or cursor / client area) may have changed.
+        self.stop_native_window();
+        self.sync_native_window();
+    }
+
+    /// OBS window capture sources (Windows Graphics Capture method, no
+    /// enabled filters) are captured by OBS Next itself, timed like display
+    /// capture; the OBS source keeps its settings, properties and audio.
+    fn wants_native_window(&self) -> bool {
+        let CaptureKind::Obs { type_id } = &self.kind else {
+            return false;
+        };
+        let Some(o) = &self.obs_origin else {
+            return type_id == "window_capture";
+        };
+        type_id == "window_capture"
+            && o.settings.get("method").and_then(|m| m.as_i64()) != Some(1)
+            && o.settings
+                .get("window")
+                .and_then(|w| w.as_str())
+                .is_some_and(|w| !w.is_empty())
+            && !o.filters.iter().any(|f| f.enabled)
+    }
+
+    /// Start or stop OBS Next's own window capture to match `wants_native_window`.
+    fn sync_native_window(&mut self) {
+        let want = self.active && cfg!(windows) && self.wants_native_window();
+        if !want {
+            self.stop_native_window();
+            return;
+        }
+        if self.stop_flag.is_some() {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let (Some(pixels), Some(o)) = (self.latest_pixels.clone(), &self.obs_origin) else {
+                return;
+            };
+            let settings = o.settings.clone();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            self.stop_flag = Some(stop.clone());
+            thread::spawn(move || run_native_window(settings, pixels, stop));
+        }
+    }
+
+    fn stop_native_window(&mut self) {
+        if !self.is_plugin() {
+            return;
+        }
+        if let Some(flag) = self.stop_flag.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(p) = &self.latest_pixels {
+                if let Ok(mut f) = p.lock() {
+                    f.native = false;
+                    f.times.clear();
+                }
+            }
+        }
     }
 
     pub fn add_filter(&mut self, filter: ObsFilter) {
@@ -431,6 +499,7 @@ impl CaptureSource {
         if let Some(o) = &mut self.obs_origin {
             o.filters.push(filter);
         }
+        self.sync_native_window();
     }
 
     pub fn remove_filter(&mut self, filter: u64) {
@@ -440,6 +509,7 @@ impl CaptureSource {
         if self.active && self.is_plugin() {
             super::plugin_runtime::remove_filter(self.id, filter);
         }
+        self.sync_native_window();
     }
 
     pub fn set_filter_enabled(&mut self, filter: u64, enabled: bool) {
@@ -449,6 +519,7 @@ impl CaptureSource {
         if self.active && self.is_plugin() {
             super::plugin_runtime::set_filter_enabled(self.id, filter, enabled);
         }
+        self.sync_native_window();
     }
 
     pub fn set_filter_settings(&mut self, filter: u64, settings: serde_json::Value) {
@@ -596,9 +667,31 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// What a Windows.Graphics.Capture session captures.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum WgcTarget {
+    Monitor(u32),
+    /// A window (HWND); `client_area` crops off its title bar and borders.
+    Window {
+        hwnd: isize,
+        client_area: bool,
+    },
+}
+
 #[cfg(windows)]
 fn run_display_capture(
     index: u32,
+    hide_cursor: bool,
+    pixels: Arc<Mutex<CapturedFrame>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
+    run_wgc_capture(WgcTarget::Monitor(index), hide_cursor, pixels, stop)
+}
+
+#[cfg(windows)]
+fn run_wgc_capture(
+    target: WgcTarget,
     hide_cursor: bool,
     pixels: Arc<Mutex<CapturedFrame>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
@@ -611,7 +704,9 @@ fn run_display_capture(
         settings::{
             ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
             MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+            TryIntoCaptureItemWithType,
         },
+        window::Window,
     };
 
     use win61::core::{Interface, PCWSTR};
@@ -626,9 +721,42 @@ fn run_display_capture(
 
     /// CPU fallback: ~30 fps (each copy is a full frame through RAM).
     const MIN_COPY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
-    /// Zero-copy: a GPU-to-GPU copy is cheap, so allow up to ~60 fps.
-    const MIN_GPU_INTERVAL: std::time::Duration = std::time::Duration::from_millis(15);
-    const SLOTS: usize = 3;
+    /// Zero-copy: a GPU-to-GPU copy is cheap, so take every frame the
+    /// monitor delivers (up to 5× the output rate: 300 Hz at 60 fps).
+    /// Skipping some on a 240 Hz screen made the frame steps uneven.
+    fn min_gpu_interval() -> std::time::Duration {
+        std::time::Duration::from_secs_f64(0.15 / crate::core::video::fps().max(1.0))
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn QueryPerformanceCounter(count: *mut i64) -> i32;
+        fn QueryPerformanceFrequency(freq: *mut i64) -> i32;
+    }
+
+    /// When the screen showed this frame, as an `Instant` (its
+    /// SystemRelativeTime is QPC time in 100 ns units). Falls back to now.
+    fn content_time(frame: &Frame) -> std::time::Instant {
+        let now = std::time::Instant::now();
+        let (mut qpc, mut freq) = (0i64, 0i64);
+        let ok = unsafe {
+            QueryPerformanceCounter(&mut qpc) != 0 && QueryPerformanceFrequency(&mut freq) != 0
+        };
+        if !ok || freq <= 0 {
+            return now;
+        }
+        let now_100ns = (qpc as i128 * 10_000_000 / freq as i128) as i64;
+        let age = now_100ns - frame.timestamp().Duration;
+        // Negative or over a second: don't trust it.
+        if !(0..10_000_000).contains(&age) {
+            return now;
+        }
+        now.checked_sub(std::time::Duration::from_nanos(age as u64 * 100))
+            .unwrap_or(now)
+    }
+    /// Enough slots that a fast monitor never overwrites one the compositor
+    /// may still be reading (8 × 4.2 ms at 240 Hz).
+    const SLOTS: usize = 8;
     /// DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE
     const SHARED_ACCESS: u32 = 0x8000_0001;
 
@@ -708,18 +836,11 @@ fn run_display_capture(
             }
         }
 
-        /// GPU copy into the next slot; returns the slot once the copy is done.
-        fn copy(&mut self, src: &ID3D11Texture2D, width: u32, height: u32) -> usize {
+        /// GPU copy of `region` into the next slot; returns the slot once the
+        /// copy is done.
+        fn copy(&mut self, src: &ID3D11Texture2D, region: D3D11_BOX) -> usize {
             let slot = self.next;
             self.next = (self.next + 1) % SLOTS;
-            let region = D3D11_BOX {
-                left: 0,
-                top: 0,
-                front: 0,
-                right: width,
-                bottom: height,
-                back: 1,
-            };
             unsafe {
                 self.ctx.CopySubresourceRegion(
                     &self.textures[slot],
@@ -764,6 +885,27 @@ fn run_display_capture(
         gpu: Option<GpuShare>,
         /// Zero-copy failed once on this capture: stay on the CPU path.
         gpu_failed: bool,
+        /// Window capture: crop to this window's client area.
+        client: Option<isize>,
+        /// Window capture: mark frames as OBS Next's own (`CapturedFrame::native`).
+        native: bool,
+    }
+
+    /// The window's client area within its captured image (like OBS's
+    /// `get_client_box`), or the whole image.
+    fn region(client: Option<isize>, width: u32, height: u32) -> D3D11_BOX {
+        let full = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: width,
+            bottom: height,
+            back: 1,
+        };
+        let Some(hwnd) = client else {
+            return full;
+        };
+        client_box(hwnd, width, height).unwrap_or(full)
     }
 
     impl Handler {
@@ -777,6 +919,11 @@ fn run_display_capture(
                 return false;
             }
             let src: &ID3D11Texture2D = unsafe { frame.as_raw_texture() };
+            let region = region(self.client, w, h);
+            let (w, h) = (region.right - region.left, region.bottom - region.top);
+            if w == 0 || h == 0 {
+                return false;
+            }
             let stale = self
                 .gpu
                 .as_ref()
@@ -795,8 +942,20 @@ fn run_display_capture(
             let Some(g) = self.gpu.as_mut() else {
                 return false;
             };
-            let slot = g.copy(src, w, h);
+            let shown = content_time(frame);
+            let slot = g.copy(src, region);
             if let Ok(mut dest) = self.pixels.lock() {
+                dest.native = self.native;
+                if stale {
+                    dest.times.clear();
+                }
+                dest.times.push((slot, shown));
+                // Keep only slots the next copies won't overwrite soon.
+                let keep = SLOTS - 3;
+                if dest.times.len() > keep {
+                    let extra = dest.times.len() - keep;
+                    dest.times.drain(..extra);
+                }
                 dest.data.clear();
                 dest.width = w;
                 dest.height = h;
@@ -812,18 +971,32 @@ fn run_display_capture(
         type Flags = (
             Arc<Mutex<CapturedFrame>>,
             Arc<std::sync::atomic::AtomicBool>,
+            WgcTarget,
         );
         type Error = Box<dyn std::error::Error + Send + Sync>;
 
         fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-            let (pixels, stop) = ctx.flags;
+            let (pixels, stop, target) = ctx.flags;
+            let (client, native) = match target {
+                WgcTarget::Monitor(_) => (None, false),
+                WgcTarget::Window { hwnd, client_area } => (client_area.then_some(hwnd), true),
+            };
             Ok(Self {
                 pixels,
                 stop,
                 last_copy: None,
                 gpu: None,
                 gpu_failed: false,
+                client,
+                native,
             })
+        }
+
+        fn on_closed(&mut self) -> Result<(), Self::Error> {
+            if self.native {
+                release_native(&self.pixels);
+            }
+            Ok(())
         }
 
         fn on_frame_arrived(
@@ -841,7 +1014,7 @@ fn run_display_capture(
             let zero_copy =
                 !self.gpu_failed && GPU_INTEROP.load(std::sync::atomic::Ordering::Relaxed);
             let interval = if zero_copy {
-                MIN_GPU_INTERVAL
+                min_gpu_interval()
             } else {
                 MIN_COPY_INTERVAL
             };
@@ -856,36 +1029,39 @@ fn run_display_capture(
                 return Ok(());
             }
 
+            let area = region(self.client, frame.width(), frame.height());
             let Ok(mut buf) = frame.buffer() else {
                 return Ok(());
             };
-            let width = buf.width() as usize;
-            let height = buf.height() as usize;
+            let full_w = buf.width() as usize;
+            let full_h = buf.height() as usize;
             let pitch = buf.row_pitch() as usize;
-            let row = width * 4;
-            if width == 0 || height == 0 || pitch < row {
+            let (left, top) = (area.left as usize, area.top as usize);
+            let right = (area.right as usize).min(full_w);
+            let bottom = (area.bottom as usize).min(full_h);
+            if right <= left || bottom <= top || pitch < full_w * 4 {
                 return Ok(());
             }
+            let (width, height) = (right - left, bottom - top);
+            let row = width * 4;
             let raw = buf.as_raw_buffer();
-            if raw.len() < pitch * (height - 1) + row {
+            if raw.len() < pitch * (bottom - 1) + right * 4 {
                 return Ok(());
             }
 
             if let Ok(mut dest) = self.pixels.try_lock() {
+                dest.native = self.native;
                 dest.data.clear();
                 dest.data.reserve(row * height);
-                if pitch == row {
-                    dest.data.extend_from_slice(&raw[..row * height]);
-                } else {
-                    // GPU textures are often padded per row; strip it.
-                    for y in 0..height {
-                        let start = y * pitch;
-                        dest.data.extend_from_slice(&raw[start..start + row]);
-                    }
+                // GPU textures are often padded per row; strip it (and crop).
+                for y in top..bottom {
+                    let start = y * pitch + left * 4;
+                    dest.data.extend_from_slice(&raw[start..start + row]);
                 }
                 dest.width = width as u32;
                 dest.height = height as u32;
                 dest.shared = None;
+                dest.times.clear();
                 dest.seq = dest.seq.wrapping_add(1);
                 self.last_copy = Some(now);
             }
@@ -893,26 +1069,232 @@ fn run_display_capture(
         }
     }
 
-    let monitors = Monitor::enumerate().map_err(|e| e.to_string())?;
-    let monitor = monitors
-        .get(index as usize)
-        .ok_or("Monitor index out of range")?
-        .clone();
+    /// Start a session (borderless if Windows allows) and run it until it
+    /// stops or the item closes.
+    fn run<T: TryIntoCaptureItemWithType + Copy>(
+        item: T,
+        hide_cursor: bool,
+        flags: <Handler as GraphicsCaptureApiHandler>::Flags,
+    ) -> Result<(), String> {
+        let stop = flags.1.clone();
+        let settings = |border: DrawBorderSettings| {
+            Settings::new(
+                item,
+                if hide_cursor {
+                    CursorCaptureSettings::WithoutCursor
+                } else {
+                    CursorCaptureSettings::WithCursor
+                },
+                border,
+                SecondaryWindowSettings::Default,
+                MinimumUpdateIntervalSettings::Default,
+                DirtyRegionSettings::Default,
+                ColorFormat::Bgra8,
+                flags.clone(),
+            )
+        };
 
-    let settings = Settings::new(
-        monitor,
-        if hide_cursor {
-            CursorCaptureSettings::WithoutCursor
-        } else {
-            CursorCaptureSettings::WithCursor
-        },
-        DrawBorderSettings::Default,
-        SecondaryWindowSettings::Default,
-        MinimumUpdateIntervalSettings::Default,
-        DirtyRegionSettings::Default,
-        ColorFormat::Bgra8,
-        (pixels, stop),
-    );
+        // No yellow "being captured" border (Windows 11). Older Windows, or
+        // if Windows refuses: capture with the border rather than not at all.
+        let borderless =
+            windows_capture::graphics_capture_api::GraphicsCaptureApi::is_border_settings_supported()
+                .unwrap_or(false);
+        if borderless {
+            match Handler::start(settings(DrawBorderSettings::WithoutBorder)) {
+                Ok(()) => return Ok(()),
+                Err(e) if stop.load(std::sync::atomic::Ordering::Relaxed) => {
+                    return Err(e.to_string())
+                }
+                Err(e) => eprintln!("borderless capture failed, keeping the border: {e}"),
+            }
+        }
+        Handler::start(settings(DrawBorderSettings::Default)).map_err(|e| e.to_string())
+    }
 
-    Handler::start(settings).map_err(|e| e.to_string())
+    let flags = (pixels.clone(), stop.clone(), target);
+    match target {
+        WgcTarget::Monitor(index) => {
+            let monitors = Monitor::enumerate().map_err(|e| e.to_string())?;
+            let monitor = *monitors
+                .get(index as usize)
+                .ok_or("Monitor index out of range")?;
+            run(monitor, hide_cursor, flags)
+        }
+        WgcTarget::Window { hwnd, .. } => {
+            let result = run(
+                Window::from_raw_hwnd(hwnd as *mut std::ffi::c_void),
+                hide_cursor,
+                flags,
+            );
+            release_native(&pixels);
+            result
+        }
+    }
+}
+
+/// Hand a window capture's frame back to the plugin host's frames.
+#[cfg(windows)]
+fn release_native(pixels: &Arc<Mutex<CapturedFrame>>) {
+    if let Ok(mut f) = pixels.lock() {
+        f.native = false;
+        f.times.clear();
+    }
+}
+
+#[cfg(windows)]
+mod win_api {
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct Rect {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct Point {
+        pub x: i32,
+        pub y: i32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        pub fn GetClientRect(hwnd: isize, rect: *mut Rect) -> i32;
+        pub fn ClientToScreen(hwnd: isize, point: *mut Point) -> i32;
+        pub fn GetClassNameW(hwnd: isize, name: *mut u16, max: i32) -> i32;
+        pub fn IsWindow(hwnd: isize) -> i32;
+    }
+    #[link(name = "dwmapi")]
+    extern "system" {
+        pub fn DwmGetWindowAttribute(hwnd: isize, attr: u32, value: *mut Rect, size: u32) -> i32;
+    }
+    pub const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+}
+
+/// Client area of `hwnd` inside its WGC image of `width`×`height` (OBS's
+/// `get_client_box`).
+#[cfg(windows)]
+fn client_box(
+    hwnd: isize,
+    width: u32,
+    height: u32,
+) -> Option<win61::Win32::Graphics::Direct3D11::D3D11_BOX> {
+    use win_api::*;
+    let mut client = Rect::default();
+    let mut frame = Rect::default();
+    let mut upper_left = Point::default();
+    let ok = unsafe {
+        GetClientRect(hwnd, &mut client) != 0
+            && client.left == 0
+            && client.top == 0
+            && client.right > 0
+            && client.bottom > 0
+            && DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut frame,
+                std::mem::size_of::<Rect>() as u32,
+            ) == 0
+            && ClientToScreen(hwnd, &mut upper_left) != 0
+    };
+    if !ok {
+        return None;
+    }
+    let left = (upper_left.x - frame.left).max(0) as u32;
+    let top = (upper_left.y - frame.top).max(0) as u32;
+    let w = if width > left {
+        (width - left).min(client.right as u32)
+    } else {
+        1
+    };
+    let h = if height > top {
+        (height - top).min(client.bottom as u32)
+    } else {
+        1
+    };
+    let b = win61::Win32::Graphics::Direct3D11::D3D11_BOX {
+        left,
+        top,
+        front: 0,
+        right: left + w,
+        bottom: top + h,
+        back: 1,
+    };
+    (b.right <= width && b.bottom <= height).then_some(b)
+}
+
+/// OBS's window setting ("title:class:exe", ':' written as "#3A", '#' as
+/// "#22") → the best matching open window, like OBS's `find_window`: same
+/// executable first, then exact title, then class.
+#[cfg(windows)]
+fn find_window(spec: &str) -> Option<isize> {
+    let mut parts = spec
+        .splitn(3, ':')
+        .map(|p| p.replace("#3A", ":").replace("#22", "#"));
+    let title = parts.next().unwrap_or_default();
+    let class = parts.next().unwrap_or_default();
+    let exe = parts.next().unwrap_or_default();
+    let windows = windows_capture::window::Window::enumerate().ok()?;
+    let mut best: Option<(u32, isize)> = None;
+    for w in windows {
+        let hwnd = w.as_raw_hwnd() as isize;
+        let same_exe =
+            !exe.is_empty() && w.process_name().is_ok_and(|n| n.eq_ignore_ascii_case(&exe));
+        let same_title = !title.is_empty() && w.title().is_ok_and(|t| t == title);
+        let mut buf = [0u16; 256];
+        let n = unsafe { win_api::GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        let same_class =
+            !class.is_empty() && n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == class;
+        let score = match (same_exe, same_title, same_class) {
+            (true, true, _) => 4,
+            (true, false, true) => 3,
+            (true, false, false) => 2,
+            (false, true, true) => 1,
+            _ => 0,
+        };
+        if score > 0 && best.is_none_or(|(s, _)| score > s) {
+            best = Some((score, hwnd));
+        }
+    }
+    best.map(|(_, h)| h)
+}
+
+/// OBS Next's own capture of the window an OBS window capture source points
+/// at, fed into that source's frame. Picks frames by screen time like
+/// display capture (OBS's capture samples on libobs's clock instead, which
+/// made motion uneven). Re-finds the window when it closes; until found,
+/// the plugin host's frames show.
+#[cfg(windows)]
+fn run_native_window(
+    settings: serde_json::Value,
+    pixels: Arc<Mutex<CapturedFrame>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) {
+    let spec = settings
+        .get("window")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let cursor = settings
+        .get("cursor")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let client_area = settings
+        .get("client_area")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Some(hwnd) = find_window(&spec) {
+            let target = WgcTarget::Window { hwnd, client_area };
+            if let Err(e) = run_wgc_capture(target, !cursor, pixels.clone(), stop.clone()) {
+                eprintln!("window capture: {e}");
+            }
+            release_native(&pixels);
+            if unsafe { win_api::IsWindow(hwnd) } != 0 {
+                // Still there but capture ended/failed: don't spin.
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
 }

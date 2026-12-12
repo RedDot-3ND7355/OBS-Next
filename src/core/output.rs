@@ -139,6 +139,24 @@ pub struct Output {
     /// Recording: also make an MP4 copy of each file when it's done.
     #[serde(default)]
     pub remux_mp4: bool,
+    /// Audio tracks carried (bit 0 = track 1); streams carry the first one
+    /// chosen (see `tracks`).
+    #[serde(default = "default_tracks")]
+    pub audio_tracks: u8,
+    /// Recording: the file format.
+    #[serde(default)]
+    pub format: RecFormat,
+    /// Streams: lower the bitrate while the connection can't keep up
+    /// (OBS encoders: libobs's dynamic bitrate; built-in: GPU encoders).
+    #[serde(default)]
+    pub adaptive_bitrate: bool,
+    /// Its stream key's id in Windows Credential Manager (the profile file
+    /// then has an empty key; see `core::secrets`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_id: String,
+    /// Sends the vertical canvas (9:16) instead of the main one.
+    #[serde(default)]
+    pub vertical: bool,
     /// Runtime state, never saved.
     #[serde(skip)]
     pub status: OutputStatus,
@@ -146,6 +164,74 @@ pub struct Output {
 
 fn default_replay_seconds() -> u32 {
     30
+}
+
+fn default_tracks() -> u8 {
+    1
+}
+
+/// A recording's file format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RecFormat {
+    /// Survives crashes (the default, like OBS).
+    #[default]
+    Mkv,
+    /// Plays everywhere, but the whole file is lost if recording doesn't
+    /// stop cleanly (crash, power cut).
+    Mp4,
+    /// MP4 written in pieces: survives crashes, plays in most editors.
+    FragmentedMp4,
+    /// QuickTime; lost on a crash like MP4.
+    Mov,
+}
+
+impl RecFormat {
+    pub const ALL: [RecFormat; 4] = [
+        RecFormat::Mkv,
+        RecFormat::Mp4,
+        RecFormat::FragmentedMp4,
+        RecFormat::Mov,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            RecFormat::Mkv => "MKV",
+            RecFormat::Mp4 => "MP4",
+            RecFormat::FragmentedMp4 => "Fragmented MP4",
+            RecFormat::Mov => "MOV",
+        }
+    }
+
+    pub fn extension(&self) -> &'static str {
+        match self {
+            RecFormat::Mkv => "mkv",
+            RecFormat::Mp4 | RecFormat::FragmentedMp4 => "mp4",
+            RecFormat::Mov => "mov",
+        }
+    }
+
+    /// FFmpeg's muxer for it.
+    pub fn muxer(&self) -> &'static str {
+        match self {
+            RecFormat::Mkv => "matroska",
+            RecFormat::Mp4 | RecFormat::FragmentedMp4 => "mp4",
+            RecFormat::Mov => "mov",
+        }
+    }
+
+    /// FFmpeg `-movflags` for it. `delay_moov`: the header waits for the
+    /// first video packet (the GPU path's H.264 carries its headers there).
+    pub fn movflags(&self) -> Option<&'static str> {
+        match self {
+            RecFormat::FragmentedMp4 => Some("+frag_keyframe+empty_moov+delay_moov"),
+            _ => None,
+        }
+    }
+
+    /// A file that's still readable after a crash.
+    pub fn crash_safe(&self) -> bool {
+        matches!(self, RecFormat::Mkv | RecFormat::FragmentedMp4)
+    }
 }
 
 /// Replay length range (seconds).
@@ -172,7 +258,34 @@ impl Output {
             split_minutes: 0,
             split_mb: 0,
             remux_mp4: false,
+            audio_tracks: default_tracks(),
+            format: RecFormat::Mkv,
+            adaptive_bitrate: false,
+            key_id: String::new(),
+            vertical: false,
             status: OutputStatus::Idle,
+        }
+    }
+
+    /// The audio tracks it carries (0-based, at least one). A stream
+    /// carries one: the first chosen.
+    pub fn tracks(&self) -> Vec<usize> {
+        let mut t = super::audio_bus::track_list(self.audio_tracks);
+        if t.is_empty() {
+            t.push(0);
+        }
+        if self.service.is_stream() {
+            t.truncate(1);
+        }
+        t
+    }
+
+    /// Recording format (replay saves and streams aren't recordings).
+    pub fn file_format(&self) -> RecFormat {
+        if self.service == Service::Recording {
+            self.format
+        } else {
+            RecFormat::Mkv
         }
     }
 

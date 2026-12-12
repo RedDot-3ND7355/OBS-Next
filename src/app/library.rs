@@ -122,14 +122,85 @@ impl ObsNextApp {
             .unwrap_or(base)
     }
 
-    /// Write the active profile's outputs to its file.
-    pub(super) fn write_profile(&self) -> Result<(), String> {
+    /// Write the active profile's outputs to its file. Stream keys go to
+    /// Windows Credential Manager and the file keeps only their ids; a key
+    /// that can't be stored there (and read back) stays in the file, so no
+    /// key is ever lost.
+    pub(super) fn write_profile(&mut self) -> Result<(), String> {
+        let mut saved = self.outputs.clone();
+        let mut failed = None;
+        for (o, s) in self.outputs.iter_mut().zip(saved.iter_mut()) {
+            let crate::core::output::OutputSink::Rtmp { key, .. } = &mut s.sink else {
+                continue;
+            };
+            if key.trim().is_empty() {
+                // Key removed: forget the stored one too.
+                if !o.key_id.is_empty() {
+                    crate::core::secrets::delete(&o.key_id);
+                    o.key_id.clear();
+                    s.key_id.clear();
+                }
+                continue;
+            }
+            if o.key_id.is_empty() {
+                o.key_id = crate::core::secrets::new_id();
+                s.key_id = o.key_id.clone();
+            }
+            let label = format!("{} ({})", o.name, self.profile_name);
+            match crate::core::secrets::store(&o.key_id, &label, key) {
+                Ok(()) => key.clear(),
+                Err(e) => failed = Some(format!("{}: {e}", o.name)),
+            }
+        }
+        // The Output page's draft needs the new ids too, or saving it later
+        // would store the same keys again under new ids.
+        for d in &mut self.outputs_draft {
+            if d.key_id.is_empty() {
+                if let Some(o) = self
+                    .outputs
+                    .iter()
+                    .find(|o| o.name == d.name && o.service == d.service)
+                {
+                    d.key_id = o.key_id.clone();
+                }
+            }
+        }
+        if let Some(e) = failed {
+            if !self.key_store_warned {
+                self.key_store_warned = true;
+                eprintln!("stream key kept in the profile file: {e}");
+            }
+        }
         let json = serde_json::to_string_pretty(&super::persist::SavedProfile {
-            outputs: self.outputs.clone(),
+            outputs: saved,
             video: Some(crate::core::video::current()),
         })
         .map_err(|e| e.to_string())?;
         write_atomic(&LibKind::Profile.path(&self.profile_name), &json)
+    }
+
+    /// Fill in stream keys kept in Windows Credential Manager.
+    fn load_stream_keys(&mut self) {
+        let mut missing = Vec::new();
+        for o in self.outputs.iter_mut().filter(|o| !o.key_id.is_empty()) {
+            let crate::core::output::OutputSink::Rtmp { key, .. } = &mut o.sink else {
+                continue;
+            };
+            if !key.is_empty() {
+                continue; // the file still had it (store failed last time)
+            }
+            match crate::core::secrets::load(&o.key_id) {
+                Ok(Some(k)) => *key = k,
+                Ok(None) => missing.push(o.name.clone()),
+                Err(e) => missing.push(format!("{} ({e})", o.name)),
+            }
+        }
+        if !missing.is_empty() {
+            self.notify(format!(
+                "Stream key not found in Windows Credential Manager for: {} — paste it again in Settings → Output",
+                missing.join(", ")
+            ));
+        }
     }
 
     /// Load the active profile's outputs (first run: keep the defaults).
@@ -140,6 +211,7 @@ impl ObsNextApp {
         match serde_json::from_str::<super::persist::SavedProfile>(&text) {
             Ok(p) => {
                 self.outputs = p.outputs;
+                self.load_stream_keys();
                 self.outputs_draft = self.outputs.clone();
                 self.draft_dirty = false;
                 // Profiles saved before video settings existed keep the
@@ -223,6 +295,11 @@ impl ObsNextApp {
                 self.save_settings_quietly();
                 self.profile_name = name.clone();
                 self.saved_profile_name = name.clone();
+                // A copy gets its own stored keys (same keys, new ids), so
+                // changing one profile's key doesn't change the other's.
+                for o in &mut self.outputs {
+                    o.key_id.clear();
+                }
                 if !copy {
                     self.outputs = default_outputs();
                     self.outputs_draft = self.outputs.clone();
@@ -287,6 +364,12 @@ impl ObsNextApp {
         }
         match kind {
             LibKind::Profile => {
+                // Its stored keys go with it.
+                for o in &self.outputs {
+                    if !o.key_id.is_empty() {
+                        crate::core::secrets::delete(&o.key_id);
+                    }
+                }
                 self.profile_name = next.clone();
                 self.saved_profile_name = next.clone();
                 self.load_profile();

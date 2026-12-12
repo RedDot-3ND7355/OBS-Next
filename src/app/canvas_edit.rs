@@ -31,6 +31,37 @@ pub(crate) struct Drag {
     size: (u32, u32),
 }
 
+/// A source inside a group, edited on the canvas: the group's item in the
+/// scene (`parent`), the group (index in `groups`), the source's index in
+/// it, and where the group's own canvas lands on the scene.
+struct ChildSpace {
+    parent: usize,
+    group: usize,
+    k: usize,
+    gt: Transform,
+    gsize: (u32, u32),
+}
+
+/// A scene point in the group's own pixels (inverse of the group item's
+/// transform). `None` if the group is squashed flat.
+fn group_point(gt: &Transform, gsize: (u32, u32), p: [f32; 2]) -> Option<[f32; 2]> {
+    let (w, h) = gsize;
+    let o = gt.map_point(w, h, [0.0, 0.0]);
+    let a = gt.map_point(w, h, [1.0, 0.0]);
+    let b = gt.map_point(w, h, [0.0, 1.0]);
+    let ex = [a[0] - o[0], a[1] - o[1]];
+    let ey = [b[0] - o[0], b[1] - o[1]];
+    let det = ex[0] * ey[1] - ex[1] * ey[0];
+    if det.abs() < 1e-9 {
+        return None;
+    }
+    let d = [p[0] - o[0], p[1] - o[1]];
+    Some([
+        (d[0] * ey[1] - d[1] * ey[0]) / det,
+        (ex[0] * d[1] - ex[1] * d[0]) / det,
+    ])
+}
+
 /// Interacting with a source on the canvas (OBS's "Interact": click and
 /// type into a browser source).
 pub(crate) struct Interact {
@@ -166,17 +197,287 @@ impl ObsNextApp {
                 (f.width.max(1), f.height.max(1))
             }
         };
+        let (cw, ch) = self.scene_canvas_f(scene);
         Some((
-            it.transform
-                .unwrap_or_else(|| fit_transform(size.0, size.1)),
+            it.transform.unwrap_or_else(|| {
+                crate::core::transform::fit_transform_in(size.0, size.1, cw, ch)
+            }),
             size,
         ))
     }
 
+    /// The source inside the selected group being edited, if any (still
+    /// there, and its group selected and shown in `scene`).
+    fn child_space(&self, scene: usize) -> Option<ChildSpace> {
+        let (name, k) = self.selected_child.as_ref()?;
+        let parent = self.selected_source?;
+        let it = self.compositor.scenes.get(scene)?.items.get(parent)?;
+        match &it.source.kind {
+            crate::core::capture::CaptureKind::Group { name: g } if g == name && it.visible => {}
+            _ => return None,
+        }
+        let group = self
+            .compositor
+            .groups
+            .iter()
+            .position(|g| &g.name == name)?;
+        if *k >= self.compositor.groups[group].items.len() {
+            return None;
+        }
+        let (gt, gsize) = self.item_geometry(scene, parent)?;
+        Some(ChildSpace {
+            parent,
+            group,
+            k: *k,
+            gt,
+            gsize,
+        })
+    }
+
+    /// A group's source: its transform (in the group's space) and size.
+    fn child_geometry(&self, group: usize, k: usize) -> Option<(Transform, (u32, u32))> {
+        let it = self.compositor.groups.get(group)?.items.get(k)?;
+        let size = match self.compositor.container_size(&it.source.kind) {
+            Some(s) => s,
+            None => {
+                let f = it.source.last_frame.as_ref()?;
+                (f.width.max(1), f.height.max(1))
+            }
+        };
+        // Same default as the compositor: fit the group's own canvas.
+        let (gw, gh) = self.compositor.groups.get(group)?.canvas();
+        Some((
+            it.transform.unwrap_or_else(|| {
+                crate::core::transform::fit_transform_in(size.0, size.1, gw as f32, gh as f32)
+            }),
+            size,
+        ))
+    }
+
+    /// The topmost visible source of group item `j` under canvas point `p`:
+    /// (group name, index in the group).
+    fn child_at(&self, scene: usize, j: usize, p: [f32; 2]) -> Option<(String, usize)> {
+        let it = self.compositor.scenes.get(scene)?.items.get(j)?;
+        let crate::core::capture::CaptureKind::Group { name } = &it.source.kind else {
+            return None;
+        };
+        let group = self
+            .compositor
+            .groups
+            .iter()
+            .position(|g| &g.name == name)?;
+        let (gt, gsize) = self.item_geometry(scene, j)?;
+        let q = group_point(&gt, gsize, p)?;
+        let items = &self.compositor.groups[group].items;
+        (0..items.len())
+            .rev()
+            .find(|&k| {
+                items[k].visible
+                    && self
+                        .child_geometry(group, k)
+                        .is_some_and(|(t, (w, h))| quad_contains(&t.pixel_corners(w, h), q))
+            })
+            .map(|k| (name.clone(), k))
+    }
+
+    /// Edit the selected source inside a group: drag it, drag a corner to
+    /// resize, arrow keys nudge; same snapping as the canvas, to the group's
+    /// edges. Returns true when it took this frame's input; a click or
+    /// drag elsewhere drops back to editing the scene.
+    #[allow(clippy::too_many_arguments)]
+    fn edit_group_child(
+        &mut self,
+        ui: &mut Ui,
+        resp: &egui::Response,
+        scene: usize,
+        cs: &ChildSpace,
+        to_canvas: &dyn Fn(Pos2) -> [f32; 2],
+        to_screen: &dyn Fn([f32; 2]) -> Pos2,
+    ) -> bool {
+        let Some((t, size)) = self.child_geometry(cs.group, cs.k) else {
+            return false;
+        };
+        let (gt, gsize) = (cs.gt, cs.gsize);
+        let fwd = |q: [f32; 2]| to_screen(gt.map_point(gsize.0, gsize.1, q));
+        let back = |m: Pos2| group_point(&gt, gsize, to_canvas(m));
+        let (gw, gh) = (gsize.0 as f32, gsize.1 as f32);
+        // Group pixels per screen pixel (for snapping).
+        let g_per_screen = {
+            let a = fwd([0.0, 0.0]);
+            let b = fwd([gw, 0.0]);
+            gw / a.distance(b).max(1.0)
+        };
+        let mouse = resp.interact_pointer_pos().or(resp.hover_pos());
+        let shift = ui.input(|i| i.modifiers.shift);
+        let locked = self.compositor.groups[cs.group].items[cs.k].locked
+            || self.compositor.scenes[scene].items[cs.parent].locked;
+        let corners = t.pixel_corners(size.0, size.1);
+        let handle = |m: Pos2| -> Option<usize> {
+            if locked {
+                return None;
+            }
+            (0..4).find(|&k| fwd(corners[k]).distance(m) <= HANDLE_PX)
+        };
+        let inside = |m: Pos2| back(m).is_some_and(|q| quad_contains(&corners, q));
+
+        let mut took = false;
+        if resp.drag_started() {
+            if let Some(m) = mouse {
+                let mode = handle(m)
+                    .map(Mode::Corner)
+                    .or_else(|| inside(m).then_some(Mode::Move));
+                match (mode, back(m)) {
+                    (Some(mode), Some(q)) => {
+                        self.child_drag = (!locked).then_some(Drag {
+                            scene,
+                            item: cs.k,
+                            mode,
+                            start_mouse: q,
+                            start: t,
+                            size,
+                        });
+                        took = true;
+                    }
+                    _ => {
+                        self.selected_child = None;
+                        self.child_drag = None;
+                        return false;
+                    }
+                }
+            }
+        } else if resp.clicked() || resp.secondary_clicked() {
+            if mouse.is_some_and(|m| !inside(m)) {
+                self.selected_child = None;
+                self.child_drag = None;
+                return false;
+            }
+            took = resp.clicked();
+        }
+
+        let mut guides: Vec<(Pos2, Pos2)> = Vec::new();
+        if let Some(d) = self.child_drag.as_ref().filter(|d| d.scene == scene) {
+            took = true;
+            if resp.dragged() {
+                if let Some(q) = mouse.and_then(back) {
+                    let mut lines = Vec::new();
+                    let nt = drag_to(d, q, (gw, gh), SNAP_PX * g_per_screen, shift, &mut lines);
+                    guides.extend(lines.into_iter().map(|(a, b)| (fwd(a), fwd(b))));
+                    if let Some(it) = self.compositor.groups[cs.group].items.get_mut(cs.k) {
+                        it.transform = Some(nt);
+                    }
+                }
+            }
+            if resp.drag_stopped() {
+                self.child_drag = None;
+            }
+        }
+
+        // Arrow keys nudge it (group pixels).
+        let typing = ui.ctx().memory(|m| m.focused().is_some());
+        if !typing && !locked && resp.hovered() {
+            let step = if shift { 10.0 } else { 1.0 };
+            let (dx, dy) = ui.input(|i| {
+                let k = |key| i.key_pressed(key);
+                (
+                    (k(egui::Key::ArrowRight) as i32 - k(egui::Key::ArrowLeft) as i32) as f32
+                        * step,
+                    (k(egui::Key::ArrowDown) as i32 - k(egui::Key::ArrowUp) as i32) as f32 * step,
+                )
+            });
+            if dx != 0.0 || dy != 0.0 {
+                if let Some((mut nt, _)) = self.child_geometry(cs.group, cs.k) {
+                    nt.pos = [nt.pos[0] + dx, nt.pos[1] + dy];
+                    self.compositor.groups[cs.group].items[cs.k].transform = Some(nt);
+                }
+            }
+        }
+
+        // Cursor.
+        if let Some(m) = resp.hover_pos() {
+            let resize = |k: usize| {
+                if k == 0 || k == 3 {
+                    CursorIcon::ResizeNwSe
+                } else {
+                    CursorIcon::ResizeNeSw
+                }
+            };
+            let icon = match self.child_drag.as_ref().map(|d| d.mode) {
+                Some(Mode::Move) => Some(CursorIcon::Grabbing),
+                Some(Mode::Corner(k)) => Some(resize(k)),
+                None => match handle(m) {
+                    Some(k) => Some(resize(k)),
+                    None if inside(m) => Some(if locked {
+                        CursorIcon::NotAllowed
+                    } else {
+                        CursorIcon::Grab
+                    }),
+                    None => None,
+                },
+            };
+            if let Some(icon) = icon {
+                ui.ctx().set_cursor_icon(icon);
+            }
+        }
+
+        // Group outline (dashed look: faint), then the source with handles.
+        let p = ui.painter_at(resp.rect.shrink(HANDLE_PX * 2.0));
+        let ph = ui.painter_at(resp.rect);
+        for (a, b) in guides {
+            p.line_segment([a, b], Stroke::new(1.0, Color32::from_rgb(255, 80, 200)));
+        }
+        let g = [[0.0, 0.0], [gw, 0.0], [0.0, gh], [gw, gh]].map(|q| fwd(q));
+        for pair in [g[0], g[1], g[3], g[2], g[0]].windows(2) {
+            p.line_segment(
+                [pair[0], pair[1]],
+                Stroke::new(1.0, ACCENT.linear_multiply(0.35)),
+            );
+        }
+        if let Some((t, (w, h))) = self.child_geometry(cs.group, cs.k) {
+            let c = t.pixel_corners(w, h).map(|q| fwd(q));
+            let color = if locked { MUTED } else { ACCENT };
+            for pair in [c[0], c[1], c[3], c[2], c[0]].windows(2) {
+                p.line_segment([pair[0], pair[1]], Stroke::new(1.5, color));
+            }
+            if !locked {
+                for corner in c {
+                    let r = Rect::from_center_size(corner, vec2(9.0, 9.0));
+                    ph.rect_filled(r, 2.0, Color32::WHITE);
+                    ph.rect_stroke(r, 2.0, Stroke::new(1.5, color), egui::StrokeKind::Inside);
+                }
+            }
+        }
+        took
+    }
+
+    /// The size a scene is laid out on (the canvas, or the vertical one).
+    pub(super) fn scene_canvas_f(&self, scene: usize) -> (f32, f32) {
+        let (w, h) = self
+            .compositor
+            .scenes
+            .get(scene)
+            .map(|s| s.canvas())
+            .unwrap_or_else(crate::core::video::canvas);
+        (w as f32, h as f32)
+    }
+
     pub(super) fn edit_canvas(&mut self, ui: &mut Ui, rect: Rect) {
-        let Some(scene) = self.edit_scene_index() else {
+        let Some(scene) = self.main_edit_scene() else {
             return;
         };
+        // Editing the vertical canvas: a click here comes back to this one.
+        if self.vertical.editing && self.vertical_scene_index().is_some() {
+            if ui.rect_contains_pointer(rect) && ui.input(|i| i.pointer.any_pressed()) {
+                self.vertical.editing = false;
+                self.selected_source = None;
+            }
+            return;
+        }
+        self.edit_canvas_scene(ui, rect, scene);
+    }
+
+    /// Edit `scene` drawn in `rect` (the main canvas or the vertical one).
+    pub(super) fn edit_canvas_scene(&mut self, ui: &mut Ui, rect: Rect, scene: usize) {
+        let (cw, ch) = self.scene_canvas_f(scene);
         // Interacting with a source: input goes to it, not to editing.
         if self.interact.is_some() {
             self.interact_canvas(ui, rect, scene);
@@ -184,25 +485,37 @@ impl ObsNextApp {
         }
         let to_canvas = |p: Pos2| -> [f32; 2] {
             [
-                (p.x - rect.left()) / rect.width() * crate::core::video::canvas_f().0,
-                (p.y - rect.top()) / rect.height() * crate::core::video::canvas_f().1,
+                (p.x - rect.left()) / rect.width() * cw,
+                (p.y - rect.top()) / rect.height() * ch,
             ]
         };
         let to_screen = |p: [f32; 2]| -> Pos2 {
             pos2(
-                rect.left() + p[0] / crate::core::video::canvas_f().0 * rect.width(),
-                rect.top() + p[1] / crate::core::video::canvas_f().1 * rect.height(),
+                rect.left() + p[0] / cw * rect.width(),
+                rect.top() + p[1] / ch * rect.height(),
             )
         };
-        let px_per_canvas = rect.width() / crate::core::video::canvas_f().0;
+        let px_per_canvas = rect.width() / cw;
 
+        // A margin around the canvas: handles of items that stick out past
+        // its edge stay reachable (common on the narrow vertical canvas).
+        let hit = rect.expand(HANDLE_PX * 2.0);
         let resp = ui.interact(
-            rect,
+            hit,
             ui.id().with(("edit_canvas", scene)),
             Sense::click_and_drag(),
         );
         let mouse = resp.interact_pointer_pos().or(resp.hover_pos());
         let shift = ui.input(|i| i.modifiers.shift);
+
+        // A source inside the selected group: edited in the group's space.
+        let child = self.child_space(scene);
+        if let Some(cs) = &child {
+            if self.edit_group_child(ui, &resp, scene, cs, &to_canvas, &to_screen) {
+                return;
+            }
+        }
+        let child = child.filter(|_| self.selected_child.is_some());
 
         // Topmost visible item under a canvas point.
         let pick = |app: &Self, p: [f32; 2]| -> Option<usize> {
@@ -225,7 +538,7 @@ impl ObsNextApp {
             let j = selected?;
             let it = &app.compositor.scenes[scene].items[j];
             let (t, (w, h)) = app.item_geometry(scene, j)?;
-            if it.locked || t.rot != 0.0 {
+            if it.locked {
                 return None;
             }
             let c = t.pixel_corners(w, h);
@@ -240,6 +553,7 @@ impl ObsNextApp {
                     None => pick(self, to_canvas(m)).map(|j| (j, Mode::Move)),
                 };
                 self.canvas_drag = None;
+                self.selected_child = None;
                 if let Some((j, mode)) = mode {
                     self.selected_source = Some(j);
                     let locked = self.compositor.scenes[scene].items[j].locked;
@@ -260,89 +574,35 @@ impl ObsNextApp {
         } else if resp.clicked() {
             if let Some(m) = mouse {
                 self.selected_source = pick(self, to_canvas(m));
+                self.selected_child = None;
+            }
+        }
+        // Double-click a group: edit the source inside it under the pointer.
+        if resp.double_clicked() {
+            if let Some(m) = mouse {
+                let p = to_canvas(m);
+                if let Some(j) = pick(self, p) {
+                    if let Some(sel) = self.child_at(scene, j, p) {
+                        self.selected_source = Some(j);
+                        self.selected_child = Some(sel);
+                    }
+                }
             }
         }
 
         let mut guides: Vec<(Pos2, Pos2)> = Vec::new();
         if let (true, Some(d), Some(m)) = (resp.dragged(), &self.canvas_drag, mouse) {
             if d.scene == scene {
-                let p = to_canvas(m);
-                let snap = SNAP_PX / px_per_canvas;
-                let (cw, ch) = crate::core::video::canvas_f();
-                let mut t = d.start;
-                match d.mode {
-                    Mode::Move => {
-                        let delta = [p[0] - d.start_mouse[0], p[1] - d.start_mouse[1]];
-                        t.pos = [d.start.pos[0] + delta[0], d.start.pos[1] + delta[1]];
-                        if t.rot == 0.0 {
-                            // Snap box edges / center to the canvas edges / center.
-                            let r = t.box_rect(d.size.0, d.size.1);
-                            let mut best_x: Option<(f32, f32)> = None;
-                            for (edge, target) in
-                                [(r[0], 0.0), (r[2], cw), ((r[0] + r[2]) / 2.0, cw / 2.0)]
-                            {
-                                let off = target - edge;
-                                if off.abs() < snap
-                                    && best_x.map_or(true, |(o, _)| off.abs() < o.abs())
-                                {
-                                    best_x = Some((off, target));
-                                }
-                            }
-                            let mut best_y: Option<(f32, f32)> = None;
-                            for (edge, target) in
-                                [(r[1], 0.0), (r[3], ch), ((r[1] + r[3]) / 2.0, ch / 2.0)]
-                            {
-                                let off = target - edge;
-                                if off.abs() < snap
-                                    && best_y.map_or(true, |(o, _)| off.abs() < o.abs())
-                                {
-                                    best_y = Some((off, target));
-                                }
-                            }
-                            if let Some((off, x)) = best_x {
-                                t.pos[0] += off;
-                                guides.push((to_screen([x, 0.0]), to_screen([x, ch])));
-                            }
-                            if let Some((off, y)) = best_y {
-                                t.pos[1] += off;
-                                guides.push((to_screen([0.0, y]), to_screen([cw, y])));
-                            }
-                        }
-                    }
-                    Mode::Corner(k) => {
-                        let r = d.start.box_rect(d.size.0, d.size.1);
-                        let corners = [[r[0], r[1]], [r[2], r[1]], [r[0], r[3]], [r[2], r[3]]];
-                        let fixed = corners[3 - k];
-                        let (w0, h0) = (r[2] - r[0], r[3] - r[1]);
-                        let mut nw = (p[0] - fixed[0]).abs().max(4.0);
-                        let mut nh = (p[1] - fixed[1]).abs().max(4.0);
-                        // Snap the moving corner to the canvas edges.
-                        let mx = if k % 2 == 1 {
-                            fixed[0] + nw
-                        } else {
-                            fixed[0] - nw
-                        };
-                        let my = if k >= 2 { fixed[1] + nh } else { fixed[1] - nh };
-                        for target in [0.0, cw] {
-                            if (mx - target).abs() < snap {
-                                nw = (target - fixed[0]).abs().max(4.0);
-                            }
-                        }
-                        for target in [0.0, ch] {
-                            if (my - target).abs() < snap {
-                                nh = (target - fixed[1]).abs().max(4.0);
-                            }
-                        }
-                        if !shift {
-                            let s = (nw / w0).max(nh / h0);
-                            nw = w0 * s;
-                            nh = h0 * s;
-                        }
-                        let x0 = if k % 2 == 1 { fixed[0] } else { fixed[0] - nw };
-                        let y0 = if k >= 2 { fixed[1] } else { fixed[1] - nh };
-                        t.set_box_rect(d.size.0, d.size.1, [x0, y0, x0 + nw, y0 + nh]);
-                    }
-                }
+                let mut lines = Vec::new();
+                let t = drag_to(
+                    d,
+                    to_canvas(m),
+                    (cw, ch),
+                    SNAP_PX / px_per_canvas,
+                    shift,
+                    &mut lines,
+                );
+                guides.extend(lines.into_iter().map(|(a, b)| (to_screen(a), to_screen(b))));
                 let (si, ii) = (d.scene, d.item);
                 if let Some(it) = self
                     .compositor
@@ -362,6 +622,7 @@ impl ObsNextApp {
         if resp.secondary_clicked() {
             if let Some(m) = mouse {
                 self.selected_source = pick(self, to_canvas(m));
+                self.selected_child = None;
             }
         }
         if resp.secondary_clicked() {
@@ -396,7 +657,7 @@ impl ObsNextApp {
 
         // ---- Keyboard nudge ----
         let typing = ui.ctx().memory(|m| m.focused().is_some());
-        if let (Some(j), false, true) = (selected, typing, resp.hovered()) {
+        if let (Some(j), false, true, None) = (selected, typing, resp.hovered(), &child) {
             let step = if shift { 10.0 } else { 1.0 };
             let (dx, dy) = ui.input(|i| {
                 let k = |key| i.key_pressed(key);
@@ -446,11 +707,13 @@ impl ObsNextApp {
         }
 
         // ---- Selection outline + handles ----
+        // Lines stay inside the canvas; corner handles may sit just outside.
         let p = ui.painter_at(rect);
+        let ph = ui.painter_at(hit);
         for (a, b) in guides {
             p.line_segment([a, b], Stroke::new(1.0, Color32::from_rgb(255, 80, 200)));
         }
-        if let Some(j) = selected {
+        if let Some(j) = selected.filter(|_| child.is_none()) {
             if let Some((t, (w, h))) = self.item_geometry(scene, j) {
                 let c = t.pixel_corners(w, h).map(to_screen);
                 let locked = self.compositor.scenes[scene].items[j].locked;
@@ -459,16 +722,121 @@ impl ObsNextApp {
                 for pair in ring.windows(2) {
                     p.line_segment([pair[0], pair[1]], Stroke::new(1.5, color));
                 }
-                if !locked && t.rot == 0.0 {
+                if !locked {
                     for corner in c {
                         let r = Rect::from_center_size(corner, vec2(9.0, 9.0));
-                        p.rect_filled(r, 2.0, Color32::WHITE);
-                        p.rect_stroke(r, 2.0, Stroke::new(1.5, color), egui::StrokeKind::Inside);
+                        ph.rect_filled(r, 2.0, Color32::WHITE);
+                        ph.rect_stroke(r, 2.0, Stroke::new(1.5, color), egui::StrokeKind::Inside);
                     }
                 }
             }
         }
     }
+}
+
+/// The dragged item's transform with the pointer at canvas point `p`
+/// (`canvas`: the space it's laid out in, `snap`: snap distance in that
+/// space). Snap guide lines go to `guides`, in canvas points.
+fn drag_to(
+    d: &Drag,
+    p: [f32; 2],
+    canvas: (f32, f32),
+    snap: f32,
+    shift: bool,
+    guides: &mut Vec<([f32; 2], [f32; 2])>,
+) -> Transform {
+    let (cw, ch) = canvas;
+    let mut t = d.start;
+    match d.mode {
+        Mode::Move => {
+            let delta = [p[0] - d.start_mouse[0], p[1] - d.start_mouse[1]];
+            t.pos = [d.start.pos[0] + delta[0], d.start.pos[1] + delta[1]];
+            if t.rot == 0.0 {
+                // Snap box edges / center to the canvas edges / center.
+                let r = t.box_rect(d.size.0, d.size.1);
+                let mut best_x: Option<(f32, f32)> = None;
+                for (edge, target) in [(r[0], 0.0), (r[2], cw), ((r[0] + r[2]) / 2.0, cw / 2.0)] {
+                    let off = target - edge;
+                    if off.abs() < snap && best_x.map_or(true, |(o, _)| off.abs() < o.abs()) {
+                        best_x = Some((off, target));
+                    }
+                }
+                let mut best_y: Option<(f32, f32)> = None;
+                for (edge, target) in [(r[1], 0.0), (r[3], ch), ((r[1] + r[3]) / 2.0, ch / 2.0)] {
+                    let off = target - edge;
+                    if off.abs() < snap && best_y.map_or(true, |(o, _)| off.abs() < o.abs()) {
+                        best_y = Some((off, target));
+                    }
+                }
+                if let Some((off, x)) = best_x {
+                    t.pos[0] += off;
+                    guides.push(([x, 0.0], [x, ch]));
+                }
+                if let Some((off, y)) = best_y {
+                    t.pos[1] += off;
+                    guides.push(([0.0, y], [cw, y]));
+                }
+            }
+        }
+        Mode::Corner(k) => {
+            // Rotated items: resize in their own (unrotated) frame, around
+            // the start anchor, without canvas snapping.
+            let rotated = d.start.rot != 0.0;
+            let (rs, rc) = d.start.rot.to_radians().sin_cos();
+            let a0 = d.start.pos;
+            let unrotate = |q: [f32; 2]| {
+                let (dx, dy) = (q[0] - a0[0], q[1] - a0[1]);
+                [a0[0] + dx * rc + dy * rs, a0[1] - dx * rs + dy * rc]
+            };
+            let rotate_about = |q: [f32; 2], a: [f32; 2]| {
+                let (dx, dy) = (q[0] - a[0], q[1] - a[1]);
+                [a[0] + dx * rc - dy * rs, a[1] + dx * rs + dy * rc]
+            };
+            let p = if rotated { unrotate(p) } else { p };
+            let snap = if rotated { 0.0 } else { snap };
+            let r = d.start.box_rect(d.size.0, d.size.1);
+            let corners = [[r[0], r[1]], [r[2], r[1]], [r[0], r[3]], [r[2], r[3]]];
+            let fixed = corners[3 - k];
+            let (w0, h0) = (r[2] - r[0], r[3] - r[1]);
+            let mut nw = (p[0] - fixed[0]).abs().max(4.0);
+            let mut nh = (p[1] - fixed[1]).abs().max(4.0);
+            // Snap the moving corner to the canvas edges.
+            let mx = if k % 2 == 1 {
+                fixed[0] + nw
+            } else {
+                fixed[0] - nw
+            };
+            let my = if k >= 2 { fixed[1] + nh } else { fixed[1] - nh };
+            for target in [0.0, cw] {
+                if (mx - target).abs() < snap {
+                    nw = (target - fixed[0]).abs().max(4.0);
+                }
+            }
+            for target in [0.0, ch] {
+                if (my - target).abs() < snap {
+                    nh = (target - fixed[1]).abs().max(4.0);
+                }
+            }
+            if !shift {
+                let s = (nw / w0).max(nh / h0);
+                nw = w0 * s;
+                nh = h0 * s;
+            }
+            let x0 = if k % 2 == 1 { fixed[0] } else { fixed[0] - nw };
+            let y0 = if k >= 2 { fixed[1] } else { fixed[1] - nh };
+            t.set_box_rect(d.size.0, d.size.1, [x0, y0, x0 + nw, y0 + nh]);
+            if rotated {
+                // Keep the opposite corner where it is on screen.
+                let before = rotate_about(fixed, a0);
+                let after = rotate_about(fixed, t.pos);
+                t.pos = [
+                    t.pos[0] + before[0] - after[0],
+                    t.pos[1] + before[1] - after[1],
+                ];
+            }
+        }
+    }
+    t
 }
 
 /// The nine anchor points, as OBS shows them.
@@ -548,7 +916,7 @@ impl ObsNextApp {
             return;
         };
         let name = self.compositor.scenes[scene].items[j].source.name.clone();
-        let (cw, ch) = crate::core::video::canvas_f();
+        let (cw, ch) = self.scene_canvas_f(scene);
         let to_canvas = |p: Pos2| -> [f32; 2] {
             [
                 (p.x - rect.left()) / rect.width() * cw,
@@ -814,7 +1182,7 @@ impl ObsNextApp {
         );
         ui.label(RichText::new(&name).font(font_sb(13.0)).color(TEXT));
         ui.separator();
-        let (cw, ch) = crate::core::video::canvas_f();
+        let (cw, ch) = self.scene_canvas_f(scene);
         let mut set: Option<Option<Transform>> = None;
 
         ui.add_enabled_ui(!locked, |ui| {
@@ -912,6 +1280,27 @@ impl ObsNextApp {
             self.props_window = Some(super::properties::PropsWindow::new(id));
             close = true;
         }
+        ui.separator();
+        if ui.button("Copy  (Ctrl+C)").clicked() {
+            self.copy_source();
+            close = true;
+        }
+        if self.clip.has_source() && ui.button("Paste  (Ctrl+V)").clicked() {
+            self.paste_source();
+            close = true;
+        }
+        if ui.button("Copy transform").clicked() {
+            self.copy_transform();
+            close = true;
+        }
+        if self.clip.has_transform()
+            && ui
+                .add_enabled(!locked, egui::Button::new("Paste transform"))
+                .clicked()
+        {
+            self.paste_transform();
+            close = true;
+        }
         if ui
             .add_enabled(
                 !locked,
@@ -950,6 +1339,7 @@ impl ObsNextApp {
             return;
         };
         let item = &self.compositor.scenes[scene].items[j];
+        let (canvas_w, canvas_h) = self.scene_canvas_f(scene);
         let (name, locked, plugin) = (
             item.source.name.clone(),
             item.locked,
@@ -1125,8 +1515,10 @@ impl ObsNextApp {
                         }
                         ui.label(
                             RichText::new({
-                                let (cw, ch) = crate::core::video::canvas();
-                                format!("Source: {w}×{h} px · canvas {cw}×{ch}")
+                                format!(
+                                    "Source: {w}×{h} px · canvas {}×{}",
+                                    canvas_w as u32, canvas_h as u32
+                                )
                             })
                             .font(font(12.0))
                             .color(MUTED),
@@ -1148,5 +1540,50 @@ impl ObsNextApp {
         if !open {
             self.transform_edit = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Dragging a rotated item's corner outward along its diagonal: the
+    /// opposite corner stays put and the dragged one follows the pointer.
+    #[test]
+    fn rotated_corner_resize() {
+        let mut t = fit_transform(100, 50);
+        t.scale = [1.0, 1.0];
+        t.pos = [400.0, 300.0];
+        t.rot = 30.0;
+        let c = t.pixel_corners(100, 50);
+        let p = [
+            c[3][0] + 0.5 * (c[3][0] - c[0][0]),
+            c[3][1] + 0.5 * (c[3][1] - c[0][1]),
+        ];
+        let d = Drag {
+            scene: 0,
+            item: 0,
+            mode: Mode::Corner(3),
+            start_mouse: c[3],
+            start: t,
+            size: (100, 50),
+        };
+        let nt = drag_to(&d, p, (1920.0, 1080.0), 8.0, false, &mut Vec::new());
+        let n = nt.pixel_corners(100, 50);
+        let close =
+            |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 0.01;
+        assert!(
+            close(n[0], c[0]),
+            "fixed corner moved: {:?} vs {:?}",
+            n[0],
+            c[0]
+        );
+        assert!(
+            close(n[3], p),
+            "dragged corner {:?} vs pointer {:?}",
+            n[3],
+            p
+        );
+        assert!((nt.scale[0] - 1.5).abs() < 0.001);
     }
 }

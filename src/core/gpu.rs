@@ -303,11 +303,16 @@ pub struct TransitionPlan {
     pub from: Vec<PlanItem>,
     pub start: std::time::Instant,
     pub duration: std::time::Duration,
+    /// T-bar: progress set by hand instead of by time.
+    pub manual: Option<f32>,
 }
 
 impl TransitionPlan {
     /// 0 → 1 over the duration.
     fn progress(&self) -> f32 {
+        if let Some(t) = self.manual {
+            return t.clamp(0.0, 1.0);
+        }
         let d = self.duration.as_secs_f32();
         if d <= 0.0 {
             return 1.0;
@@ -318,8 +323,49 @@ impl TransitionPlan {
 
 /// What to draw this frame. Published by the UI, consumed by the render
 /// thread, so rendering keeps going while the UI is idle or minimized.
+/// An extra canvas drawn every frame: a scene recorded on its own (ISO)
+/// or the vertical canvas. Converted to NV12 and read back for its FFmpeg
+/// while `encode`; with `preview`, also shown in the UI.
+#[derive(Clone)]
+pub struct IsoPlan {
+    pub key: String,
+    pub items: Vec<PlanItem>,
+    /// Canvas drawn on, and the size encoded (scaled from it).
+    pub canvas: (u32, u32),
+    pub out: (u32, u32),
+    pub encode: bool,
+    pub preview: bool,
+}
+
+/// GPU side of one extra canvas.
+struct IsoTarget {
+    canvas: CanvasTarget,
+    nv12: Nv12Converter,
+    readback: Vec<ReadbackSlot>,
+    counter: u64,
+    /// Readback slot queued this frame (mapped after the submit).
+    mapping: Option<usize>,
+    size: (u32, u32),
+    out: (u32, u32),
+    /// Registered with egui (preview).
+    egui: Option<egui::TextureId>,
+}
+
+impl IsoTarget {
+    fn layout(&self) -> (u32, u64, u64) {
+        let row = padded_row(self.out.0);
+        (
+            row,
+            row as u64 * self.out.1 as u64,
+            row as u64 * (self.out.1 / 2) as u64,
+        )
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct RenderPlan {
+    /// ISO recordings running (scene key and its items).
+    pub iso: Vec<IsoPlan>,
     pub program: Vec<PlanItem>,
     /// Studio mode only.
     pub preview: Option<Vec<PlanItem>>,
@@ -480,10 +526,19 @@ pub struct GpuCompositor {
     pub egui_ids: [egui::TextureId; 2],
     /// Whether the last render drew anything into each canvas.
     pub has_content: [bool; 2],
+    /// When this render was due (set by the render loop); time-stamped
+    /// captures pick the frame shown `CONTENT_DELAY` before it.
+    pub tick_at: Option<std::time::Instant>,
+    /// Per time-stamped source: when the screen showed the frame used last.
+    pub chosen: HashMap<u64, std::time::Instant>,
     sources: HashMap<u64, SourceTexture>,
     nv12: Nv12Converter,
     readback: Vec<ReadbackSlot>,
     readback_counter: u64,
+    /// ISO recordings' and the vertical canvas's targets, by key.
+    iso: HashMap<String, IsoTarget>,
+    /// Registers preview textures of extra canvases with egui.
+    render_state: RenderState,
     /// D3D12 handle for opening the capture's shared textures (zero-copy).
     interop: Option<interop::D3d12Interop>,
     /// Hardware-encoder canvas ring (opened from the encoder's D3D11 device):
@@ -614,10 +669,14 @@ impl GpuCompositor {
             canvases,
             egui_ids,
             has_content: [false; 2],
+            tick_at: None,
+            chosen: HashMap::new(),
             sources: HashMap::new(),
             nv12,
             readback: Vec::new(),
             readback_counter: 0,
+            iso: HashMap::new(),
+            render_state: render_state.clone(),
             interop,
             hw_ring: None,
             hw_counter: 0,
@@ -670,6 +729,7 @@ impl GpuCompositor {
             .chain(plan.preview.iter().flatten())
             .chain(plan.transition.iter().flat_map(|t| t.from.iter()))
             .chain(plan.containers.iter().flat_map(|c| c.items.iter()))
+            .chain(plan.iso.iter().flat_map(|p| p.items.iter()))
             .chain(
                 obs.into_iter()
                     .flat_map(|o| o.from.iter().chain(o.to.iter()).chain(o.output.iter())),
@@ -749,6 +809,68 @@ impl GpuCompositor {
             }
         }
 
+        // ISO recordings: each scene into its own canvas → NV12 → readback.
+        let mut iso = std::mem::take(&mut self.iso);
+        // Gone, or a new size / preview: dropped (and made again).
+        let stale: Vec<String> = iso
+            .iter()
+            .filter(|(k, t)| {
+                !plan.iso.iter().any(|p| {
+                    &p.key == *k
+                        && p.canvas == t.size
+                        && p.out == t.out
+                        && p.preview == t.egui.is_some()
+                })
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in stale {
+            if let Some(t) = iso.remove(&k) {
+                if let Some(id) = t.egui {
+                    self.render_state.renderer.write().free_texture(&id);
+                }
+            }
+        }
+        for p in &plan.iso {
+            if !iso.contains_key(&p.key) {
+                let t = self.new_iso_target(p.canvas, p.out, p.preview);
+                iso.insert(p.key.clone(), t);
+            }
+            let Some(t) = iso.get_mut(&p.key) else {
+                continue;
+            };
+            self.draw(&mut encoder, Target::View(&t.canvas.view), &p.items, None);
+            t.mapping = None;
+            if !p.encode {
+                continue;
+            }
+            t.nv12.encode(&mut encoder);
+            if let Some(i) = t
+                .readback
+                .iter()
+                .position(|s| s.state.load(Ordering::Acquire) == SLOT_FREE)
+            {
+                let (row, y_bytes, _) = t.layout();
+                let (ow, oh) = t.out;
+                let slot = &mut t.readback[i];
+                copy_plane(&mut encoder, &t.nv12.y_tex, &slot.buffer, 0, ow, oh, row);
+                copy_plane(
+                    &mut encoder,
+                    &t.nv12.uv_tex,
+                    &slot.buffer,
+                    y_bytes,
+                    ow / 2,
+                    oh / 2,
+                    row,
+                );
+                slot.state.store(SLOT_PENDING, Ordering::Release);
+                t.counter += 1;
+                slot.order = t.counter;
+                t.mapping = Some(i);
+            }
+        }
+        self.iso = iso;
+
         // Outputs in the plugin host: Program into its feed.
         if self.copy_program_feed(&mut encoder, plan.program_feed.as_deref()) {
             fed = true;
@@ -792,6 +914,24 @@ impl GpuCompositor {
             let _ = self.device.poll(wgpu::Maintain::Wait);
         }
 
+        for t in self.iso.values() {
+            if let Some(i) = t.mapping {
+                let state = t.readback[i].state.clone();
+                t.readback[i]
+                    .buffer
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |result| {
+                        state.store(
+                            if result.is_ok() {
+                                SLOT_READY
+                            } else {
+                                SLOT_FREE
+                            },
+                            Ordering::Release,
+                        );
+                    });
+            }
+        }
         // Map after the submit that contains the copy.
         if let Some(i) = mapping {
             let state = self.readback[i].state.clone();
@@ -810,6 +950,65 @@ impl GpuCompositor {
                 });
         }
         hw_slot
+    }
+
+    /// A canvas's pixels (RGBA, sRGB, no padding) for screenshots. Waits
+    /// for the GPU.
+    pub fn read_canvas(&self, canvas: Canvas) -> Option<(u32, u32, Vec<u8>)> {
+        let (w, h) = self.base;
+        let row = (w * 4).div_ceil(256) * 256;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("screenshot"),
+            size: row as u64 * h as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("screenshot"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.canvases[canvas as usize].texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+        let slice = buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r.is_ok());
+        });
+        let _ = self.device.poll(wgpu::Maintain::Wait);
+        if !rx.recv().unwrap_or(false) {
+            return None;
+        }
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        {
+            let data = slice.get_mapped_range();
+            for y in 0..h as usize {
+                let start = y * row as usize;
+                out.extend_from_slice(&data[start..start + w as usize * 4]);
+            }
+        }
+        buffer.unmap();
+        Some((w, h, out))
     }
 
     /// Redraw scene thumbnails from the items of the last `render` (their
@@ -1095,6 +1294,90 @@ impl GpuCompositor {
         }
     }
 
+    fn new_iso_target(&self, size: (u32, u32), out: (u32, u32), preview: bool) -> IsoTarget {
+        let size = (size.0.max(2) & !1, size.1.max(2) & !1);
+        let out = (out.0.max(2) & !1, out.1.max(2) & !1);
+        let canvas = make_canvas(&self.device, "extra canvas", size);
+        let nv12 = Nv12Converter::new(&self.device, &canvas.texture, &self.sampler, out);
+        let row = padded_row(out.0) as u64;
+        let (y_bytes, uv_bytes) = (row * out.1 as u64, row * (out.1 / 2) as u64);
+        let readback = (0..READBACK_SLOTS + 1)
+            .map(|_| ReadbackSlot {
+                buffer: self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("iso readback"),
+                    size: y_bytes + uv_bytes,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                state: Arc::new(AtomicU8::new(SLOT_FREE)),
+                order: 0,
+            })
+            .collect();
+        let egui = preview.then(|| {
+            self.render_state.renderer.write().register_native_texture(
+                &self.device,
+                &canvas.view,
+                wgpu::FilterMode::Linear,
+            )
+        });
+        IsoTarget {
+            canvas,
+            nv12,
+            readback,
+            counter: 0,
+            mapping: None,
+            size,
+            out,
+            egui,
+        }
+    }
+
+    /// Preview textures of extra canvases: key → (egui texture, size).
+    pub fn iso_previews(&self) -> Vec<(String, egui::TextureId, (u32, u32))> {
+        self.iso
+            .iter()
+            .filter_map(|(k, t)| Some((k.clone(), t.egui?, t.size)))
+            .collect()
+    }
+
+    /// Finished ISO frames (tightly packed NV12), oldest first, by key.
+    pub fn take_iso_frames(&mut self) -> Vec<(String, Vec<u8>)> {
+        if self.iso.is_empty() {
+            return Vec::new();
+        }
+        let _ = self.device.poll(wgpu::Maintain::Poll);
+        let mut out = Vec::new();
+        for (key, t) in &self.iso {
+            let (row, y_bytes, _) = t.layout();
+            let (ow, oh) = (t.out.0 as usize, t.out.1 as usize);
+            let row = row as usize;
+            let mut ready: Vec<usize> = (0..t.readback.len())
+                .filter(|&i| t.readback[i].state.load(Ordering::Acquire) == SLOT_READY)
+                .collect();
+            ready.sort_by_key(|&i| t.readback[i].order);
+            for i in ready {
+                let slot = &t.readback[i];
+                {
+                    let view = slot.buffer.slice(..).get_mapped_range();
+                    let mut frame = Vec::with_capacity(ow * oh * 3 / 2);
+                    for y in 0..oh {
+                        let start = y * row;
+                        frame.extend_from_slice(&view[start..start + ow]);
+                    }
+                    let uv_base = y_bytes as usize;
+                    for y in 0..oh / 2 {
+                        let start = uv_base + y * row;
+                        frame.extend_from_slice(&view[start..start + ow]);
+                    }
+                    out.push((key.clone(), frame));
+                }
+                slot.buffer.unmap();
+                slot.state.store(SLOT_FREE, Ordering::Release);
+            }
+        }
+        out
+    }
+
     /// Newest finished frame as tightly packed NV12, if any.
     pub fn take_nv12(&mut self) -> Option<Vec<u8>> {
         if self.readback.is_empty() {
@@ -1161,8 +1444,15 @@ impl GpuCompositor {
                     }
                 }
             }
+            let slot = match pick_by_time(&frame.times, self.tick_at) {
+                Some((slot, shown)) => {
+                    self.chosen.insert(item.id, shown);
+                    slot
+                }
+                None => frame.slot,
+            };
             if let Some(src) = self.sources.get_mut(&item.id) {
-                src.active = frame.slot.min(src.bind_groups.len().saturating_sub(1));
+                src.active = slot.min(src.bind_groups.len().saturating_sub(1));
                 src.seq = frame.seq;
             }
             return;
@@ -1770,4 +2060,29 @@ mod interop {
             (0, 0)
         }
     }
+}
+
+/// How old (screen time) a time-stamped capture frame is when used: enough
+/// that it has surely arrived and been copied, so the choice never depends
+/// on delivery jitter.
+const CONTENT_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// The newest frame shown at or before `tick − CONTENT_DELAY` (else the
+/// oldest kept). `None` without timestamps.
+fn pick_by_time(
+    times: &[(usize, std::time::Instant)],
+    tick: Option<std::time::Instant>,
+) -> Option<(usize, std::time::Instant)> {
+    let first = *times.first()?;
+    let Some(target) = tick.and_then(|t| t.checked_sub(CONTENT_DELAY)) else {
+        return times.last().copied();
+    };
+    Some(
+        times
+            .iter()
+            .rev()
+            .find(|(_, shown)| *shown <= target)
+            .copied()
+            .unwrap_or(first),
+    )
 }

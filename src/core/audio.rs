@@ -42,6 +42,33 @@ pub struct ChannelFeed {
     pub delay_ms: AtomicU32,
     /// Audio held back for the sync offset (interleaved stereo at `rate`).
     pub delay_ring: Mutex<VecDeque<f32>>,
+    /// Tracks this channel is left out of (bit 0 = track 1). 0: on every
+    /// track, OBS's default for new sources.
+    pub tracks_off: AtomicU32,
+    /// Gain for the monitoring output (f32 bits): volume, 0 when muted. It
+    /// differs from `gain` in "monitor only" (heard, not in the mix).
+    pub monitor_gain: AtomicU32,
+    /// Balance as an offset from center (f32 bits, -0.5 left … 0.5 right;
+    /// 0 = center, so a fresh feed is centered).
+    pub balance_off: AtomicU32,
+    /// Downmix to mono (both sides get the average).
+    pub mono: AtomicBool,
+}
+
+impl ChannelFeed {
+    /// One stereo frame after mono downmix and balance (OBS's "Linear"
+    /// balance: the center keeps both sides at full).
+    pub fn shape(&self, l: f32, r: f32) -> (f32, f32) {
+        let (l, r) = if self.mono.load(Ordering::Relaxed) {
+            let m = (l + r) * 0.5;
+            (m, m)
+        } else {
+            (l, r)
+        };
+        let b = 0.5 + f32::from_bits(self.balance_off.load(Ordering::Relaxed));
+        let b = b.clamp(0.0, 1.0);
+        (l * (2.0 * (1.0 - b)).min(1.0), r * (2.0 * b).min(1.0))
+    }
 }
 
 /// Longest sync offset (ms).
@@ -482,11 +509,21 @@ mod backend {
 
     /// (device, display name) for every input and loopback-capable output.
     pub fn run_monitor(
+        device: Option<&str>,
         feeds: &Arc<Mutex<Vec<Arc<ChannelFeed>>>>,
         stop: &Arc<AtomicBool>,
     ) -> Result<(), String> {
         let host = cpal::default_host();
-        let dev = host.default_output_device().ok_or("no output device")?;
+        // The chosen output by name, else (or if it's gone) the default.
+        let named = device.and_then(|want| {
+            host.output_devices()
+                .ok()?
+                .find(|d| d.name().is_ok_and(|n| n == want))
+        });
+        let dev = match named {
+            Some(d) => d,
+            None => host.default_output_device().ok_or("no output device")?,
+        };
         let cfg = dev.default_output_config().map_err(|e| e.to_string())?;
         let channels = cfg.channels() as usize;
         let rate = cfg.sample_rate().0;
@@ -557,6 +594,7 @@ mod backend {
     }
 
     pub fn run_monitor(
+        _device: Option<&str>,
         _feeds: &Arc<Mutex<Vec<Arc<ChannelFeed>>>>,
         _stop: &Arc<AtomicBool>,
     ) -> Result<(), String> {
@@ -582,6 +620,13 @@ pub struct AudioSource {
     pub muted: bool,
     /// Heard on the monitoring output (headphones).
     pub monitor: bool,
+    /// With `monitor`: heard only, left out of streams and recordings
+    /// (OBS's "Monitor Only (mute output)").
+    pub monitor_only: bool,
+    /// Balance, 0.0 (left) ..= 1.0 (right); 0.5 = center.
+    pub balance: f32,
+    /// Downmix to mono.
+    pub mono: bool,
     /// OBS audio filters (noise suppression, gate, compressor…), run in the
     /// plugin host, in chain order.
     pub filters: Vec<super::capture::ObsFilter>,
@@ -590,6 +635,9 @@ pub struct AudioSource {
     /// In use: plugin sources' channels only while one of their items is
     /// shown (like OBS); inactive channels are silent and not listed.
     pub active: bool,
+    /// Audio tracks it's mixed into (bit 0 = track 1; OBS's "Tracks" in
+    /// Advanced Audio Properties). Outputs pick the tracks they carry.
+    pub tracks: u8,
     meter: Option<MeterTap>,
     /// Samples for the encoder mix (shared with the device callback).
     pub feed: Arc<ChannelFeed>,
@@ -607,9 +655,13 @@ impl AudioSource {
             volume: db_to_lin(volume_db),
             muted: false,
             monitor: false,
+            monitor_only: false,
+            balance: 0.5,
+            mono: false,
             filters: Vec::new(),
             sync_ms: 0,
             active: true,
+            tracks: super::audio_bus::ALL_TRACKS,
             meter: None,
             feed: Arc::new(ChannelFeed::default()),
             display_db: [f32::NEG_INFINITY; 2],
@@ -642,15 +694,33 @@ impl AudioSource {
 
     /// Publish volume/mute (and the sync offset) to the encoder mix.
     pub fn sync_gain(&self) {
-        let gain = if self.muted || !self.active {
+        let heard = if self.muted || !self.active {
             0.0
         } else {
             self.volume
         };
+        // "Monitor only": in the headphones, not in the mix.
+        let gain = if self.monitor && self.monitor_only {
+            0.0
+        } else {
+            heard
+        };
         self.feed.gain.store(gain.to_bits(), Ordering::Relaxed);
+        self.feed
+            .monitor_gain
+            .store(heard.to_bits(), Ordering::Relaxed);
+        self.feed.balance_off.store(
+            (self.balance.clamp(0.0, 1.0) - 0.5).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.feed.mono.store(self.mono, Ordering::Relaxed);
         self.feed
             .delay_ms
             .store(self.sync_ms.min(MAX_SYNC_MS), Ordering::Relaxed);
+        self.feed.tracks_off.store(
+            u32::from(!self.tracks & super::audio_bus::ALL_TRACKS),
+            Ordering::Relaxed,
+        );
     }
 
     pub fn meter_status(&self) -> MeterStatus {
@@ -696,19 +766,32 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    pub fn start() -> Self {
+    /// Play the monitored channels on `device` (an output's name; None:
+    /// the default output).
+    pub fn start(device: Option<String>) -> Self {
         let feeds: Arc<Mutex<Vec<Arc<ChannelFeed>>>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let (f, s) = (feeds.clone(), stop.clone());
         std::thread::Builder::new()
             .name("audio-monitor".into())
             .spawn(move || {
-                if let Err(e) = backend::run_monitor(&f, &s) {
+                if let Err(e) = backend::run_monitor(device.as_deref(), &f, &s) {
                     eprintln!("audio monitoring unavailable: {e}");
                 }
             })
             .ok();
         Self { feeds, stop }
+    }
+
+    /// Output devices that can play monitoring (names).
+    pub fn outputs() -> Vec<String> {
+        list_devices()
+            .into_iter()
+            .filter_map(|d| match d {
+                AudioDevice::Output(n) => Some(n),
+                _ => None,
+            })
+            .collect()
     }
 
     pub fn set_feeds(&self, feeds: Vec<Arc<ChannelFeed>>) {
@@ -732,7 +815,7 @@ fn fill_monitor(out: &mut [f32], channels: usize, rate: u32, feeds: &Mutex<Vec<A
     let frames = out.len() / channels;
     let list = feeds.lock().map(|l| l.clone()).unwrap_or_default();
     for f in list {
-        let gain = f32::from_bits(f.gain.load(Ordering::Relaxed));
+        let gain = f32::from_bits(f.monitor_gain.load(Ordering::Relaxed));
         let src_rate = f.rate.load(Ordering::Relaxed).max(8_000);
         let Ok(mut ring) = f.monitor_ring.lock() else {
             continue;
@@ -750,9 +833,12 @@ fn fill_monitor(out: &mut [f32], channels: usize, rate: u32, feeds: &Mutex<Vec<A
             if k >= avail {
                 break;
             }
-            out[i * channels] += ring[2 * k] * gain;
+            let (l, r) = f.shape(ring[2 * k], ring[2 * k + 1]);
             if channels > 1 {
-                out[i * channels + 1] += ring[2 * k + 1] * gain;
+                out[i * channels] += l * gain;
+                out[i * channels + 1] += r * gain;
+            } else {
+                out[i * channels] += (l + r) * 0.5 * gain;
             }
             pos += step;
         }

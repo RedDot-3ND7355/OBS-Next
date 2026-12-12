@@ -167,6 +167,23 @@ fn rt() -> &'static Mutex<Runtime> {
 /// Generations for imported rings (distinct from display capture's).
 static GENERATION: AtomicU64 = AtomicU64::new(1 << 40);
 
+/// When the last plugin frame arrived (nanos since `EPOCH`, 0 = never).
+/// The render loop lines its ticks up with these arrivals.
+static LAST_FRAME_NS: AtomicU64 = AtomicU64::new(0);
+static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+
+fn epoch() -> std::time::Instant {
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
+
+/// Arrival time of the newest plugin frame, if any.
+pub(crate) fn last_frame_arrival() -> Option<std::time::Instant> {
+    match LAST_FRAME_NS.load(Ordering::Relaxed) {
+        0 => None,
+        ns => epoch().checked_add(Duration::from_nanos(ns)),
+    }
+}
+
 /// OBS Studio install to run plugins from (`None`: plugins unavailable).
 pub fn set_obs_dir(dir: Option<PathBuf>) {
     let Ok(mut rt) = rt().lock() else { return };
@@ -193,14 +210,29 @@ pub fn transition_feeds() -> Option<Arc<SharedTextures>> {
 /// Start an OBS transition source (attached like any plugin source).
 /// `run` numbers this start; `take_transition_ended` asks about it.
 pub fn start_transition(id: u64, duration_ms: u32, run: u64) {
+    start_transition_on(id, duration_ms, run, None, None);
+}
+
+/// `start_transition` between two scene feeds of its own (`attach_feed`
+/// ids: outgoing, incoming), at `size` (the vertical canvas).
+pub fn start_transition_on(
+    id: u64,
+    duration_ms: u32,
+    run: u64,
+    feeds: Option<[u64; 2]>,
+    size: Option<(u32, u32)>,
+) {
     if let Ok(mut rt) = rt().lock() {
         let id = rt.host(id);
+        let feeds = feeds.map(|f| f.map(|i| rt.host(i)));
         send(
             &mut rt,
             &HostCmd::TransitionStart {
                 id,
                 duration_ms,
                 run,
+                feeds,
+                size: size.map(|(w, h)| [w, h]),
             },
         );
     }
@@ -301,10 +333,15 @@ pub fn take_output_events() -> Vec<(u64, OutputState)> {
         .unwrap_or_default()
 }
 
-/// OBS Next's audio mix for outputs in the helper: send it with
-/// `send_audio(id, …)`.
-pub fn attach_program_audio(id: u64) {
-    attach_audio_feed(id, "OBS Next audio mix", true, Vec::new());
+/// OBS Next's audio `track` (1–5) for outputs in the helper: send it
+/// with `send_audio(id, …)`.
+pub fn attach_program_audio(id: u64, track: u8) {
+    attach_audio_feed(
+        id,
+        &format!("OBS Next audio track {track}"),
+        Some(track),
+        Vec::new(),
+    );
 }
 
 /// Plugin sources that produce audio (their mixer channels are created
@@ -611,10 +648,11 @@ pub fn attach_feed(
 /// in the plugin host (`send_audio`) and comes back filtered
 /// (`audio::push_fx_audio`).
 pub fn attach_audio(id: u64, name: &str, filters: Vec<FilterSpec>) {
-    attach_audio_feed(id, name, false, filters);
+    attach_audio_feed(id, name, None, filters);
 }
 
-fn attach_audio_feed(id: u64, name: &str, program: bool, filters: Vec<FilterSpec>) {
+/// `program`: OBS Next's audio track for outputs (see `attach_program_audio`).
+fn attach_audio_feed(id: u64, name: &str, program: Option<u8>, filters: Vec<FilterSpec>) {
     let Ok(mut rt) = rt().lock() else { return };
     if rt.alias.contains_key(&id) {
         detach_locked(&mut rt, id);
@@ -622,7 +660,8 @@ fn attach_audio_feed(id: u64, name: &str, program: bool, filters: Vec<FilterSpec
     let create = HostCmd::CreateAudio {
         id,
         name: name.to_string(),
-        program,
+        program: program.is_some(),
+        track: program.unwrap_or(0),
     };
     rt.sources.insert(
         id,
@@ -936,7 +975,8 @@ fn spawn(rt: &mut Runtime) {
         }
     };
     let (w, h) = super::video::canvas();
-    let fps = super::video::fps_ceil();
+    // Exact rate (e.g. 60000/1001), so libobs ticks with the render loop.
+    let (fps_num, fps_den) = super::video::fps_frac();
     if let Some(port) = audio_port() {
         cmd.arg("--audio-port").arg(port.to_string());
     }
@@ -946,7 +986,7 @@ fn spawn(rt: &mut Runtime) {
         .arg("--canvas")
         .arg(format!("{w}x{h}"))
         .arg("--fps")
-        .arg(fps.to_string());
+        .arg(format!("{fps_num}/{fps_den}"));
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -1212,6 +1252,11 @@ fn handle_event(rt: &mut Runtime, event: HostEvent, process: isize) {
                 return;
             }
             if let Ok(mut f) = e.frame.lock() {
+                // OBS Next's own window capture is feeding this source.
+                if f.native {
+                    return;
+                }
+                f.times.clear();
                 f.data.clear();
                 f.width = shared.width;
                 f.height = shared.height;
@@ -1219,6 +1264,8 @@ fn handle_event(rt: &mut Runtime, event: HostEvent, process: isize) {
                 f.slot = slot;
                 f.seq = f.seq.wrapping_add(1);
             }
+            let ns = epoch().elapsed().as_nanos() as u64;
+            LAST_FRAME_NS.store(ns.max(1), Ordering::Relaxed);
         }
     }
 }

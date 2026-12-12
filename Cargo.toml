@@ -20,6 +20,16 @@ serde_json = "1.0"
 rfd = "0.15"
 # Plugin host: loads libobs (from the user's OBS install) at runtime.
 libloading = "0.8"
+# Screenshots (PNG).
+png = "0.18"
+# Chat emote images (Twitch PNG; Kick PNG / GIF / WebP, first frame).
+image = { version = "0.25", default-features = false, features = ["png", "gif", "webp"] }
+# Chat docks: Twitch / Kick chat over WebSocket (TLS through the OS: SChannel on Windows).
+tungstenite = { version = "0.24", features = ["native-tls"] }
+native-tls = "0.2"
+# Kick sign-in (OAuth 2.1 + PKCE: random verifier, SHA-256 challenge).
+sha2 = "0.10"
+getrandom = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-capture = "1.5"
@@ -58,4 +68,6 @@ win62 = { package = "windows", version = "0.62", features = [
     "Win32_Media_Audio",
     "Win32_Devices_FunctionDiscovery",
     "Win32_UI_Shell_PropertiesSystem",
+    # Stream keys in Windows Credential Manager.
+    "Win32_Security_Credentials",
 ] }

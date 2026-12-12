@@ -41,6 +41,29 @@ struct Shared {
     /// Program or Preview (refreshed every few seconds while it's there,
     /// and once more as it leaves).
     thumbs: Mutex<HashMap<String, Arc<Thumbnail>>>,
+    /// Render numbers for the Stats panel (updated every second).
+    stats: Mutex<RenderStats>,
+    /// Screenshot asked for: canvas and PNG path; the result goes to `shots`.
+    shot_request: Mutex<Option<(Canvas, std::path::PathBuf)>>,
+    shots: Mutex<Vec<Result<std::path::PathBuf, String>>>,
+    /// ISO recordings running, by key (frames from the plan's `iso`).
+    /// Keys "<target>/<name>" take the frames of extra canvas <target>
+    /// (e.g. every vertical output takes "vertical").
+    iso: Mutex<HashMap<String, super::iso::IsoRecorder>>,
+    /// Preview textures of extra canvases (key → texture, size).
+    iso_previews: Mutex<Vec<(String, egui::TextureId, (u32, u32))>>,
+}
+
+/// Render loop numbers over the last second.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RenderStats {
+    pub fps: f64,
+    /// Average / longest time to render a frame (ms).
+    pub avg_render_ms: f64,
+    pub max_render_ms: f64,
+    /// Frames that came more than half a frame late, since start.
+    pub late_total: u64,
+    pub frames_total: u64,
 }
 
 /// How often thumbnails of the scenes on screen are redrawn.
@@ -116,6 +139,11 @@ impl Engine {
             stop: AtomicBool::new(false),
             vcam: Mutex::new(None),
             thumbs: Mutex::new(HashMap::new()),
+            stats: Mutex::new(RenderStats::default()),
+            shot_request: Mutex::new(None),
+            shots: Mutex::new(Vec::new()),
+            iso: Mutex::new(HashMap::new()),
+            iso_previews: Mutex::new(Vec::new()),
         });
 
         let thread = spawn_render(compositor, shared.clone(), ctx.clone());
@@ -260,6 +288,52 @@ impl Engine {
     }
 
     /// Lock the encoders to start/stop sessions.
+    /// Start feeding an ISO recording (the plan's `iso` entry with `key`).
+    pub fn iso_start(&self, key: String, recorder: super::iso::IsoRecorder) {
+        lock(&self.shared.iso).insert(key, recorder);
+    }
+
+    /// Stop ISO recordings (their files are finished in the background);
+    /// returns their files.
+    pub fn iso_stop(&self, keys: &[String]) -> Vec<String> {
+        let mut map = lock(&self.shared.iso);
+        keys.iter()
+            .filter_map(|k| map.remove(k))
+            .map(|r| r.path.clone())
+            .collect()
+    }
+
+    /// The preview texture of extra canvas `key` (e.g. "vertical").
+    pub fn iso_preview(&self, key: &str) -> Option<(egui::TextureId, (u32, u32))> {
+        lock(&self.shared.iso_previews)
+            .iter()
+            .find(|(k, _, _)| k == key)
+            .map(|(_, t, s)| (*t, *s))
+    }
+
+    /// ISO recordings running: (key, alive, frames sent, dropped).
+    pub fn iso_status(&self) -> Vec<(String, bool, u64, u64)> {
+        lock(&self.shared.iso)
+            .iter()
+            .map(|(k, r)| (k.clone(), r.alive(), r.sent, r.dropped))
+            .collect()
+    }
+
+    /// Save a PNG of a canvas after the next frame (see `take_screenshots`).
+    pub fn screenshot(&self, canvas: Canvas, path: std::path::PathBuf) {
+        *lock(&self.shared.shot_request) = Some((canvas, path));
+    }
+
+    /// Finished screenshots (saved file, or why not).
+    pub fn take_screenshots(&self) -> Vec<Result<std::path::PathBuf, String>> {
+        std::mem::take(&mut *lock(&self.shared.shots))
+    }
+
+    /// Render loop numbers (Stats panel).
+    pub fn render_stats(&self) -> RenderStats {
+        *lock(&self.shared.stats)
+    }
+
     pub fn encoders(&self) -> MutexGuard<'_, EncodeManager> {
         lock(&self.shared.encoders)
     }
@@ -313,6 +387,253 @@ fn spawn_render(
         .ok()
 }
 
+/// Nudges the next tick toward half a period after the newest plugin frame
+/// (window / game capture run on libobs's own clock). Without this, the two
+/// 60 Hz clocks drift in and out of phase and frames get shown twice or
+/// skipped. Moves at most 0.5 ms per frame, so it is invisible.
+/// Where in libobs's frame period we render (fraction after its frames
+/// arrive). Early enough that our copy into the Program feed is done well
+/// before libobs's next tick reads it for OBS encoders (half a period left
+/// too little room once our own render time was added), late enough that
+/// the plugin frames have surely arrived.
+const PHASE_TARGET: f64 = 0.25;
+
+fn phase_lock(next: Instant, period: Duration) -> Instant {
+    let Some(arrived) = super::plugin_runtime::last_frame_arrival() else {
+        return next;
+    };
+    // Only while plugin frames are flowing.
+    if arrived.elapsed() > period * 3 {
+        return next;
+    }
+    let p = period.as_secs_f64();
+    let since = if next >= arrived {
+        (next - arrived).as_secs_f64()
+    } else {
+        -(arrived - next).as_secs_f64()
+    };
+    // Phase of our tick within the plugin's frame period, in [-p/2, p/2)
+    // around the target.
+    let err = (since - p * PHASE_TARGET).rem_euclid(p);
+    let err = if err >= p / 2.0 { err - p } else { err };
+    let step = (err * 0.1).clamp(-0.0005, 0.0005);
+    if step >= 0.0 {
+        next.checked_sub(Duration::from_secs_f64(step))
+            .unwrap_or(next)
+    } else {
+        next + Duration::from_secs_f64(-step)
+    }
+}
+
+/// One source's frame pacing as seen by the render loop.
+#[derive(Default)]
+struct SourcePacing {
+    seq: u64,
+    size: (u32, u32),
+    /// Renders by how many captured frames the source moved since the last
+    /// one (index 9 = 9 or more). Evenly paced: one bucket only (1 for
+    /// libobs sources, 4 for display capture on a 240 Hz screen at 60 fps).
+    steps: [u32; 10],
+    /// Time-stamped captures: screen time of the frame used last, and how
+    /// far (ms, rounded) the picture moved per render.
+    shown: Option<Instant>,
+    content: std::collections::BTreeMap<u32, u32>,
+}
+
+/// Frame pacing numbers, appended to frame-timing.log every 5 s, so stutter
+/// can be measured instead of guessed.
+struct Pacing {
+    since: Instant,
+    last_tick: Option<Instant>,
+    ticks: u32,
+    late: u32,
+    worst_gap: Duration,
+    /// Our tick's offset after the last plugin frame arrival (ms): min, max.
+    phase: Option<(f64, f64)>,
+    /// Longest render (tick start → done), ms.
+    worst_work: f64,
+    /// Stats panel: this second's frames, render time sum and max, and
+    /// totals.
+    sec_start: Instant,
+    sec_frames: u32,
+    sec_work: f64,
+    sec_max: f64,
+    late_total: u64,
+    frames_total: u64,
+    sources: HashMap<u64, SourcePacing>,
+    file: Option<std::fs::File>,
+}
+
+impl Pacing {
+    fn new() -> Self {
+        let file = std::fs::File::create(crate::app_config_dir().join("frame-timing.log")).ok();
+        Self {
+            since: Instant::now(),
+            last_tick: None,
+            ticks: 0,
+            late: 0,
+            worst_gap: Duration::ZERO,
+            phase: None,
+            worst_work: 0.0,
+            sec_start: Instant::now(),
+            sec_frames: 0,
+            sec_work: 0.0,
+            sec_max: 0.0,
+            late_total: 0,
+            frames_total: 0,
+            sources: HashMap::new(),
+            file,
+        }
+    }
+
+    fn tick(&mut self, plan: &RenderPlan, period: Duration) {
+        let now = Instant::now();
+        if let Some(prev) = self.last_tick {
+            let gap = now - prev;
+            self.worst_gap = self.worst_gap.max(gap);
+            if gap > period * 3 / 2 {
+                self.late += 1;
+                self.late_total += 1;
+            }
+        }
+        self.last_tick = Some(now);
+        self.ticks += 1;
+        if let Some(arrived) = super::plugin_runtime::last_frame_arrival() {
+            if now.saturating_duration_since(arrived) < period * 3 {
+                let p = period.as_secs_f64() * 1000.0;
+                let ms = now.saturating_duration_since(arrived).as_secs_f64() * 1000.0 % p;
+                let (lo, hi) = self.phase.unwrap_or((ms, ms));
+                self.phase = Some((lo.min(ms), hi.max(ms)));
+            }
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        for item in plan.program.iter().chain(plan.preview.iter().flatten()) {
+            if !seen.insert(item.id) {
+                continue;
+            }
+            let Ok(f) = item.frame.try_lock() else {
+                continue;
+            };
+            if f.shared.is_none() && f.data.is_empty() {
+                continue;
+            }
+            let (seq, size) = (f.seq, (f.width, f.height));
+            drop(f);
+            let p = self.sources.entry(item.id).or_insert_with(|| SourcePacing {
+                seq,
+                size,
+                ..Default::default()
+            });
+            let step = seq.wrapping_sub(p.seq).min(9) as usize;
+            p.steps[step] += 1;
+            p.seq = seq;
+            p.size = size;
+        }
+
+        if self.since.elapsed() >= Duration::from_secs(5) {
+            self.flush();
+        }
+    }
+
+    /// The render of this tick is done.
+    fn done(&mut self, chosen: &HashMap<u64, Instant>, shared: &Shared) {
+        if let Some(t) = self.last_tick {
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            self.sec_frames += 1;
+            self.frames_total += 1;
+            self.sec_work += ms;
+            self.sec_max = self.sec_max.max(ms);
+        }
+        let secs = self.sec_start.elapsed().as_secs_f64();
+        if secs >= 1.0 {
+            *lock(&shared.stats) = RenderStats {
+                fps: self.sec_frames as f64 / secs,
+                avg_render_ms: self.sec_work / self.sec_frames.max(1) as f64,
+                max_render_ms: self.sec_max,
+                late_total: self.late_total,
+                frames_total: self.frames_total,
+            };
+            self.sec_start = Instant::now();
+            self.sec_frames = 0;
+            self.sec_work = 0.0;
+            self.sec_max = 0.0;
+        }
+        for (id, &shown) in chosen {
+            let p = self.sources.entry(*id).or_default();
+            if let Some(prev) = p.shown {
+                if shown >= prev {
+                    let ms = (shown - prev).as_secs_f64() * 1000.0;
+                    *p.content.entry(ms.round() as u32).or_default() += 1;
+                }
+            }
+            p.shown = Some(shown);
+        }
+        if let Some(t) = self.last_tick {
+            self.worst_work = self.worst_work.max(t.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+
+    fn flush(&mut self) {
+        use std::io::Write;
+        let secs = self.since.elapsed().as_secs_f64();
+        let mut out = format!(
+            "{:.0} fps rendered, {} late ticks, worst gap {:.1} ms, longest render {:.1} ms{}\n",
+            self.ticks as f64 / secs,
+            self.late,
+            self.worst_gap.as_secs_f64() * 1000.0,
+            self.worst_work,
+            self.phase
+                .map(|(lo, hi)| format!(", after libobs frames {lo:.1}–{hi:.1} ms"))
+                .unwrap_or_default()
+        );
+        let mut ids: Vec<_> = self.sources.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let Some(p) = self.sources.get_mut(&id) else {
+                continue;
+            };
+            if p.steps[1..].iter().any(|&n| n > 0) {
+                let steps: Vec<String> = p
+                    .steps
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &n)| n > 0)
+                    .map(|(i, n)| format!("{i}{}: {n}", if i == 9 { "+" } else { "" }))
+                    .collect();
+                out += &format!(
+                    "  source {id} {}x{}: frames moved per render {}\n",
+                    p.size.0,
+                    p.size.1,
+                    steps.join(" | ")
+                );
+            }
+            if !p.content.is_empty() {
+                let steps: Vec<String> = p
+                    .content
+                    .iter()
+                    .map(|(ms, n)| format!("{ms} ms: {n}"))
+                    .collect();
+                out += &format!(
+                    "  source {id}: screen time moved per render {}\n",
+                    steps.join(" | ")
+                );
+            }
+            p.steps = [0; 10];
+            p.content.clear();
+        }
+        if let Some(f) = self.file.as_mut() {
+            let _ = f.write_all(out.as_bytes());
+        }
+        self.since = Instant::now();
+        self.ticks = 0;
+        self.late = 0;
+        self.worst_gap = Duration::ZERO;
+        self.worst_work = 0.0;
+        self.phase = None;
+    }
+}
+
 fn render_loop(mut compositor: GpuCompositor, shared: Arc<Shared>, ctx: egui::Context) {
     // Settings → Video frame rate (the thread restarts when it changes).
     let period = Duration::from_secs_f64(1.0 / super::video::fps());
@@ -322,9 +643,13 @@ fn render_loop(mut compositor: GpuCompositor, shared: Arc<Shared>, ctx: egui::Co
     // The plan of the last frame (its scenes' thumbnails are taken once
     // more when they leave Program / Preview).
     let mut last: Option<RenderPlan> = None;
+    let mut pacing = Pacing::new();
 
     while !shared.stop.load(Ordering::SeqCst) {
         let plan = lock(&shared.plan).clone();
+        compositor.tick_at = Some(next);
+        compositor.chosen.clear();
+        pacing.tick(&plan, period);
         let (active, cpu_frames, hw_ring) = {
             let enc = lock(&shared.encoders);
             (enc.is_active(), enc.needs_cpu_frames(), enc.hw_ring())
@@ -397,7 +722,57 @@ fn render_loop(mut compositor: GpuCompositor, shared: Arc<Shared>, ctx: egui::Co
         shared.frame_done.notify_all();
         ctx.request_repaint();
 
+        pacing.done(&compositor.chosen, &shared);
+        {
+            let previews = compositor.iso_previews();
+            let mut p = lock(&shared.iso_previews);
+            if *p != previews {
+                *p = previews;
+            }
+        }
+        let iso_frames = compositor.take_iso_frames();
+        if !iso_frames.is_empty() {
+            let mut map = lock(&shared.iso);
+            for (key, frame) in iso_frames {
+                if let Some(r) = map.get_mut(&key) {
+                    r.push(frame);
+                    continue;
+                }
+                // Several outputs on one extra canvas: a copy each.
+                let prefix = format!("{key}/");
+                let mut takers: Vec<&mut super::iso::IsoRecorder> = map
+                    .iter_mut()
+                    .filter(|(k, _)| k.starts_with(&prefix))
+                    .map(|(_, r)| r)
+                    .collect();
+                if let Some(last) = takers.pop() {
+                    for r in takers {
+                        r.push(frame.clone());
+                    }
+                    last.push(frame);
+                }
+            }
+        }
+        let shot = lock(&shared.shot_request).take();
+        if let Some((canvas, path)) = shot {
+            let result = match compositor.read_canvas(canvas) {
+                Some((w, h, rgba)) => {
+                    // Encoding takes a while: off the render thread.
+                    let shared = shared.clone();
+                    std::thread::spawn(move || {
+                        let r = write_png(&path, w, h, &rgba).map(|_| path);
+                        lock(&shared.shots).push(r);
+                    });
+                    None
+                }
+                None => Some(Err("couldn't read the canvas".to_string())),
+            };
+            if let Some(r) = result {
+                lock(&shared.shots).push(r);
+            }
+        }
         next += period;
+        next = phase_lock(next, period);
         let now = Instant::now();
         if next > now {
             std::thread::sleep(next - now);
@@ -406,4 +781,18 @@ fn render_loop(mut compositor: GpuCompositor, shared: Arc<Shared>, ctx: egui::Co
             next = now;
         }
     }
+}
+
+/// RGBA (sRGB) pixels → PNG file.
+fn write_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(rgba).map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())
 }

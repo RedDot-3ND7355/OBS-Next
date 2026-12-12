@@ -39,7 +39,13 @@ impl ObsNextApp {
         if from == video::canvas() || fw <= 0.0 || fh <= 0.0 {
             return;
         }
-        for scene in &mut self.compositor.scenes {
+        // Vertical scenes have their own canvas.
+        for scene in self
+            .compositor
+            .scenes
+            .iter_mut()
+            .filter(|s| s.size.is_none())
+        {
             for item in &mut scene.items {
                 if let Some(t) = item.transform {
                     item.transform = Some(match item.source.kind {

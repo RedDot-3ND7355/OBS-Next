@@ -226,16 +226,21 @@ fn read_fps(ini: &HashMap<String, HashMap<String, String>>) -> Option<(u32, u32)
 
 fn map_encoder(obs_id: &str) -> String {
     let id = obs_id.to_lowercase();
-    if id.contains("nvenc") {
+    let vendor = if id.contains("nvenc") {
         "NVENC"
     } else if id.contains("amf") || id.contains("amd") {
         "AMF"
     } else if id.contains("qsv") || id.contains("quicksync") {
         "QSV"
     } else {
-        "x264"
+        return "x264".to_string();
+    };
+    // GPU HEVC encoders (e.g. "jim_hevc_nvenc", "h265_texture_amf").
+    if id.contains("hevc") || id.contains("h265") {
+        format!("{vendor} HEVC")
+    } else {
+        vendor.to_string()
     }
-    .to_string()
 }
 
 pub fn read_profile(entry: &ProfileEntry) -> ProfileSettings {

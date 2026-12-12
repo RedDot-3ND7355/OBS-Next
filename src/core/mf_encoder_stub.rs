@@ -27,6 +27,8 @@ pub struct SessionParams {
     pub size: (u32, u32),
     pub bitrate_kbps: u32,
     pub keyint_sec: u32,
+    /// HEVC (H.265) instead of H.264.
+    pub hevc: bool,
 }
 
 impl HwVideo {
@@ -38,6 +40,7 @@ impl HwVideo {
 pub fn spawn_session(
     _hw: Arc<HwVideo>,
     _params: SessionParams,
+    _rate: Arc<std::sync::atomic::AtomicU32>,
     _out: Box<dyn Write + Send>,
     _on_first_input: Box<dyn FnOnce() + Send>,
 ) -> Result<SyncSender<usize>, String> {

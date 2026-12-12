@@ -34,10 +34,13 @@ impl ObsNextApp {
         );
         ui.allocate_rect(canvas_area, Sense::hover());
 
-        if self.studio_mode {
-            self.studio_canvases(ui, canvas_area);
-        } else {
-            self.program_canvas(ui, canvas_area);
+        // A vertical scene picked: the vertical canvas, to edit it.
+        if !self.vertical_main_canvas(ui, canvas_area) {
+            if self.studio_mode {
+                self.studio_canvases(ui, canvas_area);
+            } else {
+                self.program_canvas(ui, canvas_area);
+            }
         }
 
         ui.add_space(14.0);
@@ -132,11 +135,31 @@ impl ObsNextApp {
         );
         let id = ui.make_persistent_id("canvas_opts_popup");
         let show_safe = &mut self.show_safe_areas;
+        let mut open = None;
         widgets::popup_menu(ui, &resp, id, PopupCloseBehavior::CloseOnClick, |ui| {
             if widgets::menu_check(ui, *show_safe, "Safe areas & center guide").clicked() {
                 *show_safe = !*show_safe;
             }
+            widgets::menu_separator(ui);
+            widgets::menu_label(ui, "PROJECTORS");
+            for kind in [
+                super::projectors::ProjectorKind::Program,
+                super::projectors::ProjectorKind::Preview,
+                super::projectors::ProjectorKind::Multiview,
+            ] {
+                let label = match kind {
+                    super::projectors::ProjectorKind::Program => "Program projector",
+                    super::projectors::ProjectorKind::Preview => "Preview projector",
+                    super::projectors::ProjectorKind::Multiview => "Multiview",
+                };
+                if widgets::menu_item(ui, Some(Icon::Monitor), label).clicked() {
+                    open = Some(kind);
+                }
+            }
         });
+        if let Some(kind) = open {
+            self.open_projector(kind);
+        }
     }
 
     fn studio_canvases(&mut self, ui: &mut Ui, area: Rect) {
@@ -230,15 +253,119 @@ impl ObsNextApp {
             Icon::Transition,
             fg,
         );
+        let kind = match self.transition.kind {
+            TransitionKind::Cut => "Cut",
+            TransitionKind::Fade => "Fade",
+            TransitionKind::Move => "Move",
+            TransitionKind::Obs => self
+                .obs_transition
+                .as_ref()
+                .map(|t| t.name.as_str())
+                .unwrap_or("Transition"),
+        };
+        let kind: String = kind.chars().take(9).collect();
         p.text(
             btn.center() + vec2(0.0, 14.0),
             Align2::CENTER_CENTER,
-            "Cut",
+            kind,
             font_sb(12.5),
             fg,
         );
-        if enabled && resp.on_hover_text("Send preview to program").clicked() {
+        if enabled
+            && self.tbar.is_none()
+            && resp
+                .on_hover_text("Send Preview to Program with the chosen transition")
+                .clicked()
+        {
             self.transition();
+        }
+
+        // Quick transitions: always a cut / a short fade.
+        let quick_w = 34.0;
+        for (k, (label, fade, tip)) in [
+            ("Cut", false, "Cut to Preview now"),
+            ("Fade", true, "Quick 300 ms fade to Preview"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = Rect::from_min_size(
+                pos2(
+                    btn.center().x - quick_w - 2.0 + k as f32 * (quick_w + 4.0),
+                    btn.top() - 34.0,
+                ),
+                vec2(quick_w, 26.0),
+            );
+            let qr = ui.interact(r, ui.id().with(("quick_tr", k)), Sense::click());
+            let p = ui.painter();
+            let hot = enabled && qr.hovered();
+            p.rect(
+                r,
+                6.0,
+                if hot { SURFACE_HI } else { SURFACE },
+                Stroke::new(1.0, BORDER),
+                StrokeKind::Inside,
+            );
+            p.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                label,
+                font(11.5),
+                if enabled { TEXT } else { MUTED },
+            );
+            if enabled && self.tbar.is_none() && qr.on_hover_text(tip).clicked() {
+                self.quick_transition(fade);
+            }
+        }
+
+        // T-bar: pull down to fade Preview in by hand.
+        let bar_top = btn.bottom() + 14.0;
+        let bar_bottom = left.bottom().min(bar_top + 180.0);
+        if bar_bottom - bar_top > 60.0 {
+            let track = Rect::from_min_max(
+                pos2(btn.center().x - 5.0, bar_top),
+                pos2(btn.center().x + 5.0, bar_bottom),
+            );
+            let hit = track.expand2(vec2(14.0, 6.0));
+            let tr = ui.interact(hit, ui.id().with("tbar"), Sense::drag());
+            let t = self.tbar.unwrap_or(0.0);
+            let p = ui.painter();
+            p.rect_filled(track, 5.0, SUNKEN);
+            p.rect_stroke(track, 5.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+            let fill = Rect::from_min_max(
+                track.min,
+                pos2(track.max.x, track.top() + track.height() * t),
+            );
+            p.rect_filled(fill, 5.0, ACCENT.linear_multiply(0.7));
+            let handle = Rect::from_center_size(
+                pos2(track.center().x, track.top() + track.height() * t),
+                vec2(30.0, 12.0),
+            );
+            p.rect(
+                handle,
+                4.0,
+                if tr.hovered() || tr.dragged() {
+                    TEXT
+                } else {
+                    TEXT_DIM
+                },
+                Stroke::new(1.0, BORDER_HI),
+                StrokeKind::Inside,
+            );
+            if enabled || self.tbar.is_some() {
+                if tr.dragged() {
+                    if let Some(pos) = tr.interact_pointer_pos() {
+                        let t = (pos.y - track.top()) / track.height();
+                        self.tbar_move(t);
+                    }
+                }
+                if tr.drag_stopped() {
+                    self.tbar_release();
+                }
+                tr.on_hover_text(
+                    "T-bar: drag down to blend Preview in; let go past the middle to keep it",
+                );
+            }
         }
     }
 
