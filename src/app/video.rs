@@ -163,6 +163,60 @@ impl ObsNextApp {
                                 }
                             });
                         ui.end_row();
+
+                        // Downscale filter (canvas → output).
+                        ui.label(RichText::new("Downscale filter").color(TEXT_DIM));
+                        egui::ComboBox::from_id_salt("video_downscale")
+                            .selected_text(draft.downscale.label())
+                            .width(130.0)
+                            .show_ui(ui, |ui| {
+                                for f in video::ScaleFilter::DOWNSCALE {
+                                    ui.selectable_value(&mut draft.downscale, f, f.label());
+                                }
+                            })
+                            .response
+                            .on_hover_text(
+                                "How the canvas is scaled to the output resolution (built-in \
+                                 encoders, OBS encoders and the virtual camera). Bicubic is OBS's \
+                                 default; Lanczos is sharpest; Area suits big reductions. No \
+                                 effect when output and canvas are the same size.",
+                            );
+                        ui.end_row();
+
+                        // Colour space and range (OBS: Advanced → Video).
+                        ui.label(RichText::new("Color space").color(TEXT_DIM));
+                        egui::ComboBox::from_id_salt("video_color_space")
+                            .selected_text(draft.color_space.label())
+                            .width(130.0)
+                            .show_ui(ui, |ui| {
+                                for c in video::ColorSpace::ALL {
+                                    ui.selectable_value(&mut draft.color_space, c, c.label());
+                                }
+                            })
+                            .response
+                            .on_hover_text(
+                                "How colours are encoded in streams, recordings and the virtual \
+                                 camera. Rec. 709 is right for nearly everything; Rec. 601 for \
+                                 older SD workflows; sRGB keeps Rec. 709 colours with the sRGB \
+                                 curve (like OBS).",
+                            );
+                        ui.end_row();
+                        ui.label(RichText::new("Color range").color(TEXT_DIM));
+                        egui::ComboBox::from_id_salt("video_color_range")
+                            .selected_text(draft.color_range.label())
+                            .width(130.0)
+                            .show_ui(ui, |ui| {
+                                for r in video::ColorRange::ALL {
+                                    ui.selectable_value(&mut draft.color_range, r, r.label());
+                                }
+                            })
+                            .response
+                            .on_hover_text(
+                                "Limited (16–235) is what video players and platforms expect. \
+                                 Full (0–255) only if everything downstream is set for it, or \
+                                 blacks and whites look washed out or crushed.",
+                            );
+                        ui.end_row();
                     });
             });
 

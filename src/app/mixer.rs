@@ -366,7 +366,7 @@ fn channel_strip(
     painter.galley(inner.left_top(), name, TEXT);
     // Device line (replaces the static "dB" caption): live dot + device name.
     let status = src.meter_status();
-    let (dot, dev_color, tip) = match &status {
+    let (dot, mut dev_color, mut tip) = match &status {
         MeterStatus::Running => (LIVE, TEXT_DIM, src.device.label()),
         MeterStatus::Starting => (WARN, MUTED, "Connecting…".to_string()),
         MeterStatus::Idle => (
@@ -378,10 +378,27 @@ fn channel_strip(
     };
     let dev_y = inner.top() + 34.0;
     painter.circle_filled(pos2(inner.left() + 3.5, dev_y), 3.5, dot);
-    let dev_text = match &status {
+    let mut dev_text = match &status {
         MeterStatus::Error(_) => "Device error".to_string(),
         _ => src.device.label(),
     };
+    // Filters on, but no filtered audio coming back: say so (what's heard
+    // and recorded is the raw audio then).
+    let fx_on =
+        src.filters.iter().any(|f| f.enabled) && !matches!(src.device, AudioDevice::Plugin(_));
+    if fx_on && status == MeterStatus::Running {
+        match crate::core::audio::fx_running(&src.feed) {
+            Some(true) => tip = format!("{tip}\nFilters: running"),
+            _ => {
+                dev_text = "Filters not running".to_string();
+                dev_color = WARN;
+                tip = "This channel's filters aren't processing its audio, so the raw \
+                       audio is used. They run in the plugin host: check Settings → \
+                       Plugins (OBS Studio found, plugin host running)."
+                    .to_string();
+            }
+        }
+    }
     let dev_galley = widgets::elided(ui, &dev_text, font(11.5), dev_color, inner.width() - 44.0);
     let dev_rect = Rect::from_min_size(
         pos2(inner.left() + 11.0, dev_y - dev_galley.size().y / 2.0),

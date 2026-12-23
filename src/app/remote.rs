@@ -128,6 +128,7 @@ const REQUESTS: &[&str] = &[
     "PauseRecord",
     "ResumeRecord",
     "ToggleRecordPause",
+    "SplitRecordFile",
     "GetReplayBufferStatus",
     "StartReplayBuffer",
     "StopReplayBuffer",
@@ -146,6 +147,7 @@ fn input_kind(kind: &CaptureKind) -> String {
         CaptureKind::Obs { type_id } => type_id.clone(),
         CaptureKind::Scene { .. } => "scene".into(),
         CaptureKind::Group { .. } => "group".into(),
+        CaptureKind::InputOverlay { .. } => "obs_next_input_overlay".into(),
     }
 }
 
@@ -1219,6 +1221,16 @@ impl ObsNextApp {
             }
             "PauseRecord" | "ResumeRecord" | "ToggleRecordPause" => {
                 self.toggle_record_pause();
+                Reply::done()
+            }
+            "SplitRecordFile" if self.record_started.is_none() => {
+                Reply::err(status::OUTPUT_NOT_RUNNING, "Not recording")
+            }
+            "SplitRecordFile" if self.is_record_paused() => {
+                Reply::err(status::OUTPUT_PAUSED, "Recording is paused")
+            }
+            "SplitRecordFile" => {
+                self.split_recording();
                 Reply::done()
             }
             "GetReplayBufferStatus" => {

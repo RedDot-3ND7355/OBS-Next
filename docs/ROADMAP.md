@@ -241,8 +241,10 @@ on real hardware · `[ ]` planned
       back to OBS's frames while the window isn't found (e.g. an elevated
       app when OBS Next isn't admin). Cursor shows whenever it's over the
       window (OBS hides it unless the window is in front)
-- [ ] Smooth window captures with OBS filters too: feed OBS Next's own
-      frames through the source's filter chain in the plugin host
+- [~] Smooth window captures with OBS filters too: OBS Next captures the
+      window itself and the image goes through a copy of the source's
+      filters in the plugin host (a feed, like filtered scenes); filter
+      edits go to both. OBS's own frames show until it's running
 - [x] Recordings/streams with OBS encoders: renders now land a quarter
       frame (not half) after libobs's frames, so the copy into the Program
       feed finishes well before libobs's next tick reads it (stutter in
@@ -268,6 +270,46 @@ on real hardware · `[ ]` planned
       browser edges aren't darkened twice. Scenes/groups with filters keep
       their (premultiplied) image as is in the helper
 
+- [x] Browser sources keep a real browser profile: the plugin host's plugin
+      data lives in %APPDATA%\OBS-Next\plugin_config (was the temp folder),
+      and obs-browser's profile is copied once from OBS Studio's (cookies,
+      local storage, site permissions; no caches), so overlays have the logins
+      and saved settings they had in OBS. Pages' console.log lines now go to
+      plugin-host.log (up to 2000 per run) to diagnose overlays
+- [x] Input overlays work (aim.bnsbuddy.com controller overlay via the
+      Gamepad API; keyboard/mouse overlay via its companion app on
+      127.0.0.1:17833): fixed by the real browser profile above
+- [x] Input Overlay source (Add Source → Input Overlay), drawn by OBS Next
+      itself so it keeps working while a game has focus. Layouts: keyboard +
+      mouse, compact WASD + mouse, mouse, Xbox controller, PlayStation
+      controller; size and colours in Properties. Shows the mouse wheel
+      scrolling and a dot following mouse movement
+- [x] Input Overlay "Style": OBS Next (above) or Aim Trainer, the trainer's
+      own overlay design (overlay.html / overlaykbm.html) drawn natively
+      (`trainer_overlay`: the pages' canvas code ported onto a small path
+      rasterizer). Controller (PlayStation / Xbox), keyboard & mouse (full /
+      compact / mouse only) with the movement pad (trail, velocity arrow,
+      speed bar), accent colour. The 3D versions stay web pages
+- [x] Input Overlay frames drawn on the compositor's frame clock (the
+      render thread publishes its next frame time; the overlay draws for that
+      moment, just before it)
+- [x] Aim Trainer style: static layer (keys, mouse body, pad) and text
+      glyphs cached, so a moving frame costs ~1 ms at size 1.5 (was ~3 ms);
+      the frame clock wakes earlier right after a slow frame
+- [x] One shared input reader (`global_input`): keyboard and mouse through
+      Raw Input (like the AimTrainerKbmOverlay companion: works while any
+      game is focused, raw mouse deltas, wheel), controllers through XInput
+      and HID (PlayStation pads over USB/Bluetooth without Steam, generic
+      pads), mapped to the browser's standard gamepad layout
+- [x] The trainer's overlays served by OBS Next (`overlay_server`, from
+      overlays/ in this repo) on 127.0.0.1:17833 (17834/17835 if taken),
+      replacing the companion app: /overlaykbm, /overlaykbm3d (same `kbm`
+      WebSocket messages), /overlay, /overlay3d (controllers fed by OBS Next
+      through a small getGamepads script, so they work unfocused).
+      /api/overlay/* forwarded to aim.bnsbuddy.com for PB alerts (polling;
+      the live stream endpoint isn't forwarded). Starts when a scene has a
+      browser source pointing at one of these pages
+
 ### B. Complete the OBS importer
 - [~] Profile import: video settings (base/output resolution, frame rate)
 - [~] Audio devices by device (OBS's Windows endpoint ids → device names),
@@ -277,10 +319,15 @@ on real hardware · `[ ]` planned
 - [~] Hotkeys: switch scene, show/hide item, mute/unmute, push-to-talk/-mute,
       start/stop streaming & recording, Studio Mode, transition
 - [~] Import report: what came over and what didn't (and why)
-- [ ] Profile import: recording format and split settings, reconnect
-      settings, replay buffer length (OBS Next has these now; the importer
-      doesn't bring them over yet), audio sample rate, stream delay
-      (listed in the report until then)
+- [~] Profile import: recording format (MKV/MP4/MOV; OBS's hybrid and
+      fragmented MP4 → fragmented MP4; FLV/TS/HLS → MKV, noted), file
+      splitting by time or size, "Automatically remux to MP4", replay buffer
+      (on + length, saving next to the recordings) and reconnect settings
+      (on/off, retry delay, max tries; only keys the profile has). Shown in
+      the import preview and the report
+- [~] Profile import: audio sample rate (44.1 / 48 kHz), stream delay
+      (on with its seconds, or off), manual file splitting and its
+      "Split Recording" hotkey
 - [~] Audio sync offsets come over with the mixer channels (delays only)
 - [~] Tracks per source (OBS `mixers` bit mask → the channel's tracks)
 - [x] Balance (`balance`, see E)
@@ -290,12 +337,22 @@ on real hardware · `[ ]` planned
 - [~] Choosable base (canvas) and output (scaled) resolution and frame rate,
       including 29.97/59.94; saved per profile; imported from OBS profiles;
       scenes rescale with the canvas; locked while live
-- [ ] Better downscaling for software encoding (bicubic/Lanczos; hardware
-      encoding already scales on the GPU's video engine)
-- [ ] Downscale filter choice; color format, color space and range
+- [~] Downscale filter choice (Settings → Video → Downscale filter:
+      Bilinear, Area, Bicubic (default, like OBS), Lanczos), imported from
+      OBS profiles (`ScaleType`). Used where the canvas is scaled to the
+      output in the NV12 converter (built-in FFmpeg encoding, virtual
+      camera, ISO / vertical outputs) and by libobs for OBS encoders. The
+      Media Foundation GPU encoders keep scaling on the video engine
+- [~] Color format, color space and range: Settings → Video picks Rec. 709
+      / Rec. 601 / sRGB and Limited / Full range, used by the GPU NV12
+      conversion, the hardware encoder, FFmpeg's colour tags, ISO recordings
+      and OBS encoders; imported from an OBS profile. Format stays NV12 (HDR
+      and 10-bit formats are reported on import, not converted)
 - [~] Blend modes per item (Normal, Additive, Subtract, Screen, Multiply,
       Lighten, Darken), imported from OBS, set in Edit Transform
-- [ ] Scale filtering per item
+- [~] Scale filtering per item (Edit Transform → Scale filtering: Bilinear,
+      Point, Bicubic, Lanczos, Area), saved with the scene and imported from
+      OBS (`scale_filter`). Shaders checked in WebGPU on a test image
 - [x] Vertical canvas (9:16), native: Settings → Video → "Vertical canvas"
       (on, 1080×1920 / 720×1280 / 1440×2560). Vertical scenes (Scenes panel
       "Add vertical scene" button, or a scene's menu → "Vertical canvas
@@ -344,7 +401,8 @@ on real hardware · `[ ]` planned
 - [x] Real scene thumbnails: each scene card shows the last frame the scene
       had on Program/Preview (384 px wide; every 3 s while on screen, see
       D); scenes not shown yet say so instead of placeholder art
-- [ ] Keep thumbnails between runs (save them as small images on exit)
+- [~] Keep thumbnails between runs: saved as small PNGs per collection on
+      exit, shown until each scene draws a fresh one
 
 ### D. Recording and streaming
 - [x] Replay buffer: a "Replay Buffer" output (Settings → Output → Add;
@@ -434,7 +492,23 @@ on real hardware · `[ ]` planned
       (was every 0.5 s, and the cards showed the live canvas), one more as a
       scene leaves the screen, and the new scene's first one 0.5 s after
 
-- [ ] Stream delay (OBS's Advanced → Stream Delay)
+- [~] Stream delay (Settings → Stream → Stream delay, 1–1800 s; OBS's
+      Advanced → Stream Delay). Built-in encoders: each delayed stream
+      goes to a local relay that holds it and sends it on N s later with
+      an FFmpeg that only copies (first seconds pre-rolled so FFmpeg's
+      probing doesn't add to the delay); a relay that can't send ends the
+      stream (reconnect takes over). OBS encoders: libobs's own delay
+      (keeps the cutoff point across reconnects). Stop: the stream goes on
+      until the delay has played out; pressing the button again ends it
+      at once. Vertical streams delayed too
+- [~] Manual file splitting: Split next to Pause, "Split recording file"
+      hotkey, obs-websocket SplitRecordFile. Built-in encoders start the
+      new file before closing the old one (no gap); OBS encoders use
+      libobs's split (recordings are always started ready for it)
+- [~] Audio sample rate for streams and recordings (Settings → Audio →
+      Format: 48 or 44.1 kHz). The mixer stays at 48 kHz; built-in
+      encoders convert when encoding, the plugin host runs libobs at the
+      chosen rate and converts what it sends back to 48 kHz
 
 ### E. Audio
 - [x] Mixer with many channels: strips keep a minimum width (96 px) and
@@ -532,7 +606,12 @@ on real hardware · `[ ]` planned
       ring follows whatever has focus (every widget, built-in or custom;
       some had none), a mouse press hides it; Help lists the shortcuts. [ ] Translations
 
-- [ ] Export / back up settings, profiles and collections in one file
+- [~] Export / back up settings, profiles and collections in one file:
+      Settings → General → Backup exports settings, every profile and
+      collection and the panel layout as one `.obsnext-backup` file (stream
+      keys only if ticked). Restore adds/replaces same-named profiles and
+      collections, reloads everything live, puts keys back in Credential
+      Manager, and saves the current setup to `backups\` first
 
 ### G. Native features (OBS Studio needs plugins for these)
 - [x] ISO recordings: a scene's right-click menu → "Record separately
@@ -635,19 +714,57 @@ on real hardware · `[ ]` planned
       while off screen, so switching is instant and videos / browser
       animations don't restart. Off by default (like OBS: off-screen
       sources pause)
-- [ ] Scenes autosave: the collection is serialized every 2 s to check for
-      changes (cheap now; switch to change tracking if collections grow)
-- [ ] Frame-time and GPU-time measurement in the stats panel
-- [ ] Do no work for hidden panels and a minimized window
-- [ ] Zero-copy everywhere: display capture → compositor → encoder (no
-      CPU readback unless an output needs it)
-- [ ] Startup time: load plugins in the background, show the UI immediately
-- [ ] Benchmarks against OBS Studio on the same scene collection
+- [~] Scenes autosave: checked every 2 s only after mouse / keyboard
+      input; otherwise every 20 s (remote control, automation, hotkeys from
+      another app). Closing always saves
+- [~] Frame-time and GPU-time measurement in the stats panel: GPU time
+      per frame from timestamp queries (when the GPU has them), frame time
+      (time between frames, average and longest), CPU render time
+- [~] Do no work for hidden panels and a minimized window: minimized (and
+      no projector or floating panel open), the UI ticks 10 times a second
+      and draws nothing, the render thread stops waking it each frame, and
+      the Studio Mode preview isn't composited. Hidden dock tabs were
+      already skipped (egui_dock draws only the visible ones)
+- [~] The window redraws at the canvas rate only while a live canvas is on
+      screen (preview, projector, vertical canvas). Otherwise (Settings,
+      Help, the preview tab behind another) it redraws for input and its
+      own timer: ~30 fps in Studio for meters, ~20 fps elsewhere. Scene
+      cards showing Program / Preview refresh with that timer
+- [~] Zero-copy everywhere: display capture → compositor → encoder (no
+      CPU readback unless an output needs it). Display capture, plugin
+      sources and the main GPU H.264 / HEVC outputs already were; now ISO
+      recordings and the vertical canvas's streams / recordings with GPU
+      H.264 / HEVC presets are too (each gets its own Media Foundation
+      encoder fed from a shared texture ring), and an extra canvas is only
+      converted to NV12 and read back when x264 / AV1 needs it. Still on
+      the CPU by nature: x264, FFmpeg's AV1 encoders, the virtual camera
+- [~] Startup time: load plugins in the background, show the UI immediately.
+      The plugin host already starts as its own process and the plugin
+      scan runs on a thread; commands to it are now written by their own
+      thread too, so the UI no longer waits while libobs starts (with many
+      plugin sources the pipe filled and the UI froze until it was up)
+- [~] Benchmarks against OBS Studio on the same scene collection: Stats
+      panel → "Run benchmark (60 s)" saves per-second CSV + a summary to
+      `benchmarks\`; docs/BENCHMARKS.md has the procedure for both apps.
+      [ ] Results
 
 ### I. Shipping
-- [ ] Installer, code signing, auto-update
-- [ ] Crash reports (with the user's consent) and a log viewer
-- [ ] CI: build, `cargo test`, clippy on every change
+- [~] Installer, code signing, auto-update: Inno Setup installer
+      (installer/obs-next.iss: per-user by default, Start menu / desktop
+      shortcuts, uninstaller, FFmpeg included), exe icon and version info
+      (build.rs). Tagging vX.Y.Z builds and publishes it on GitHub Releases
+      (.github/workflows/release.yml); the app checks once a day (or ⋮ →
+      Check for updates…) and installs on request. Signing is wired into
+      the release workflow, off until a certificate is added
+      (docs/RELEASING.md)
+- [~] Crash reports (with the user's consent) and a log viewer: panics write
+      crashes/crash-<time>.txt (message, place, backtrace, version, Windows
+      build); an unclean exit is noticed too. The next start offers to open
+      a prefilled GitHub issue (the user submits it) or the logs. ⋮ → View
+      logs… shows the plugin host, encoder, frame-timing logs and crash
+      reports, with search and copy
+- [~] CI: build, `cargo test`, clippy on every change
+      (.github/workflows/ci.yml; clippy reports but doesn't block yet)
 - [ ] Linux, then macOS (compositor and plugin host are mostly portable;
       capture and encoders aren't)
 

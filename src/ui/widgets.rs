@@ -376,8 +376,59 @@ pub fn popup_menu<R>(
     }
     egui::popup::popup_below_widget(ui, id, resp, close, |ui| {
         ui.set_min_width(MENU_WIDTH);
-        add(ui)
+        // Down to the window's bottom edge. Little room below (a button low
+        // in the window, like the mixer's): the whole window's height, and
+        // the menu is moved up to fit, instead of a tiny scrolling box.
+        let screen = ui.ctx().screen_rect();
+        let below = screen.bottom() - ui.cursor().top() - 20.0;
+        let room = if below < 320.0 {
+            screen.height() - 32.0
+        } else {
+            below
+        };
+        menu_scroll_within(ui, room, add)
     })
+}
+
+/// A menu's contents, scrolling only when they're taller than the window
+/// (the menu is kept on screen, so it never runs past the window's edge).
+pub fn menu_scroll<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let room = ui.ctx().screen_rect().height() - 32.0;
+    menu_scroll_within(ui, room, add)
+}
+
+/// `menu_scroll` with at most `room` points of height. As tall as that
+/// (not egui's 400-point default for scroll areas in popups) whenever the
+/// contents don't fit, so there's as little to scroll as possible.
+fn menu_scroll_within<R>(ui: &mut Ui, room: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let room = room.max(120.0);
+    egui::ScrollArea::vertical()
+        .max_height(room)
+        .min_scrolled_height(room)
+        .auto_shrink([true, true])
+        .show(ui, add)
+        .inner
+}
+
+/// A menu row's text, cut with "…" to fit its row; the full text shows on
+/// hover when it was cut.
+fn menu_text(ui: &Ui, rect: Rect, x: f32, label: &str, color: Color32, resp: &Response) {
+    let max = (rect.right() - 10.0 - x).max(8.0);
+    let galley = elided(ui, label, font(13.5), color, max);
+    let cut = galley.size().x + 0.5
+        < ui.fonts(|f| {
+            f.layout_no_wrap(label.to_owned(), font(13.5), color)
+                .size()
+                .x
+        });
+    ui.painter().galley(
+        pos2(x, rect.center().y - galley.size().y / 2.0),
+        galley,
+        color,
+    );
+    if cut {
+        resp.clone().on_hover_text(label);
+    }
 }
 
 pub fn close_popup(ui: &Ui) {
@@ -410,13 +461,7 @@ pub fn menu_item_colored(ui: &mut Ui, icon: Option<Icon>, label: &str, color: Co
             );
             x += 28.0;
         }
-        p.text(
-            pos2(x, rect.center().y),
-            Align2::LEFT_CENTER,
-            label,
-            font(13.5),
-            color,
-        );
+        menu_text(ui, rect, x, label, color, &resp);
     }
     accessible(ui, rect, &resp, label);
     resp
@@ -443,13 +488,7 @@ pub fn menu_check(ui: &mut Ui, checked: bool, label: &str) -> Response {
                 StrokeKind::Inside,
             );
         }
-        p.text(
-            pos2(rect.left() + 38.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            label,
-            font(13.5),
-            TEXT,
-        );
+        menu_text(ui, rect, rect.left() + 38.0, label, TEXT, &resp);
     }
     resp
 }

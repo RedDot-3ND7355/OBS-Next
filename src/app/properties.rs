@@ -5,7 +5,7 @@
 //! OBS Studio, so any plugin is configurable without custom code.
 
 use super::*;
-use crate::core::capture::{CaptureSource, ObsFilter};
+use crate::core::capture::{CaptureKind, CaptureSource, ObsFilter};
 use crate::core::plugin_runtime::{self, Sheet};
 use crate::plugin_protocol::{Prop, PropKind};
 use crate::ui::icons::Icon;
@@ -271,6 +271,14 @@ impl ObsNextApp {
                 match c {
                     Change::Settings(v) => {
                         match w.selected {
+                            None if native
+                                && matches!(source.kind, CaptureKind::InputOverlay { .. }) =>
+                            {
+                                if let CaptureKind::InputOverlay { config } = &source.kind {
+                                    let next = config.with_settings(&v);
+                                    source.set_input_overlay(next);
+                                }
+                            }
                             None if native => {
                                 let index =
                                     v.get("monitor").and_then(|m| m.as_u64()).unwrap_or(0) as u32;
@@ -890,7 +898,6 @@ fn sheet_ui(
 
 /// Settings UI for a native source (or one of its GPU filters), built here.
 fn native_sheet(source: &CaptureSource, selected: Option<u64>) -> Sheet {
-    use crate::core::capture::CaptureKind;
     use crate::core::native_filters;
     use crate::plugin_protocol::ListItem;
     match selected {
@@ -937,6 +944,9 @@ fn native_sheet(source: &CaptureSource, selected: Option<u64>) -> Sheet {
                 },
             }
         }
+        None if matches!(source.kind, CaptureKind::InputOverlay { .. }) => {
+            input_overlay_sheet(source)
+        }
         None => {
             let (index, hide) = match source.kind {
                 CaptureKind::Display { index, hide_cursor } => (index, hide_cursor),
@@ -978,6 +988,156 @@ fn native_sheet(source: &CaptureSource, selected: Option<u64>) -> Sheet {
             }
         }
     }
+}
+
+/// Input Overlay settings: layout, controller, size and colours.
+fn input_overlay_sheet(source: &CaptureSource) -> Sheet {
+    use crate::core::input_overlay::{OverlayLayout, OverlayStyle};
+    use crate::plugin_protocol::ListItem;
+    let CaptureKind::InputOverlay { config } = &source.kind else {
+        return Sheet {
+            props: Vec::new(),
+            settings: json!({}),
+            revision: 0,
+        };
+    };
+    let prop = |name: &str, label: &str, visible: bool, kind: PropKind| Prop {
+        name: name.into(),
+        label: label.into(),
+        tooltip: String::new(),
+        visible,
+        enabled: true,
+        kind,
+    };
+    let is_pad = matches!(
+        config.layout,
+        OverlayLayout::Xbox | OverlayLayout::PlayStation
+    );
+    let layouts = OverlayLayout::ALL
+        .into_iter()
+        .map(|l| ListItem {
+            label: l.label().into(),
+            value: config_layout_value(l),
+            disabled: false,
+        })
+        .collect();
+    let pads = (0..4)
+        .map(|i| ListItem {
+            label: format!("Controller {}", i + 1),
+            value: json!(i),
+            disabled: false,
+        })
+        .collect();
+    let trainer = config.style == OverlayStyle::Trainer;
+    let styles = OverlayStyle::ALL
+        .into_iter()
+        .map(|st| ListItem {
+            label: st.label().into(),
+            value: crate::core::input_overlay::InputOverlayConfig {
+                style: st,
+                ..Default::default()
+            }
+            .to_settings()["style"]
+                .clone(),
+            disabled: false,
+        })
+        .collect();
+    // The Aim Trainer style has its own palette; only the accent is yours.
+    let color = |name: &str, label: &str, visible: bool| {
+        prop(name, label, visible, PropKind::Color { alpha: true })
+    };
+    let mut settings = config.to_settings();
+    let note = if is_pad {
+        "Reads Xbox, PlayStation (USB or Bluetooth) and most other controllers while any \
+         game has focus. Controller 1 is the first one connected."
+    } else {
+        "Works while any game has focus, including the mouse wheel and movement. Typing \
+         elsewhere never shows up on stream: only the keys drawn here light up (the Aim \
+         Trainer style also lists held arrows, F-keys and similar, never letters or digits)."
+    };
+    let port = crate::core::overlay_server::port().unwrap_or(crate::core::overlay_server::PORTS[0]);
+    settings["_about"] = json!(format!(
+        "{note}\n\nPrefer the web versions (including 3D)? Add a Browser Source with \
+         http://127.0.0.1:{port}/overlay (controller), /overlay3d, /overlaykbm (keyboard & \
+         mouse) or /overlaykbm3d. Help → Input overlays has copy buttons."
+    ));
+    Sheet {
+        props: vec![
+            prop(
+                "style",
+                "Style",
+                true,
+                PropKind::List {
+                    editable: false,
+                    format: 3,
+                    items: styles,
+                },
+            ),
+            prop(
+                "layout",
+                "Layout",
+                true,
+                PropKind::List {
+                    editable: false,
+                    format: 3,
+                    items: layouts,
+                },
+            ),
+            prop(
+                "pad",
+                "Controller",
+                is_pad,
+                PropKind::List {
+                    editable: false,
+                    format: 1,
+                    items: pads,
+                },
+            ),
+            prop(
+                "scale",
+                "Drawing size",
+                true,
+                PropKind::Float {
+                    min: 0.5,
+                    max: 4.0,
+                    step: 0.1,
+                    slider: true,
+                    suffix: "×".into(),
+                },
+            ),
+            prop(
+                "trail",
+                "Movement pad (trail and speed)",
+                trainer && !is_pad,
+                PropKind::Bool,
+            ),
+            color("key_color", "Key colour", !trainer),
+            color(
+                "pressed_color",
+                if trainer {
+                    "Accent colour"
+                } else {
+                    "Pressed colour"
+                },
+                true,
+            ),
+            color("text_color", "Label colour", !trainer),
+            color("outline_color", "Outline colour", !trainer),
+            color("background", "Background", true),
+            prop("_about", "", true, PropKind::Text { mode: 3 }),
+        ],
+        settings,
+        revision: 0,
+    }
+}
+
+/// A layout's value in the Layout list (as `to_settings` writes it).
+fn config_layout_value(l: crate::core::input_overlay::OverlayLayout) -> Value {
+    let c = crate::core::input_overlay::InputOverlayConfig {
+        layout: l,
+        ..Default::default()
+    };
+    c.to_settings()["layout"].clone()
 }
 
 fn source_error(id: u64) -> Option<String> {

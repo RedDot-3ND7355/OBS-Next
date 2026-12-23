@@ -47,6 +47,7 @@ struct Quad {
     add: vec4<f32>,    // color add rgb
     key0: vec4<f32>,   // key color rgb
     key1: vec4<f32>,   // similarity, smoothness, spill, unused
+    // (mul.w: scale filter, see ScaleFilter::code)
     scroll: vec4<f32>, // uv offset xy (wraps), texel size zw
 };
 
@@ -77,6 +78,90 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
     return out;
 }
 
+// ---- Scale filters (OBS's point / bicubic / lanczos / area) ----
+fn cubic_w(x: f32) -> f32 {
+    // Catmull-Rom: sharp, no blur at 1:1.
+    let a = abs(x);
+    if (a < 1.0) {
+        return 1.5 * a * a * a - 2.5 * a * a + 1.0;
+    }
+    if (a < 2.0) {
+        return -0.5 * a * a * a + 2.5 * a * a - 4.0 * a + 2.0;
+    }
+    return 0.0;
+}
+
+fn lanczos_w(x: f32) -> f32 {
+    // Lanczos-3.
+    let a = abs(x);
+    if (a < 0.0001) {
+        return 1.0;
+    }
+    if (a >= 3.0) {
+        return 0.0;
+    }
+    let px = 3.14159265 * a;
+    return 3.0 * sin(px) * sin(px / 3.0) / (px * px);
+}
+
+fn texel_src_tex(p: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
+    return textureLoad(src_tex, clamp(p, vec2<i32>(0), size - vec2<i32>(1)), 0);
+}
+
+/// `fp`: how many source texels one output pixel covers (from derivatives,
+/// taken by the caller in uniform control flow).
+fn scaled_src_tex(uv: vec2<f32>, mode: u32, fp: vec2<f32>) -> vec4<f32> {
+    let size = vec2<i32>(textureDimensions(src_tex));
+    let sf = vec2<f32>(size);
+    if (mode == 1u) {
+        return texel_src_tex(vec2<i32>(floor(uv * sf)), size);
+    }
+    if (mode == 4u) {
+        // Area: the average of everything the pixel covers (bilinear when
+        // enlarging).
+        let n = clamp(ceil(fp - vec2<f32>(0.001)), vec2<f32>(1.0), vec2<f32>(8.0));
+        if (n.x <= 1.0 && n.y <= 1.0) {
+            return textureSampleLevel(src_tex, src_samp, uv, 0.0);
+        }
+        let step = fp / n / sf;
+        let start = uv - fp * 0.5 / sf + step * 0.5;
+        var acc = vec4<f32>(0.0);
+        for (var j: i32 = 0; j < i32(n.y); j = j + 1) {
+            for (var i: i32 = 0; i < i32(n.x); i = i + 1) {
+                acc = acc + textureSampleLevel(src_tex, src_samp, start + vec2<f32>(f32(i), f32(j)) * step, 0.0);
+            }
+        }
+        return acc / (n.x * n.y);
+    }
+    let pos = uv * sf - vec2<f32>(0.5);
+    let base = floor(pos);
+    let f = pos - base;
+    let ib = vec2<i32>(base);
+    var acc = vec4<f32>(0.0);
+    var wsum = 0.0;
+    if (mode == 2u) {
+        for (var j: i32 = -1; j <= 2; j = j + 1) {
+            let wy = cubic_w(f32(j) - f.y);
+            for (var i: i32 = -1; i <= 2; i = i + 1) {
+                let w = cubic_w(f32(i) - f.x) * wy;
+                acc = acc + texel_src_tex(ib + vec2<i32>(i, j), size) * w;
+                wsum = wsum + w;
+            }
+        }
+    } else {
+        for (var j: i32 = -2; j <= 3; j = j + 1) {
+            let wy = lanczos_w(f32(j) - f.y);
+            for (var i: i32 = -2; i <= 3; i = i + 1) {
+                let w = lanczos_w(f32(i) - f.x) * wy;
+                acc = acc + texel_src_tex(ib + vec2<i32>(i, j), size) * w;
+                wsum = wsum + w;
+            }
+        }
+    }
+    // (Sharp kernels overshoot a little at edges.)
+    return clamp(acc / max(wsum, 0.00001), vec4<f32>(0.0), vec4<f32>(1.0));
+}
+
 fn hue_rotate(c: vec3<f32>, a: f32) -> vec3<f32> {
     // Rotation around the grey axis.
     let k = vec3<f32>(0.57735);
@@ -94,6 +179,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         uv = lo + fract((in.uv - lo) / size + quad.scroll.xy) * size;
     }
     var c = textureSample(src_tex, src_samp, uv);
+    // Scale filter (Edit Transform): derivatives first, while every pixel
+    // takes the same path.
+    let tex_size = vec2<f32>(textureDimensions(src_tex));
+    let footprint = max(abs(dpdx(uv * tex_size)), abs(dpdy(uv * tex_size)));
+    let scale_mode = u32(quad.mul.w + 0.5);
+    if (scale_mode != 0u) {
+        c = scaled_src_tex(uv, scale_mode, footprint);
+    }
     // Plugin host frames are premultiplied (like OBS's canvas): back to
     // straight colour for the filters and blending below.
     if (quad.cc1.w > 0.5 && c.a > 0.0) {
@@ -234,10 +327,15 @@ impl BlendMode {
     }
 }
 
-/// RGB → NV12 (BT.709, limited range). The UV pass renders at half size; its
+/// RGB → NV12 (Settings → Video's colour space and range; BT.709 limited
+/// by default). The UV pass renders at half size; its
 /// pixel centres sit between four luma pixels, so one bilinear sample is the
 /// 2×2 average (standard 4:2:0 chroma siting for H.264).
 const NV12_SHADER: &str = r#"
+const MODE: u32 = 0u;
+const KR: f32 = 0.2126;
+const KB: f32 = 0.0722;
+const FULL_RANGE: bool = false;
 @group(0) @binding(0) var canvas: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
 
@@ -256,20 +354,126 @@ fn vs_full(@builtin(vertex_index) i: u32) -> VsOut {
     return out;
 }
 
+// ---- Scale filters (OBS's point / bicubic / lanczos / area) ----
+fn cubic_w(x: f32) -> f32 {
+    // Catmull-Rom: sharp, no blur at 1:1.
+    let a = abs(x);
+    if (a < 1.0) {
+        return 1.5 * a * a * a - 2.5 * a * a + 1.0;
+    }
+    if (a < 2.0) {
+        return -0.5 * a * a * a + 2.5 * a * a - 4.0 * a + 2.0;
+    }
+    return 0.0;
+}
+
+fn lanczos_w(x: f32) -> f32 {
+    // Lanczos-3.
+    let a = abs(x);
+    if (a < 0.0001) {
+        return 1.0;
+    }
+    if (a >= 3.0) {
+        return 0.0;
+    }
+    let px = 3.14159265 * a;
+    return 3.0 * sin(px) * sin(px / 3.0) / (px * px);
+}
+
+fn texel_canvas(p: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
+    return textureLoad(canvas, clamp(p, vec2<i32>(0), size - vec2<i32>(1)), 0);
+}
+
+/// `fp`: how many source texels one output pixel covers (from derivatives,
+/// taken by the caller in uniform control flow).
+fn scaled_canvas(uv: vec2<f32>, mode: u32, fp: vec2<f32>) -> vec4<f32> {
+    let size = vec2<i32>(textureDimensions(canvas));
+    let sf = vec2<f32>(size);
+    if (mode == 1u) {
+        return texel_canvas(vec2<i32>(floor(uv * sf)), size);
+    }
+    if (mode == 4u) {
+        // Area: the average of everything the pixel covers (bilinear when
+        // enlarging).
+        let n = clamp(ceil(fp - vec2<f32>(0.001)), vec2<f32>(1.0), vec2<f32>(8.0));
+        if (n.x <= 1.0 && n.y <= 1.0) {
+            return textureSampleLevel(canvas, samp, uv, 0.0);
+        }
+        let step = fp / n / sf;
+        let start = uv - fp * 0.5 / sf + step * 0.5;
+        var acc = vec4<f32>(0.0);
+        for (var j: i32 = 0; j < i32(n.y); j = j + 1) {
+            for (var i: i32 = 0; i < i32(n.x); i = i + 1) {
+                acc = acc + textureSampleLevel(canvas, samp, start + vec2<f32>(f32(i), f32(j)) * step, 0.0);
+            }
+        }
+        return acc / (n.x * n.y);
+    }
+    let pos = uv * sf - vec2<f32>(0.5);
+    let base = floor(pos);
+    let f = pos - base;
+    let ib = vec2<i32>(base);
+    var acc = vec4<f32>(0.0);
+    var wsum = 0.0;
+    if (mode == 2u) {
+        for (var j: i32 = -1; j <= 2; j = j + 1) {
+            let wy = cubic_w(f32(j) - f.y);
+            for (var i: i32 = -1; i <= 2; i = i + 1) {
+                let w = cubic_w(f32(i) - f.x) * wy;
+                acc = acc + texel_canvas(ib + vec2<i32>(i, j), size) * w;
+                wsum = wsum + w;
+            }
+        }
+    } else {
+        for (var j: i32 = -2; j <= 3; j = j + 1) {
+            let wy = lanczos_w(f32(j) - f.y);
+            for (var i: i32 = -2; i <= 3; i = i + 1) {
+                let w = lanczos_w(f32(i) - f.x) * wy;
+                acc = acc + texel_canvas(ib + vec2<i32>(i, j), size) * w;
+                wsum = wsum + w;
+            }
+        }
+    }
+    // (Sharp kernels overshoot a little at edges.)
+    return clamp(acc / max(wsum, 0.00001), vec4<f32>(0.0), vec4<f32>(1.0));
+}
+
+/// Canvas → output resolution with Settings → Video's downscale filter
+/// (`MODE`, set when the shader is made).
+fn sample_canvas(uv: vec2<f32>) -> vec4<f32> {
+    let sf = vec2<f32>(textureDimensions(canvas));
+    let fp = max(abs(dpdx(uv * sf)), abs(dpdy(uv * sf)));
+    if (MODE == 0u) {
+        return textureSampleLevel(canvas, samp, uv, 0.0);
+    }
+    return scaled_canvas(uv, MODE, fp);
+}
+
+/// R'G'B' → Y', Cb, Cr (Cb / Cr in -0.5…0.5) for the colour space's
+/// weights (`KR`, `KB`).
+fn ycbcr(c: vec3<f32>) -> vec3<f32> {
+    let y = KR * c.r + (1.0 - KR - KB) * c.g + KB * c.b;
+    return vec3<f32>(y, (c.b - y) / (2.0 * (1.0 - KB)), (c.r - y) / (2.0 * (1.0 - KR)));
+}
+
 @fragment
 fn fs_y(in: VsOut) -> @location(0) vec4<f32> {
-    let c = textureSample(canvas, samp, in.uv).rgb;
-    let y = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let y = ycbcr(sample_canvas(in.uv).rgb).x;
+    if (FULL_RANGE) {
+        return vec4<f32>(y, 0.0, 0.0, 1.0);
+    }
     return vec4<f32>(16.0 / 255.0 + y * (219.0 / 255.0), 0.0, 0.0, 1.0);
 }
 
 @fragment
 fn fs_uv(in: VsOut) -> @location(0) vec4<f32> {
-    let c = textureSample(canvas, samp, in.uv).rgb;
-    let cb = dot(c, vec3<f32>(-0.1146, -0.3854, 0.5));
-    let cr = dot(c, vec3<f32>(0.5, -0.4542, -0.0458));
-    let k = 224.0 / 255.0;
-    return vec4<f32>(128.0 / 255.0 + cb * k, 128.0 / 255.0 + cr * k, 0.0, 1.0);
+    let v = ycbcr(sample_canvas(in.uv).rgb);
+    // Full range: chroma spans 0–255 around 128; limited: 16–240.
+    var k = 224.0 / 255.0;
+    if (FULL_RANGE) {
+        k = 1.0;
+    }
+    return vec4<f32>(128.0 / 255.0 + v.y * k, 128.0 / 255.0 + v.z * k, 0.0, 1.0);
 }
 "#;
 
@@ -294,6 +498,8 @@ pub struct PlanItem {
     /// (that item's transform, size of the scene/group it scales).
     pub parents: Vec<(super::transform::Transform, (u32, u32))>,
     pub blend: BlendMode,
+    /// Edit Transform → Scale filtering.
+    pub scale: super::video::ScaleFilter,
 }
 
 /// Scene transition in progress on Program.
@@ -349,6 +555,9 @@ struct IsoTarget {
     out: (u32, u32),
     /// Registered with egui (preview).
     egui: Option<egui::TextureId>,
+    /// Hardware encoder rings this canvas is copied into (zero-copy
+    /// recorders), opened: generation → (textures, next slot).
+    hw: HashMap<u64, (Vec<wgpu::Texture>, usize)>,
 }
 
 impl IsoTarget {
@@ -491,6 +700,146 @@ struct SourceTexture {
     active: usize,
 }
 
+/// GPU time of each compositor frame (Stats panel), from two timestamps
+/// around the frame's commands. Needs the device's TIMESTAMP_QUERY feature
+/// (requested in main.rs when the GPU has it); without it, no GPU time.
+/// Read back a few frames later without waiting: a small ring of buffers.
+struct GpuTimer {
+    queries: wgpu::QuerySet,
+    /// Resolved timestamps, one 256-byte block per slot.
+    resolve: wgpu::Buffer,
+    slots: Vec<(wgpu::Buffer, Arc<AtomicU8>)>,
+    /// Nanoseconds per timestamp tick.
+    period_ns: f64,
+    next: usize,
+    /// The slot this frame writes (between `begin` and `end`).
+    current: Option<usize>,
+    /// Frame GPU times read back since the last `take` (ms).
+    done: Vec<f64>,
+}
+
+const TIMER_SLOTS: usize = 4;
+
+impl GpuTimer {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("frame gpu time"),
+            ty: wgpu::QueryType::Timestamp,
+            count: (TIMER_SLOTS * 2) as u32,
+        });
+        let resolve = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("frame gpu time resolve"),
+            size: wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT * TIMER_SLOTS as u64,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let slots = (0..TIMER_SLOTS)
+            .map(|_| {
+                (
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("frame gpu time readback"),
+                        size: 16,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    }),
+                    Arc::new(AtomicU8::new(SLOT_FREE)),
+                )
+            })
+            .collect();
+        Some(Self {
+            queries,
+            resolve,
+            slots,
+            period_ns: queue.get_timestamp_period() as f64,
+            next: 0,
+            current: None,
+            done: Vec::new(),
+        })
+    }
+
+    /// First timestamp of the frame (skipped while every slot is in use).
+    fn begin(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        self.current = None;
+        let i = self.next;
+        if self.slots[i].1.load(Ordering::Acquire) != SLOT_FREE {
+            return;
+        }
+        encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("frame start"),
+            timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                query_set: &self.queries,
+                beginning_of_pass_write_index: Some((i * 2) as u32),
+                end_of_pass_write_index: None,
+            }),
+        });
+        self.current = Some(i);
+    }
+
+    /// Last timestamp, and the copy to the slot's readback buffer.
+    fn end(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(i) = self.current else {
+            return;
+        };
+        encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("frame end"),
+            timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                query_set: &self.queries,
+                beginning_of_pass_write_index: None,
+                end_of_pass_write_index: Some((i * 2 + 1) as u32),
+            }),
+        });
+        let offset = wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT * i as u64;
+        let range = (i * 2) as u32..(i * 2 + 2) as u32;
+        encoder.resolve_query_set(&self.queries, range, &self.resolve, offset);
+        encoder.copy_buffer_to_buffer(&self.resolve, offset, &self.slots[i].0, 0, 16);
+    }
+
+    /// After the submit: map this frame's slot; read finished ones.
+    fn after_submit(&mut self, device: &wgpu::Device) {
+        if let Some(i) = self.current.take() {
+            let state = self.slots[i].1.clone();
+            state.store(SLOT_PENDING, Ordering::Release);
+            self.slots[i]
+                .0
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    state.store(
+                        if result.is_ok() {
+                            SLOT_READY
+                        } else {
+                            SLOT_FREE
+                        },
+                        Ordering::Release,
+                    );
+                });
+            self.next = (i + 1) % TIMER_SLOTS;
+        }
+        let _ = device.poll(wgpu::Maintain::Poll);
+        for (buffer, state) in &self.slots {
+            if state.load(Ordering::Acquire) != SLOT_READY {
+                continue;
+            }
+            {
+                let data = buffer.slice(..).get_mapped_range();
+                let t0 = u64::from_le_bytes(data[0..8].try_into().unwrap_or([0; 8]));
+                let t1 = u64::from_le_bytes(data[8..16].try_into().unwrap_or([0; 8]));
+                if t1 > t0 {
+                    let ms = (t1 - t0) as f64 * self.period_ns / 1e6;
+                    // A wild value (timer reset, GPU clock change) isn't a frame.
+                    if ms < 1000.0 {
+                        self.done.push(ms);
+                    }
+                }
+            }
+            buffer.unmap();
+            state.store(SLOT_FREE, Ordering::Release);
+        }
+    }
+}
+
 const SLOT_FREE: u8 = 0;
 const SLOT_PENDING: u8 = 1;
 const SLOT_READY: u8 = 2;
@@ -561,6 +910,12 @@ pub struct GpuCompositor {
     base: (u32, u32),
     /// NV12 / encoder size (output resolution).
     out: (u32, u32),
+    /// GPU time per frame (when the GPU can time stamp).
+    timer: Option<GpuTimer>,
+    /// See `set_iso_outputs` / `take_iso_hw_slots`.
+    iso_rings: HashMap<String, Vec<Arc<super::capture::SharedTextures>>>,
+    iso_cpu: HashSet<String>,
+    iso_hw_slots: Vec<(u64, usize)>,
 }
 
 impl GpuCompositor {
@@ -644,6 +999,7 @@ impl GpuCompositor {
             &canvases[Canvas::Program as usize].texture,
             &sampler,
             out,
+            super::video::downscale(),
         );
 
         // Zero-copy capture needs wgpu on DX12 (to open D3D11 shared handles).
@@ -688,7 +1044,23 @@ impl GpuCompositor {
             draw_cursor: 0,
             base,
             out,
+            timer: None,
+            iso_rings: HashMap::new(),
+            iso_cpu: HashSet::new(),
+            iso_hw_slots: Vec::new(),
         }
+        .with_timer()
+    }
+
+    fn with_timer(mut self) -> Self {
+        self.timer = GpuTimer::new(&self.device, &self.queue);
+        self
+    }
+
+    /// GPU times (ms) of the frames finished since the last call; `None`
+    /// when this GPU can't measure them.
+    pub fn take_gpu_times(&mut self) -> Option<Vec<f64>> {
+        self.timer.as_mut().map(|t| std::mem::take(&mut t.done))
     }
 
     /// Bytes per NV12 row in the readback buffer, and the Y plane's size.
@@ -746,6 +1118,9 @@ impl GpuCompositor {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("compositor frame"),
             });
+        if let Some(t) = self.timer.as_mut() {
+            t.begin(&mut encoder);
+        }
 
         self.draw_cursor = 0;
         let fading = plan
@@ -811,6 +1186,7 @@ impl GpuCompositor {
 
         // ISO recordings: each scene into its own canvas → NV12 → readback.
         let mut iso = std::mem::take(&mut self.iso);
+        self.iso_hw_slots.clear();
         // Gone, or a new size / preview: dropped (and made again).
         let stale: Vec<String> = iso
             .iter()
@@ -841,7 +1217,71 @@ impl GpuCompositor {
             };
             self.draw(&mut encoder, Target::View(&t.canvas.view), &p.items, None);
             t.mapping = None;
-            if !p.encode {
+            // Zero-copy recorders: the canvas into each one's ring.
+            let rings = self.iso_rings.get(&p.key).cloned().unwrap_or_default();
+            t.hw.retain(|g, _| rings.iter().any(|r| r.generation == *g));
+            if p.encode {
+                for ring in &rings {
+                    if (ring.width, ring.height) != t.size || ring.handles.is_empty() {
+                        continue;
+                    }
+                    if !t.hw.contains_key(&ring.generation) {
+                        let Some(interop) = self.interop.as_ref() else {
+                            continue;
+                        };
+                        let opened: Result<Vec<_>, String> = ring
+                            .handles
+                            .iter()
+                            .map(|&h| {
+                                interop.import(
+                                    &self.device,
+                                    h,
+                                    ring.width,
+                                    ring.height,
+                                    CANVAS_RAW_FORMAT,
+                                    wgpu::TextureUsages::COPY_DST,
+                                )
+                            })
+                            .collect();
+                        match opened {
+                            Ok(textures) => {
+                                t.hw.insert(ring.generation, (textures, 0));
+                            }
+                            Err(e) => {
+                                eprintln!("couldn't open an ISO encoder ring: {e}");
+                                continue;
+                            }
+                        }
+                    }
+                    let Some((textures, next)) = t.hw.get_mut(&ring.generation) else {
+                        continue;
+                    };
+                    let slot = *next % textures.len();
+                    *next = next.wrapping_add(1);
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &t.canvas.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &textures[slot],
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: t.size.0,
+                            height: t.size.1,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    self.iso_hw_slots.push((ring.generation, slot));
+                }
+            }
+            // NV12 readback only for recorders FFmpeg encodes for.
+            if !p.encode || !self.iso_cpu.contains(&p.key) {
                 continue;
             }
             t.nv12.encode(&mut encoder);
@@ -906,9 +1346,15 @@ impl GpuCompositor {
             }
         }
 
+        if let Some(t) = self.timer.as_mut() {
+            t.end(&mut encoder);
+        }
         self.queue.submit(Some(encoder.finish()));
+        if let Some(t) = self.timer.as_mut() {
+            t.after_submit(&self.device);
+        }
 
-        if hw_slot.is_some() || fed {
+        if hw_slot.is_some() || fed || !self.iso_hw_slots.is_empty() {
             // The encoder / plugin host read these from another API (D3D11),
             // so the copies must be complete before they look.
             let _ = self.device.poll(wgpu::Maintain::Wait);
@@ -996,6 +1442,68 @@ impl GpuCompositor {
             let _ = tx.send(r.is_ok());
         });
         let _ = self.device.poll(wgpu::Maintain::Wait);
+        if !rx.recv().unwrap_or(false) {
+            return None;
+        }
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        {
+            let data = slice.get_mapped_range();
+            for y in 0..h as usize {
+                let start = y * row as usize;
+                out.extend_from_slice(&data[start..start + w as usize * 4]);
+            }
+        }
+        buffer.unmap();
+        Some((w, h, out))
+    }
+
+    /// A thumbnail's pixels (RGBA, sRGB, no padding), to keep it between
+    /// runs. Waits for the GPU.
+    pub fn read_thumbnail(
+        render_state: &RenderState,
+        thumb: &Thumbnail,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let texture = &thumb._texture;
+        let (w, h) = (texture.width(), texture.height());
+        let device = &render_state.device;
+        let row = (w * 4).div_ceil(256) * 256;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("thumbnail readback"),
+            size: row as u64 * h as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("thumbnail readback"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        render_state.queue.submit(Some(encoder.finish()));
+        let slice = buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r.is_ok());
+        });
+        let _ = device.poll(wgpu::Maintain::Wait);
         if !rx.recv().unwrap_or(false) {
             return None;
         }
@@ -1298,7 +1806,13 @@ impl GpuCompositor {
         let size = (size.0.max(2) & !1, size.1.max(2) & !1);
         let out = (out.0.max(2) & !1, out.1.max(2) & !1);
         let canvas = make_canvas(&self.device, "extra canvas", size);
-        let nv12 = Nv12Converter::new(&self.device, &canvas.texture, &self.sampler, out);
+        let nv12 = Nv12Converter::new(
+            &self.device,
+            &canvas.texture,
+            &self.sampler,
+            out,
+            super::video::downscale(),
+        );
         let row = padded_row(out.0) as u64;
         let (y_bytes, uv_bytes) = (row * out.1 as u64, row * (out.1 / 2) as u64);
         let readback = (0..READBACK_SLOTS + 1)
@@ -1329,7 +1843,26 @@ impl GpuCompositor {
             size,
             out,
             egui,
+            hw: HashMap::new(),
         }
+    }
+
+    /// Before `render`: per extra canvas (plan key), the hardware encoder
+    /// rings to copy it into, and the canvases whose NV12 is read back
+    /// (recorders that FFmpeg encodes for). A canvas in neither is drawn
+    /// (its preview) but not converted or read back.
+    pub fn set_iso_outputs(
+        &mut self,
+        rings: HashMap<String, Vec<Arc<super::capture::SharedTextures>>>,
+        cpu: HashSet<String>,
+    ) {
+        self.iso_rings = rings;
+        self.iso_cpu = cpu;
+    }
+
+    /// Ring slots written by the last `render`: (ring generation, slot).
+    pub fn take_iso_hw_slots(&mut self) -> Vec<(u64, usize)> {
+        std::mem::take(&mut self.iso_hw_slots)
     }
 
     /// Preview textures of extra canvases: key → (egui texture, size).
@@ -1650,7 +2183,7 @@ impl GpuCompositor {
                 fx.gamma, fx.contrast, fx.brightness, fx.saturation,
                 fx.hue, fx.sharpness, fx.key_mode as f32,
                 if item.keep_alpha { 1.0 } else { 0.0 },
-                fx.multiply[0], fx.multiply[1], fx.multiply[2], 0.0,
+                fx.multiply[0], fx.multiply[1], fx.multiply[2], item.scale.code() as f32,
                 fx.add[0], fx.add[1], fx.add[2], 0.0,
                 fx.key_color[0], fx.key_color[1], fx.key_color[2], 0.0,
                 fx.similarity, fx.smoothness, fx.spill, 0.0,
@@ -1711,16 +2244,42 @@ impl GpuCompositor {
 }
 
 impl Nv12Converter {
-    /// Planes at the output size: sampling the canvas scales it (bilinear).
+    /// Planes at the output size: sampling the canvas scales it, with
+    /// `scale` (Settings → Video → Downscale filter).
     fn new(
         device: &wgpu::Device,
         program: &wgpu::Texture,
         sampler: &wgpu::Sampler,
         (ow, oh): (u32, u32),
+        scale: super::video::ScaleFilter,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nv12 shader"),
-            source: wgpu::ShaderSource::Wgsl(NV12_SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl({
+                // Settings → Video: downscale filter, colour space, range.
+                let (kr, kb) = super::video::color_space().kr_kb();
+                NV12_SHADER
+                    .replace(
+                        "const MODE: u32 = 0u;",
+                        &format!("const MODE: u32 = {}u;", scale.code()),
+                    )
+                    .replace(
+                        "const KR: f32 = 0.2126;",
+                        &format!("const KR: f32 = {kr:?};"),
+                    )
+                    .replace(
+                        "const KB: f32 = 0.0722;",
+                        &format!("const KB: f32 = {kb:?};"),
+                    )
+                    .replace(
+                        "const FULL_RANGE: bool = false;",
+                        &format!(
+                            "const FULL_RANGE: bool = {};",
+                            super::video::color_range().is_full()
+                        ),
+                    )
+                    .into()
+            }),
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nv12 layout"),

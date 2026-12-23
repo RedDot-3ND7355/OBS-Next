@@ -333,6 +333,7 @@ impl ObsNextApp {
         let (vw, vh) = self.vertical.settings.size();
         let rect = widgets::fit_aspect(area, vw as f32 / vh as f32);
         ui.painter().rect_filled(rect, 8.0, SUNKEN);
+        self.canvas_shown.set(true);
         match self.engine.as_ref().and_then(|e| e.iso_preview(KEY)) {
             Some((tex, _)) => {
                 ui.painter().image(
@@ -612,6 +613,7 @@ impl ObsNextApp {
                 fx: Default::default(),
                 parents: Vec::new(),
                 blend: Default::default(),
+                scale: Default::default(),
             }]);
         }
         let d = self.transition.duration().as_secs_f32();
@@ -714,6 +716,28 @@ impl ObsNextApp {
                     (Some(format.muxer()), file.clone(), file)
                 }
                 _ => match crate::core::ffmpeg::destination(o) {
+                    // Stream delay: through a local relay, like the main
+                    // canvas's streams (it sends on by itself).
+                    Ok((muxer, url))
+                        if kind == SessionKind::Stream
+                            && crate::core::stream_delay::seconds() > 0 =>
+                    {
+                        match crate::core::stream_delay::Relay::start(
+                            &o.name,
+                            muxer,
+                            &url,
+                            crate::core::stream_delay::seconds(),
+                        ) {
+                            Ok(relay) => {
+                                let (m, local) = relay.local_target();
+                                (Some(m), local, o.name.clone())
+                            }
+                            Err(e) => {
+                                results.push((o.name.clone(), Err(e)));
+                                continue;
+                            }
+                        }
+                    }
                     Ok((muxer, url)) => (Some(muxer), url, o.name.clone()),
                     Err(e) => {
                         results.push((o.name.clone(), Err(e)));
@@ -856,6 +880,7 @@ impl ObsNextApp {
             );
         }
         p.rect_filled(rect, 6.0, SUNKEN);
+        self.canvas_shown.set(true);
         let tex = self.engine.as_ref().and_then(|e| e.iso_preview(KEY));
         match (scene, tex) {
             (Some(_), Some((tex, _))) => {

@@ -31,6 +31,10 @@ struct Shared {
     ended: Mutex<Vec<SessionEnded>>,
     has_content: [AtomicBool; 2],
     stop: AtomicBool,
+    /// No live canvas on screen (minimized, Settings, the preview tab
+    /// hidden): no UI repaint per canvas frame (the UI ticks on its own
+    /// timer).
+    ui_idle: AtomicBool,
     /// Virtual camera output (Program as a webcam), while on.
     vcam: Mutex<Option<super::virtualcam::VirtualCam>>,
     /// Scene thumbnails by scene name: the last frame each scene showed on
@@ -60,6 +64,12 @@ pub struct RenderStats {
     /// Frames that came more than half a frame late, since start.
     pub late_total: u64,
     pub frames_total: u64,
+    /// Time between frames (ms): average and longest (frame pacing).
+    pub avg_interval_ms: f64,
+    pub max_interval_ms: f64,
+    /// GPU time of a frame (ms): average and longest; `None` when the GPU
+    /// can't measure it.
+    pub gpu_ms: Option<(f64, f64)>,
 }
 
 /// How often thumbnails of the scenes on screen are redrawn.
@@ -131,6 +141,7 @@ impl Engine {
             ended: Mutex::new(Vec::new()),
             has_content: [AtomicBool::new(false), AtomicBool::new(false)],
             stop: AtomicBool::new(false),
+            ui_idle: AtomicBool::new(false),
             vcam: Mutex::new(None),
             thumbs: Mutex::new(HashMap::new()),
             stats: Mutex::new(RenderStats::default()),
@@ -254,6 +265,37 @@ impl Engine {
         }
     }
 
+    /// Save the thumbnails drawn this run as small PNGs in `dir` (one per
+    /// scene, named by `file_name`): the scene list shows them next time
+    /// until the scenes draw fresh ones. PNGs of scenes not in `scenes`
+    /// are removed; those of scenes not shown this run are kept.
+    pub fn save_thumbnails(
+        &self,
+        dir: &std::path::Path,
+        scenes: &[&str],
+        file_name: impl Fn(&str) -> String,
+    ) {
+        let thumbs: Vec<(String, Arc<Thumbnail>)> = lock(&self.shared.thumbs)
+            .iter()
+            .filter(|(n, t)| t.drawn.load(Ordering::Relaxed) && scenes.contains(&n.as_str()))
+            .map(|(n, t)| (n.clone(), t.clone()))
+            .collect();
+        let keep: Vec<String> = scenes.iter().map(|s| file_name(s)).collect();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".png") && !keep.contains(&name) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        for (name, t) in thumbs {
+            if let Some((w, h, rgba)) = GpuCompositor::read_thumbnail(&self.render_state, &t) {
+                let _ = write_png(&dir.join(file_name(&name)), w, h, &rgba);
+            }
+        }
+    }
+
     /// A scene's thumbnail, once it has been drawn.
     pub fn thumbnail(&self, scene: &str) -> Option<egui::TextureId> {
         lock(&self.shared.thumbs)
@@ -305,6 +347,12 @@ impl Engine {
     }
 
     /// Render loop numbers (Stats panel).
+    /// The UI shows no live canvas: stop asking it to repaint for every
+    /// canvas frame.
+    pub fn set_ui_idle(&self, idle: bool) {
+        self.shared.ui_idle.store(idle, Ordering::Relaxed);
+    }
+
     pub fn render_stats(&self) -> RenderStats {
         *lock(&self.shared.stats)
     }
@@ -433,6 +481,11 @@ struct Pacing {
     sec_frames: u32,
     sec_work: f64,
     sec_max: f64,
+    /// This second's frame intervals: sum, count, longest (ms).
+    sec_gap: (f64, u32, f64),
+    /// This second's GPU times: sum, count, longest (ms); `None`: can't
+    /// measure.
+    sec_gpu: Option<(f64, u32, f64)>,
     late_total: u64,
     frames_total: u64,
     sources: HashMap<u64, SourcePacing>,
@@ -454,6 +507,8 @@ impl Pacing {
             sec_frames: 0,
             sec_work: 0.0,
             sec_max: 0.0,
+            sec_gap: (0.0, 0, 0.0),
+            sec_gpu: None,
             late_total: 0,
             frames_total: 0,
             sources: HashMap::new(),
@@ -466,6 +521,10 @@ impl Pacing {
         if let Some(prev) = self.last_tick {
             let gap = now - prev;
             self.worst_gap = self.worst_gap.max(gap);
+            let ms = gap.as_secs_f64() * 1000.0;
+            self.sec_gap.0 += ms;
+            self.sec_gap.1 += 1;
+            self.sec_gap.2 = self.sec_gap.2.max(ms);
             if gap > period * 3 / 2 {
                 self.late += 1;
                 self.late_total += 1;
@@ -511,6 +570,20 @@ impl Pacing {
         }
     }
 
+    /// GPU times read back this tick (`None`: the GPU can't measure).
+    fn gpu_times(&mut self, times: Option<Vec<f64>>) {
+        let Some(times) = times else {
+            self.sec_gpu = None;
+            return;
+        };
+        let g = self.sec_gpu.get_or_insert((0.0, 0, 0.0));
+        for ms in times {
+            g.0 += ms;
+            g.1 += 1;
+            g.2 = g.2.max(ms);
+        }
+    }
+
     /// The render of this tick is done.
     fn done(&mut self, chosen: &HashMap<u64, Instant>, shared: &Shared) {
         if let Some(t) = self.last_tick {
@@ -528,7 +601,17 @@ impl Pacing {
                 max_render_ms: self.sec_max,
                 late_total: self.late_total,
                 frames_total: self.frames_total,
+                avg_interval_ms: self.sec_gap.0 / self.sec_gap.1.max(1) as f64,
+                max_interval_ms: self.sec_gap.2,
+                gpu_ms: self
+                    .sec_gpu
+                    .filter(|g| g.1 > 0)
+                    .map(|g| (g.0 / g.1 as f64, g.2)),
             };
+            self.sec_gap = (0.0, 0, 0.0);
+            if let Some(g) = self.sec_gpu.as_mut() {
+                *g = (0.0, 0, 0.0);
+            }
             self.sec_start = Instant::now();
             self.sec_frames = 0;
             self.sec_work = 0.0;
@@ -609,6 +692,23 @@ impl Pacing {
     }
 }
 
+/// The render thread's next frame time and period, for sources that draw
+/// on the CPU (the Input Overlay) so their frames are ready just before the
+/// compositor takes them: even motion, no beating against the output rate.
+static FRAME_CLOCK: Mutex<Option<(Instant, Duration)>> = Mutex::new(None);
+
+fn publish_clock(next: Instant, period: Duration) {
+    if let Ok(mut c) = FRAME_CLOCK.lock() {
+        *c = Some((next, period));
+    }
+}
+
+/// When the compositor renders its next frame (a time on its frame grid)
+/// and its frame period; `None` before the render thread runs.
+pub fn frame_clock() -> Option<(Instant, Duration)> {
+    FRAME_CLOCK.lock().ok().and_then(|c| *c)
+}
+
 fn render_loop(mut compositor: GpuCompositor, shared: Arc<Shared>, ctx: egui::Context) {
     // Settings → Video frame rate (the thread restarts when it changes).
     let period = Duration::from_secs_f64(1.0 / super::video::fps());
@@ -623,6 +723,7 @@ fn render_loop(mut compositor: GpuCompositor, shared: Arc<Shared>, ctx: egui::Co
     while !shared.stop.load(Ordering::SeqCst) {
         let plan = lock(&shared.plan).clone();
         compositor.tick_at = Some(next);
+        publish_clock(next, period);
         compositor.chosen.clear();
         pacing.tick(&plan, period);
         let (active, cpu_frames, hw_ring) = {
@@ -651,7 +752,42 @@ fn render_loop(mut compositor: GpuCompositor, shared: Arc<Shared>, ctx: egui::Co
             }
         }
 
+        // Extra canvases (ISO, vertical): which recorders encode on the
+        // GPU (their rings) and which need NV12 read back.
+        {
+            let map = lock(&shared.iso);
+            let mut rings: HashMap<String, Vec<Arc<super::capture::SharedTextures>>> =
+                HashMap::new();
+            let mut cpu = std::collections::HashSet::new();
+            for (key, r) in map.iter() {
+                let Some(target) = plan.iso.iter().map(|p| p.key.as_str()).find(|p| {
+                    key == p
+                        || key
+                            .strip_prefix(p)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                }) else {
+                    continue;
+                };
+                if let Some(ring) = r.hw_ring() {
+                    rings.entry(target.to_string()).or_default().push(ring);
+                }
+                if r.needs_cpu() {
+                    cpu.insert(target.to_string());
+                }
+            }
+            compositor.set_iso_outputs(rings, cpu);
+        }
         let hw_slot = compositor.render(&plan, cpu_frames || vcam_on, hw_ring.as_deref());
+        let iso_slots = compositor.take_iso_hw_slots();
+        if !iso_slots.is_empty() {
+            let mut map = lock(&shared.iso);
+            for (generation, slot) in iso_slots {
+                for r in map.values_mut() {
+                    r.push_slot(generation, slot);
+                }
+            }
+        }
+        pacing.gpu_times(compositor.take_gpu_times());
         for (i, flag) in shared.has_content.iter().enumerate() {
             flag.store(compositor.has_content[i], Ordering::Relaxed);
         }
@@ -696,7 +832,9 @@ fn render_loop(mut compositor: GpuCompositor, shared: Arc<Shared>, ctx: egui::Co
         // it draws within one screen refresh. A (tiny) delay because egui
         // answers an immediate request with two frames (the second to let
         // layout settle); a new canvas texture needs just one.
-        ctx.request_repaint_after(Duration::from_micros(1));
+        if !shared.ui_idle.load(Ordering::Relaxed) {
+            ctx.request_repaint_after(Duration::from_micros(1));
+        }
 
         pacing.done(&compositor.chosen, &shared);
         {
@@ -749,6 +887,7 @@ fn render_loop(mut compositor: GpuCompositor, shared: Arc<Shared>, ctx: egui::Co
         }
         next += period;
         next = phase_lock(next, period);
+        publish_clock(next, period);
         let now = Instant::now();
         if next > now {
             std::thread::sleep(next - now);

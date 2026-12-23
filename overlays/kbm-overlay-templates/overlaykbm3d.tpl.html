@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>3D keyboard &amp; mouse overlay – Controller Aim Trainer</title>
+<meta name="description" content="Transparent OBS Browser Source overlay with a live 3D keyboard and gaming mouse. Keys press down, the mouse buttons click, the wheel turns and the mouse slides as you play.">
+<meta name="robots" content="noindex,follow">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="canonical" href="https://aim.bnsbuddy.com/overlaykbm3d">
+<link rel="modulepreload" href="/vendor/three.module.min.js">
+<style>
+/*@@BASECSS@@*/
+body.help{overflow:visible;height:auto;min-height:100%}
+html.help{overflow:auto;height:auto}
+#ov3Cv{display:block;pointer-events:none}
+#stage{gap:6px}
+#hint{max-width:420px}#hint[hidden]{display:none!important}body.debug #hint{display:block!important;opacity:1}
+#extra{margin:0;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:700;background:var(--acc);color:#06110f;opacity:0;transition:opacity .15s;pointer-events:none;user-select:none}
+#extra.on{opacity:1}
+#glErr{display:none;max-width:420px;margin:0;padding:12px 14px;border-radius:10px;background:rgba(11,14,20,.85);border:1px solid #3a4150;font-size:13px;color:#c3cbdb;text-align:center}
+#glErr.on{display:block}
+</style>
+</head>
+<body>
+<main id="stage">
+  <canvas id="ov3Cv" width="560" height="320" aria-label="Live 3D keyboard and mouse overlay"></canvas>
+  <p id="extra"></p>
+  <p id="glErr">This 3D overlay needs WebGL. In OBS, turn on <b>Enable Browser Source Hardware Acceleration</b> (Settings → Advanced) and restart OBS, or use the 2D overlay at <code>/overlaykbm</code>.</p>
+  <p id="hint" hidden></p>
+</main>
+<article id="help">
+  <h1>3D keyboard &amp; mouse <span>overlay</span> for OBS</h1>
+  <p class="sub">A live 3D keyboard and gaming mouse on a transparent page. Keys press down, the mouse buttons click, the wheel turns and the mouse slides on its pad as you move. Same look as the <a href="/overlay3d?help=1">3D controller overlay</a>. Prefer the flat look? Use the <a href="/overlaykbm?help=1">2D keyboard &amp; mouse overlay</a>.</p>
+
+  <div class="card">
+    <h2 style="margin-top:0">How it works</h2>
+    <p>A web page can’t see your keyboard or mouse while it isn’t the window you are using, and OBS Browser Sources never are. So the inputs have to be sent to the overlay. There are two ways:</p>
+    <ul>
+      <li><b>Companion app (works everywhere, including while you play another game):</b> download <b>AimTrainerKbmOverlay.exe</b> from the trainer (Settings → Mouse &amp; Keyboard → OBS overlays), run it, and point OBS at <code>http://127.0.0.1:17833/overlaykbm</code> (or <code>/overlaykbm3d</code>). It reads the keyboard and mouse for the whole PC and sends them only to the overlay on your own computer. Nothing is stored or uploaded.</li>
+      <li><b>The trainer tab:</b> while the trainer is open and focused, it sends your keys, mouse buttons and mouse movement to the overlay. Same browser: open the overlay, nothing to add. OBS or another app: add <code>?user=YourName</code> and stay signed in to the trainer. When the trainer isn’t focused it can’t see your input, so use the companion for gameplay in other apps.</li>
+    </ul>
+    <p>The overlay tries the companion first and falls back to the trainer. <code>?source=trainer</code> uses only the trainer, <code>?source=local</code> keeps looking for the companion.</p>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">Add it in OBS</h2>
+    <ol>
+      <li>In OBS, add a <b>Browser Source</b> (Sources → + → Browser).</li>
+      <li>Set the URL to:<br><code class="url" id="helpUrl">https://aim.bnsbuddy.com/overlaykbm3d?user=YourName</code></li>
+      <li>Set the size to <span class="rec" id="helpSize">600 × 400</span> (width × height). That fits the default scale with a little padding.</li>
+      <li>Leave <b>Shutdown source when not visible</b> unchecked, so it stays connected when you switch scenes.</li>
+      <li>Keep the trainer open and signed in, start a drill with keyboard &amp; mouse, and the overlay moves.</li>
+      <li>After an update, right-click the source → <b>Refresh cache of current page</b>.</li>
+    </ol>
+    <p>The 3D view uses your GPU. If it stays blank, check that <b>Enable Browser Source Hardware Acceleration</b> is on in OBS (Settings → Advanced).</p>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">URL options</h2>
+    <p>Add these after <code>?</code>, joined with <code>&amp;</code>. Example:<br>
+    <code id="helpEx">https://aim.bnsbuddy.com/overlaykbm3d?user=YourName&amp;angle=tilt&amp;scale=1</code></p>
+    <table>
+      <thead><tr><th>Option</th><th>Default</th><th>What it does</th></tr></thead>
+      <tbody>
+        <tr><td><code>user</code></td><td>off</td><td>Your trainer username, e.g. <code>user=YourName</code>. Needed for OBS and other apps. Also pops the <b>NEW PB!</b> / <b>RANK UP!</b> banners (see below).</td></tr>
+        <tr><td><code>angle</code></td><td>tilt</td><td>Camera view: <code>tilt</code> (3/4 view from behind your hands), <code>top</code> (straight down, like the 2D overlay), <code>front</code> (low, player’s-eye view), <code>back</code>, <code>rear</code> (raised 3/4 view from behind) or <code>side</code>.</td></tr>
+        <tr><td><code>scale</code></td><td>1</td><td>Size from 0.4 to 3. Scale 1 is 560 × 320 CSS pixels.</td></tr>
+        <tr><td><code>opacity</code></td><td>1</td><td>Overall fade from 0.3 to 1.</td></tr>
+        <tr><td><code>show</code></td><td>both</td><td><code>both</code>, <code>keys</code> (keyboard only) or <code>mouse</code> (mouse and pad only).</td></tr>
+        <tr><td><code>layout</code></td><td>full</td><td><code>full</code> (Esc, number row, Tab, Caps, Shift, Ctrl, Alt, Space) or <code>compact</code> (Q W E R / A S D F / Shift Z X C / Ctrl Alt Space).</td></tr>
+        <tr><td><code>labels</code></td><td>keys</td><td><code>keys</code> shows the letters, <code>actions</code> shows what each bound key does (FWD, JUMP, RUN, RELOAD…), <code>none</code> hides labels.</td></tr>
+        <tr><td><code>sway</code></td><td>1</td><td><code>sway=0</code> keeps the mouse still on its pad. By default it slides, leans and trails in the direction you move.</td></tr>
+        <tr><td><code>spin</code></td><td>0</td><td><code>spin=1</code> slowly turns the desk when you haven’t touched anything for a few seconds (uses a bit more GPU while idle).</td></tr>
+        <tr><td><code>accent</code></td><td>4fd1c5</td><td>Highlight colour for pressed keys and buttons (hex, with or without <code>#</code>). <code>theme</code> is accepted as an alias.</td></tr>
+        <tr><td><code>hint</code></td><td>1</td><td>Kept for compatibility; the overlay shows no status text. <code>debug=1</code> shows a small status line.</td></tr>
+        <tr><td><code>bg</code></td><td>transparent</td><td>Solid page background for Window Capture / chroma key, e.g. <code>bg=00ff00</code> (green) or <code>bg=0b0e14</code>.</td></tr>
+        <tr><td><code>local</code></td><td>1</td><td><code>local=0</code> ignores the same-browser link and only listens to the server (with <code>user</code>).</td></tr>
+        <tr><td><code>direct</code></td><td>0</td><td><code>direct=1</code> shows this page’s own keyboard and mouse (click the page first). For testing the look, or OBS “Interact”.</td></tr>
+        <tr><td><code>pb</code></td><td>0</td><td><code>pb=1</code> shows PB pops without a username, only when open in the same browser as the trainer.</td></tr>
+        <tr><td><code>pbtime</code></td><td>5</td><td>How long each pop stays up, in seconds (2–15).</td></tr>
+        <tr><td><code>help</code></td><td>0</td><td><code>help=1</code> shows this setup page.</td></tr>
+      </tbody>
+    </table>
+    <p style="margin-top:12px">Keys follow your trainer key bindings (Settings → Mouse &amp; Keyboard), so a rebound key presses the right cap. Keys that aren’t on the drawing show as a small label under it. The overlay only redraws when something moves, and a 4 kHz mouse is summed once per frame, so it stays light on CPU.</p>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">PB &amp; rank-up pops</h2>
+    <p>With <code>user=YourName</code> in the URL the overlay also celebrates on stream: a short banner when you beat a personal best, rank up, or finish your daily warm-up (keep <b>Stream PB alerts</b> on in Settings → Controller display).</p>
+  </div>
+  <div class="card">
+    <h2 style="margin-top:0">Window Capture instead of a Browser Source</h2>
+    <ol>
+      <li>Open <code id="helpChrome">https://aim.bnsbuddy.com/overlaykbm3d?bg=00ff00</code> in a regular Chrome (or Edge) window, in the same browser profile as the trainer. Resize it to about the recommended size.</li>
+      <li>In OBS, add a <b>Window Capture</b> of that window, then right-click the source → Filters → + → <b>Color Key</b> (key colour <code>#00FF00</code>).</li>
+      <li>Or skip the key and use a solid backdrop that matches your scene, e.g. <code>?bg=0b0e14</code>.</li>
+    </ol>
+    <p>This page is also at <code>/overlaykbm3d.html</code>. The flat version is at <a href="/overlaykbm?help=1">/overlaykbm</a>, the controller overlays are <a href="/overlay?help=1">/overlay</a> and <a href="/overlay3d?help=1">/overlay3d</a>, and the trainer is at <a href="/">aim.bnsbuddy.com</a>.</p>
+  </div>
+</article>
+<script>
+/* Controller Aim Trainer — 3D keyboard & mouse OBS overlay (three.js r170, vendored at /vendor/three.module.min.js).
+   Same renderer, studio lighting, camera angles and fit as /overlay3d.
+   Query options: user, angle, scale, opacity, show, layout, labels, sway, spin, accent|theme, hint, bg, help, local, direct, pb, pbtime. */
+const Q=new URLSearchParams(location.search);
+const num=(k,d,lo,hi)=>{const v=parseFloat(Q.get(k));return Number.isFinite(v)?Math.min(hi,Math.max(lo,v)):d};
+const pick=(k,list,d)=>{const v=(Q.get(k)||"").toLowerCase();return list.includes(v)?v:d};
+function parseHex(s){if(!s)return"#4fd1c5";s=s.trim().replace(/^#/,"");if(/^([0-9a-f]{3})$/i.test(s))s=s.split("").map(c=>c+c).join("");return/^[0-9a-f]{6}$/i.test(s)?"#"+s.toLowerCase():"#4fd1c5"}
+function parseBg(s){if(!s||/^(transparent|none|0)$/i.test(s))return"transparent";s=s.trim();if(/^(rgb|hsl|#)/i.test(s))return s;if(/^([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(s))return"#"+s;return"transparent"}
+const ANGLES={tilt:{el:60,az:-16},top:{el:89.5,az:0},front:{el:24,az:-8},back:{el:16,az:180},rear:{el:28,az:138},side:{el:6,az:90}};
+const OPT={
+  scale:num("scale",1,0.4,3),opacity:num("opacity",1,0.3,1),accent:parseHex(Q.get("accent")||Q.get("theme")),hint:Q.get("hint")!=="0",help:Q.get("help")==="1",debug:Q.get("debug")==="1",bg:parseBg(Q.get("bg")),
+  angle:ANGLES[(Q.get("angle")||"").toLowerCase()]?(Q.get("angle")||"").toLowerCase():"tilt",
+  show:pick("show",["both","keys","mouse"],"both"),layout:pick("layout",["full","compact"],"full"),labels:pick("labels",["keys","actions","none"],"keys"),
+  sway:Q.get("sway")!=="0",spin:Q.get("spin")==="1"
+};
+const CW=OPT.show==="both"?560:OPT.show==="keys"?380:300,CH=OPT.layout==="compact"&&OPT.show==="keys"?250:320;
+/*@@KBSRC@@*/
+function recSize(){const w=Math.round(CW*OPT.scale)+40,h=Math.round(CH*OPT.scale)+40;return{w,h}}
+function setupPage(){
+  document.documentElement.style.setProperty("--acc",OPT.accent);
+  if(OPT.help){document.body.classList.add("help","solid");document.documentElement.classList.add("help")}
+  else if(OPT.bg!=="transparent"){document.body.classList.add("solid");document.body.style.setProperty("--page-bg",OPT.bg);document.body.style.background=OPT.bg}
+  const {w,h}=recSize(),set=(id,t)=>{const el=document.getElementById(id);if(el)el.textContent=t},base=location.origin+"/overlaykbm3d";
+  set("helpSize",w+" × "+h);set("helpUrl",base+"?user=YourName");set("helpEx",base+"?user=YourName&angle="+OPT.angle+"&scale="+OPT.scale);set("helpChrome",base+"?bg=00ff00&scale="+OPT.scale);
+  const cv=document.getElementById("ov3Cv");cv.style.width=Math.round(CW*OPT.scale)+"px";cv.style.height=Math.round(CH*OPT.scale)+"px";cv.style.opacity=OPT.opacity;
+}
+window.OV3={ready:false,renders:0,err:null,angle:OPT.angle,ms:0,KB,OPT};
+setupPage();
+</script>
+<script type="module">
+/*@@3DENV@@*/
+/*@@3DHELP@@*/
+// ================= keyboard & mouse model (layout units; model scale 0.01) =================
+const P=27,KH=24;
+const ROWS={
+  full:[[0,[["Escape","Esc",1]]],
+        [0,[["Backquote","`",1],["Digit1","1",1],["Digit2","2",1],["Digit3","3",1],["Digit4","4",1],["Digit5","5",1]]],
+        [0,[["Tab","Tab",1.5],["KeyQ","Q",1],["KeyW","W",1],["KeyE","E",1],["KeyR","R",1],["KeyT","T",1]]],
+        [0,[["CapsLock","Caps",1.75],["KeyA","A",1],["KeyS","S",1],["KeyD","D",1],["KeyF","F",1],["KeyG","G",1]]],
+        [0,[["ShiftLeft","Shift",2.25],["KeyZ","Z",1],["KeyX","X",1],["KeyC","C",1],["KeyV","V",1],["KeyB","B",1]]],
+        [0,[["ControlLeft","Ctrl",1.25],["MetaLeft","Win",1.25],["AltLeft","Alt",1.25],["Space","Space",4]]]],
+  compact:[[0.5,[["KeyQ","Q",1],["KeyW","W",1],["KeyE","E",1],["KeyR","R",1]]],
+        [0.75,[["KeyA","A",1],["KeyS","S",1],["KeyD","D",1],["KeyF","F",1]]],
+        [0,[["ShiftLeft","Shift",1.25],["KeyZ","Z",1],["KeyX","X",1],["KeyC","C",1]]],
+        [0,[["ControlLeft","Ctrl",1.25],["AltLeft","Alt",1.25],["Space","Space",3.5]]]]};
+const KEYSET=new Set();for(const l in ROWS)for(const [,r] of ROWS[l])for(const [c] of r)KEYSET.add(c);
+const showK=OPT.show!=="mouse",showM=OPT.show!=="keys";
+const MAT3={
+  case:mat({color:0x15181e,roughness:0.55,clearcoat:0.2}),
+  pad:mat({color:0x0d0f14,roughness:1,clearcoat:0}),
+  shell:mat({color:0x1b1e25,roughness:0.5,clearcoat:0.3,clearcoatRoughness:0.35}),
+  rubber:mat({color:0x0c0e12,roughness:0.9,clearcoat:0}),
+  stitch:new THREE.MeshStandardMaterial({color:0x000000,emissive:ACC,emissiveIntensity:0.5,roughness:0.5})
+};
+const live3=m=>{const c=m.clone();c.emissive=new THREE.Color(0);c.emissiveIntensity=1;return c};
+const E3=new THREE.Color(0x000000);
+const legendCache=new Map();
+function legend(txt,w,h,ink){   // keycap legend texture: w,h in layout units, 8 px per unit (capped)
+  const k=txt+"|"+w+"|"+ink,hit=legendCache.get(k);if(hit)return hit;
+  const s=Math.min(8,512/w),c=document.createElement("canvas");c.width=Math.max(8,Math.round(w*s));c.height=Math.max(8,Math.round(h*s));
+  const g=c.getContext("2d");g.fillStyle=ink;g.textAlign="center";g.textBaseline="middle";
+  let fs=Math.min(h*s*0.62,w*s*0.8/Math.max(1,txt.length*0.62));g.font="800 "+fs+"px system-ui,Segoe UI,Arial,sans-serif";g.fillText(txt,c.width/2,c.height/2+fs*0.04);
+  const t=new THREE.CanvasTexture(c);t.colorSpace=THREE.SRGBColorSpace;t.anisotropy=4;legendCache.set(k,t);return t;
+}
+function buildKeyboard(){
+  const grp=new THREE.Group(),keys=[],rows=ROWS[OPT.layout];
+  let maxX=0;rows.forEach(([off,row])=>{let x=off;for(const [,,wu] of row)x+=wu;maxX=Math.max(maxX,x)});
+  const Wk=maxX*P,Hk=rows.length*P;
+  const cs=flatExtrude(rrShape(Wk+12,Hk+12,9),6,1.6,3,10);
+  const cmesh=new THREE.Mesh(cs,MAT3.case);cmesh.position.set(0,0,0);grp.add(cmesh);
+  const inner=new THREE.Group();inner.position.set(-Wk/2,0,-Hk/2);grp.add(inner);
+  rows.forEach(([off,row],ri)=>{let xu=off;
+    for(const [code,lab,wu] of row){
+      const w=wu*P-3.4,cx=(xu+wu/2)*P,cz=(ri+0.5)*P;
+      const g=new THREE.Group();g.position.set(cx,6.8,cz);
+      const m=live3(mat({color:0x20242c,roughness:0.5,clearcoat:0.3,clearcoatRoughness:0.35}));
+      const mesh=new THREE.Mesh(flatExtrude(rrShape(w,KH-0.4,4.5),7.5,1.8,3,6),m);g.add(mesh);
+      const pw=w*0.9,ph=(KH-0.4)*0.78;
+      const d=new THREE.Mesh(new THREE.PlaneGeometry(pw,ph),new THREE.MeshBasicMaterial({transparent:true,depthWrite:false,toneMapped:false}));d.rotation.x=-Math.PI/2;d.position.y=9.5+0.22;d.renderOrder=2;g.add(d);
+      inner.add(g);
+      keys.push({code,lab,wu,g,m,d,pw,ph,y0:g.position.y,txt:null,ink:null,bound:null});
+      xu+=wu;}});
+  grp.position.y=0;
+  return {grp,keys,Wk,Hk};
+}
+// ---- mouse ----
+const MLEN=118,MHALF=59;
+const hwAt=t=>{const u=(2*t-1)*0.9;return 37*Math.sqrt(Math.max(0,1-Math.pow(Math.abs(u),2.4)))*(0.9+0.1*(1-t))};
+const yAtT=t=>-MHALF+t*MLEN;                 // shape y: +y = front (away from the player)
+const tAtY=y=>Math.min(1,Math.max(0,(y+MHALF)/MLEN));
+const sstep=(a,b,x)=>{x=Math.min(1,Math.max(0,(x-a)/(b-a)));return x*x*(3-2*x)};
+// height of the shell over the pad at (u in -1..1 across, t in 0..1 back to front): flat sides rising to a domed top, humped toward the palm
+const Hh=(u,t)=>22*(0.5+0.5*Math.exp(-Math.pow((t-0.36)/0.42,2)))*Math.pow(Math.max(0,1-Math.pow(Math.abs(u),2.3)),0.42);
+const Hxy=(x,y)=>{const t=tAtY(y),h=hwAt(t)||1;return Hh(Math.max(-1,Math.min(1,x/h)),t)};
+const TC=0.57,UG=0.1,TCUT=0.015;          // buttons: t from TC to the front; gap between them +-UG
+const inBtn=(u,t)=>t>TC-0.01&&Math.abs(u)>UG-0.02?1:0;
+function gridMesh(u0,u1,t0,t1,nu,nt,fn,skirts,drop){
+  const pos=[],idx=[],at=(i,j)=>j*(nu+1)+i;
+  for(let j=0;j<=nt;j++)for(let i=0;i<=nu;i++){const u=u0+(u1-u0)*i/nu,t=t0+(t1-t0)*(1-Math.cos(Math.PI*j/nt))/2;pos.push(...fn(u,t))}
+  for(let j=0;j<nt;j++)for(let i=0;i<nu;i++){const a=at(i,j),b=at(i+1,j),c=at(i,j+1),d=at(i+1,j+1);idx.push(a,b,c,b,d,c)}
+  const edge=(list)=>{const base=pos.length/3;for(const k of list)pos.push(pos[k*3],pos[k*3+1]-drop,pos[k*3+2]);
+    for(let q=0;q<list.length-1;q++){const a=list[q],b=list[q+1],c=base+q,d=base+q+1;idx.push(a,b,c,b,d,c)}};
+  if(skirts.includes("t0"))edge([...Array(nu+1).keys()].map(i=>at(i,0)));
+  if(skirts.includes("t1"))edge([...Array(nu+1).keys()].map(i=>at(i,nt)));
+  if(skirts.includes("u0"))edge([...Array(nt+1).keys()].map(j=>at(0,j)));
+  if(skirts.includes("u1"))edge([...Array(nt+1).keys()].map(j=>at(nu,j)));
+  const g=new THREE.BufferGeometry();g.setAttribute("position",new THREE.Float32BufferAttribute(pos,3));g.setIndex(idx);g.computeVertexNormals();return g}
+function buildMouse(){
+  const grp=new THREE.Group(),parts={};
+  const PW=150,PL=196;
+  const pad=new THREE.Mesh(flatExtrude(rrShape(PW,PL,14),2.2,1,3,12),MAT3.pad);grp.add(pad);
+  {const o=rrShape(PW-6,PL-6,12),inn=rrShape(PW-8.4,PL-8.4,10.5);o.holes.push(new THREE.Path(inn.getPoints(24)));
+   const rm=new THREE.Mesh(flatExtrude(o,0.5,0,1,12),MAT3.stitch);rm.position.y=3.4;grp.add(rm);parts.stitch=rm}
+  const padTop=3.5;
+  parts.trail=[];const tg=new THREE.CircleGeometry(2.6,18);
+  for(let i=0;i<28;i++){const m=new THREE.Mesh(tg,new THREE.MeshBasicMaterial({color:ACC,transparent:true,opacity:0,depthWrite:false,toneMapped:false}));m.rotation.x=-Math.PI/2;m.position.y=padTop+0.15;m.visible=false;m.renderOrder=1;grp.add(m);parts.trail.push(m)}
+  const mouse=new THREE.Group();mouse.position.y=padTop+1.1;grp.add(mouse);parts.mouse=mouse;
+  const dbl=m=>{m.side=THREE.DoubleSide;return m};
+  // shell: one smooth surface, carved a little under the two buttons so they have room to travel
+  const shellMat=dbl(mat({color:0x1b1e25,roughness:0.5,clearcoat:0.3,clearcoatRoughness:0.35}));
+  const shell=new THREE.Mesh(gridMesh(-1,1,0,1,48,72,(u,t)=>{const h=hwAt(t),x=u*h,z=-yAtT(t);const b=inBtn(u,t);return[x,Hh(u,t)-4.6*b,z]},["t0","t1"],40),shellMat);mouse.add(shell);
+  const hingeZ=-yAtT(TC);
+  function button(side){
+    const pivot=new THREE.Group();pivot.position.set(0,0,hingeZ);mouse.add(pivot);
+    const m=dbl(live3(mat({color:0x20242c,roughness:0.42,clearcoat:0.45,clearcoatRoughness:0.25})));
+    const u0=side<0?-0.965:UG,u1=side<0?-UG:0.965;
+    const geo=gridMesh(u0,u1,TC+0.012,0.985,16,30,(u,t)=>{const h=hwAt(t),x=u*h,z=-yAtT(t)-hingeZ;return[x,Hh(u,t)-1.2,z]},["t0","t1","u0","u1"],4.5);
+    const mesh=new THREE.Mesh(geo,m);pivot.add(mesh);return {pivot,m,mesh}}
+  parts.left=button(-1);parts.right=button(1);
+  // wheel (sits in the gap between the buttons)
+  const wt=0.78,wy=Hh(0,wt)-0.6,wz=-yAtT(wt);
+  const wheel=new THREE.Group();wheel.position.set(0,wy,wz);mouse.add(wheel);
+  const wm=live3(mat({color:0x15181d,roughness:0.8,clearcoat:0}));
+  const wcyl=new THREE.Mesh(new THREE.CylinderGeometry(7,7,6,14),wm);wcyl.rotation.z=Math.PI/2;wheel.add(wcyl);
+  parts.wheel={g:wheel,m:wm,y0:wy,rot:wcyl};
+  // side buttons (left edge): forward (upper), back (lower)
+  parts.side=[];
+  for(const [bit,yy] of [[16,22],[8,5]]){
+    const t=tAtY(yy),hx=hwAt(t),m=live3(mat({color:0x20242c,roughness:0.45,clearcoat:0.4}));
+    const mesh=new THREE.Mesh(flatExtrude(rrShape(6,13,2.2),4,0.8,2,6),m);
+    const g=new THREE.Group();g.position.set(-hx-0.4,Hh(-0.9,t)+0.6,-yy);g.add(mesh);mouse.add(g);parts.side.push({bit,g,m,x0:g.position.x})}
+  const logoM=new THREE.MeshBasicMaterial({color:ACC,transparent:true,opacity:0.2,toneMapped:false,depthWrite:false});
+  const logo=new THREE.Mesh(new THREE.CircleGeometry(5.5,24),logoM);logo.scale.set(1.5,0.6,1);logo.rotation.x=-Math.PI/2;logo.position.set(0,Hh(0,0.14)+0.5,-yAtT(0.14));logo.renderOrder=2;mouse.add(logo);parts.logo=logoM;
+  parts.PW=PW;parts.PL=PL;parts.padTop=padTop;
+  return {grp,parts};
+}
+const MS3=1.22;   // the mouse is drawn a little larger than life so it reads next to the keyboard
+const KBD=showK?buildKeyboard():null,MSE=showM?buildMouse():null;if(MSE)MSE.grp.scale.setScalar(MS3);
+const root=new THREE.Group();root.scale.setScalar(0.01);
+const sway=new THREE.Group();scene.add(sway);sway.add(root);
+{const gap=16,wk=KBD?KBD.Wk+12:0,wm=MSE?MSE.parts.PW*MS3:0,total=wk+wm+(KBD&&MSE?gap:0);
+  if(KBD){KBD.grp.rotation.x=-0.1;KBD.grp.position.set(-total/2+wk/2,3,0);root.add(KBD.grp)}
+  if(MSE){MSE.grp.position.set(total/2-wm/2,0,0);root.add(MSE.grp)}}
+// ---- camera fit (same iteration as /overlay3d, target = centre of what's drawn) ----
+function fitCamera(){
+  const a=ANGLES[OPT.angle],el=a.el*Math.PI/180,az=a.az*Math.PI/180;
+  rig.rotation.y=az;if(scene.environmentRotation)scene.environmentRotation.set(0,az,0);
+  const dir=new THREE.Vector3(Math.sin(az)*Math.cos(el),Math.sin(el),Math.cos(az)*Math.cos(el)).normalize();
+  const pts=[];root.updateMatrixWorld(true);
+  root.traverse(o=>{if(!o.isMesh||!o.visible)return;if(o.material&&o.material.transparent&&!o.material.depthWrite)return;const P2=o.geometry.attributes.position,st=Math.max(1,Math.floor(P2.count/400));for(let i=0;i<P2.count;i+=st)pts.push(new THREE.Vector3().fromBufferAttribute(P2,i).applyMatrix4(o.matrixWorld))});
+  const box=new THREE.Box3().setFromPoints(pts),target=box.getCenter(new THREE.Vector3()),margin=OPT.spin?0.8:0.95;let d=8;
+  if(OPT.spin){sway.position.set(-target.x,0,-target.z);target.x=0;target.z=0}
+  for(let it=0;it<6;it++){
+    camera.position.copy(target).addScaledVector(dir,d);camera.up.set(0,1,0);if(OPT.angle==="top")camera.up.set(0,0,-1);camera.lookAt(target);camera.updateMatrixWorld();camera.updateProjectionMatrix();
+    let m=0;for(const p of pts){const q=p.clone().project(camera);m=Math.max(m,Math.abs(q.x),Math.abs(q.y))}
+    d*=m/margin;
+  }
+  camera.position.copy(target).addScaledVector(dir,d);camera.lookAt(target);
+}
+fitCamera();
+// ================= animation state =================
+const AN=new Map();
+function ease(key,target,rate,dt){let c=AN.get(key);if(c===undefined)c=target;const n=c+(target-c)*(1-Math.exp(-rate*dt));const v=Math.abs(n-target)<4e-4?target:n;AN.set(key,v);return v}
+const clamp=(x,a=-1,b=1)=>Math.max(a,Math.min(b,x));
+const M={vx:0,vy:0,spd:0,px:0,py:0,wa:0,wf:0,tr:[],lastTr:0,anim:false};
+let last=performance.now(),lastSig="",needs=true,lastInput=performance.now(),spinA=0,lastBinds="",lastExtra="";
+const SZ={R:0.1,decay:3.2};
+function pos3(){const mx=(MSE?MSE.parts.PW/2-35-6:30),mz=(MSE?MSE.parts.PL/2-MHALF-6:30);
+  const fx=(v,lim)=>lim*Math.tanh(v/lim);return{x:fx(M.px,mx),z:fx(M.py,mz)}}
+function apply(dt,now){
+  KB.tick();
+  const S=KB.S,{dx,dy,dw}=KB.consume();let moving=false;
+  const ex=1-Math.exp(-dt*12);M.vx+=(dx/Math.max(dt,1e-3)-M.vx)*ex;M.vy+=(dy/Math.max(dt,1e-3)-M.vy)*ex;M.spd=Math.hypot(M.vx,M.vy);if(M.spd<2){M.spd=0;M.vx=M.vy=0}
+  M.px=(M.px+dx*SZ.R)*Math.exp(-dt*SZ.decay);M.py=(M.py+dy*SZ.R)*Math.exp(-dt*SZ.decay);if(Math.abs(M.px)<0.12)M.px=0;if(Math.abs(M.py)<0.12)M.py=0;
+  M.wa+=dw*0.52;M.wf+=dw*0.9;M.wf*=Math.exp(-dt*6);if(Math.abs(M.wf)<0.02)M.wf=0;
+  const E=(k,t,r)=>{const prev=AN.get(k),n=ease(k,t,r,dt);if(n!==t)moving=true;return n};
+  const acts=KB.actions(),bj=S.bj+"|"+OPT.labels;
+  const labelsDirty=bj!==lastBinds;lastBinds=bj;
+  if(KBD){for(const k of KBD.keys){
+      const on=S.keys.has(k.code),p=E("k"+k.code,on?1:0,34),bound=!!acts[k.code];
+      k.g.position.y=k.y0-p*3.6;k.m.emissive.copy(ACC);k.m.emissiveIntensity=p*0.95;
+      if(k.bound!==bound){k.bound=bound;k.m.color.setHex(bound?0x2a2f39:0x171a20)}
+      let txt=k.lab;if(OPT.labels==="actions"&&acts[k.code])txt=KB.ACT[acts[k.code][0]]||txt;if(OPT.labels==="none")txt="";
+      const ink=p>0.5?"#06110f":(bound?"#d3dbea":"#6b768c");
+      if(txt!==k.txt||ink!==k.ink){k.txt=txt;k.ink=ink;k.d.visible=!!txt;if(txt)k.d.material.map=legend(txt,k.pw,k.ph,ink),k.d.material.needsUpdate=true}}
+    const extra=[...S.keys].filter(c=>!KEYSET.has(c));const ex2=extra.slice(0,5).map(c=>KB.label(c)).join(" · ");
+    if(ex2!==lastExtra){lastExtra=ex2;const el=document.getElementById("extra");el.textContent=ex2?"+ "+ex2:"";el.classList.toggle("on",!!ex2)}}
+  if(MSE){const Pm=MSE.parts,b=S.b;
+    const pl=E("bl",b&1?1:0,34),pr=E("br",b&2?1:0,34),pm=E("bm",b&4?1:0,34);
+    for(const [bt,p] of [[Pm.left,pl],[Pm.right,pr]]){bt.pivot.rotation.x=-p*0.03;bt.pivot.position.y=-p*0.5;bt.m.emissive.copy(ACC);bt.m.emissiveIntensity=p*1.0}
+    const wa=E("wa",M.wa,22),wfa=Math.min(1,Math.abs(M.wf));
+    Pm.wheel.rot.rotation.x=wa;Pm.wheel.g.position.y=Pm.wheel.y0-pm*1.6;Pm.wheel.m.emissive.copy(ACC);Pm.wheel.m.emissiveIntensity=Math.max(pm*1.1,wfa*0.8);
+    for(const s of Pm.side){const p=E("s"+s.bit,b&s.bit?1:0,34);s.g.position.x=s.x0+p*1.6;s.m.emissive.copy(ACC);s.m.emissiveIntensity=p*1.1}
+    // slide, lean, spin the mouse with the movement; leave a fading trail of dots on the pad
+    const k=OPT.sway?1:0,p3=pos3();
+    Pm.mouse.position.x=p3.x*k;Pm.mouse.position.z=p3.z*k;
+    const lz=E("lz",k*clamp(-M.vx/9000,-0.14,0.14),12),lx=E("lx",k*clamp(M.vy/9000,-0.14,0.14),12),ly=E("ly",k*clamp(-M.vx/16000,-0.2,0.2),10);
+    Pm.mouse.rotation.set(lx,ly,lz);
+    Pm.logo.opacity=0.18+Math.min(0.8,M.spd/2500);
+    Pm.stitch.material.emissiveIntensity=0.35+Math.min(1.6,M.spd/1200);
+    if(k&&(dx||dy)&&now-M.lastTr>16){M.tr.push({x:p3.x,z:p3.z,t:now});M.lastTr=now}
+    while(M.tr.length&&now-M.tr[0].t>700)M.tr.shift();
+    Pm.trail.forEach((m,i)=>{const q=M.tr[M.tr.length-1-i];if(!q){m.visible=false;return}const a=1-(now-q.t)/700;m.visible=a>0.02;m.position.x=q.x;m.position.z=q.z;m.material.opacity=Math.max(0,a)*0.7;m.scale.setScalar(0.5+0.7*a)});
+    if(M.tr.length)moving=true;
+    if(M.spd>0||M.px!==0||M.py!==0||M.wf!==0)moving=true;
+  }
+  let spinOn=OPT.spin&&now-lastInput>4000;
+  if(spinOn){spinA+=dt*0.35;moving=true}else if(Math.abs(spinA)>1e-3){spinA=Math.atan2(Math.sin(spinA),Math.cos(spinA));spinA+=(0-spinA)*(1-Math.exp(-4*dt));if(Math.abs(spinA)<1e-3)spinA=0;moving=true}
+  sway.rotation.y=spinA;
+  return moving||labelsDirty;
+}
+function frame(now){
+  const dt=Math.min(0.1,Math.max(0.001,(now-last)/1000));last=now;
+  const S=KB.S,sig=[...S.keys].sort().join(",")+"|"+S.b+"|"+S.bj+"|"+S.connected+S.play;
+  if(sig!==lastSig||S.changed){if(lastSig&&S.connected)lastInput=now;lastSig=sig;needs=true;S.changed=false}
+  if(KB.S.dx||KB.S.dy||KB.S.dw)needs=true;
+  const hint=document.getElementById("hint");
+  if(hint&&OPT.debug){const L=S.local,msg="debug · source: "+(L.state==="on"?"companion (127.0.0.1:"+L.port+")":(KB.direct?"direct":(S.mode||"none")))+" · trainer: "+(S.connected?(S.play?"live":"idle"):"not connected")+" · companion: "+L.state+" · keys: "+([...S.keys].join(" ")||"-")+" · buttons: "+S.b;
+    if(hint.textContent!==msg)hint.textContent=msg;hint.hidden=false;document.body.classList.add("debug")}
+  if(needs||OPT.spin){
+    const t0=performance.now();needs=apply(dt,now);renderer.render(scene,camera);OV3.renders++;OV3.ms=performance.now()-t0;
+  }
+  requestAnimationFrame(frame);
+}
+// test/debug hooks (read-only)
+const proj=o=>{const c=new THREE.Vector3();o.getWorldPosition(c);c.project(camera);const r=cv.getBoundingClientRect();return{x:r.left+(c.x+1)/2*r.width,y:r.top+(1-c.y)/2*r.height}};
+OV3.probe=()=>{renderer.render(scene,camera);const gl=renderer.getContext(),w=gl.drawingBufferWidth,h=gl.drawingBufferHeight,px=new Uint8Array(4),c=new Uint8Array(4);gl.readPixels(1,1,1,1,gl.RGBA,gl.UNSIGNED_BYTE,px);gl.readPixels(w>>1,h>>1,1,1,gl.RGBA,gl.UNSIGNED_BYTE,c);return{corner:[...px],center:[...c],w,h,premultipliedAlpha:gl.getContextAttributes().premultipliedAlpha,alpha:gl.getContextAttributes().alpha}};
+OV3.key=code=>{const k=KBD&&KBD.keys.find(k=>k.code===code);return k?{y:k.g.position.y,y0:k.y0,glow:k.m.emissiveIntensity,txt:k.txt,bound:k.bound,screen:proj(k.g)}:null};
+OV3.mouse=()=>{if(!MSE)return null;const p=MSE.parts;return{x:p.mouse.position.x,z:p.mouse.position.z,rot:[p.mouse.rotation.x,p.mouse.rotation.y,p.mouse.rotation.z],left:{rx:p.left.pivot.rotation.x,glow:p.left.m.emissiveIntensity},right:{rx:p.right.pivot.rotation.x,glow:p.right.m.emissiveIntensity},
+  wheel:{rot:p.wheel.rot.rotation.x,y:p.wheel.g.position.y,y0:p.wheel.y0,glow:p.wheel.m.emissiveIntensity},side:p.side.map(s=>({bit:s.bit,dx:s.g.position.x-s.x0,glow:s.m.emissiveIntensity})),trail:p.trail.filter(m=>m.visible).length,spd:M.spd}};
+OV3.keys=()=>KBD?KBD.keys.map(k=>k.code):[];OV3.counts={keys:KBD?KBD.keys.length:0};
+OV3.sway=()=>[sway.rotation.x,sway.rotation.y,sway.rotation.z];
+OV3.ready=true;OV3.three=THREE.REVISION;
+requestAnimationFrame(t=>{last=t;frame(t)});
+</script>
+/*@@PBPOP@@*/
+</body>
+</html>

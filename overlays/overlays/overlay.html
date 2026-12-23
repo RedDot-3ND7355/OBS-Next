@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Controller overlay – Controller Aim Trainer</title>
+<meta name="description" content="Transparent OBS Browser Source overlay of the Controller Aim Trainer's live DualShock / Xbox controller visual. Sticks, buttons and triggers light up as you play.">
+<meta name="robots" content="noindex,follow">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="canonical" href="https://aim.bnsbuddy.com/overlay">
+<style>
+:root{--acc:#4fd1c5;--text:#e6ebf5;--mute:#8b96ad;--bg-help:#0b0e14;--panel:#141925;--line:#283146}
+*{box-sizing:border-box}
+html,body{margin:0;width:100%;height:100%;background:transparent;color:var(--text);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;overflow:hidden}
+body.solid{background:var(--page-bg,#0b0e14)}
+body.help{background:var(--bg-help);overflow:auto}
+#stage{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:16px}
+#ovCv{display:block;pointer-events:none}
+#hint{margin:0;font-size:13px;letter-spacing:.04em;color:rgba(230,235,245,.72);text-shadow:0 1px 2px rgba(0,0,0,.55);opacity:0;transition:opacity .25s;user-select:none;pointer-events:none;text-align:center}
+#hint.on{opacity:1}
+#help{display:none;max-width:760px;margin:0 auto;padding:32px 22px 64px}
+body.help #help{display:block}
+body.help #stage{min-height:0;padding:28px 16px 8px}
+h1{font-size:28px;letter-spacing:-.4px;margin:0 0 6px}
+h1 span{color:var(--acc)}
+h2{font-size:13px;letter-spacing:1.4px;text-transform:uppercase;color:var(--mute);margin:28px 0 10px}
+p,li{color:#c3cbdb}
+.sub{color:var(--mute);margin:0 0 18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin:0 0 14px}
+.card p:last-child,.card ol:last-child{margin-bottom:0}
+ol,ul{margin:8px 0 0;padding-left:22px}
+li{margin:6px 0}
+code,.url{font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#1b2232;border:1px solid var(--line);border-radius:6px;padding:1px 6px;color:#e6ebf5}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:8px 10px;border-top:1px solid var(--line);vertical-align:top}
+th{color:var(--mute);font-weight:600;font-size:12px;letter-spacing:.04em;text-transform:uppercase}
+td:first-child{white-space:nowrap}
+a{color:var(--acc)}
+.rec{display:inline-block;color:var(--acc);font-weight:700}
+</style>
+</head>
+<body>
+<main id="stage">
+  <canvas id="ovCv" width="340" height="232" aria-label="Live controller overlay"></canvas>
+  <p id="hint">Press any button on your controller</p>
+</main>
+<article id="help">
+  <h1>Controller <span>overlay</span> for OBS</h1>
+  <p class="sub">The same live controller visual from the Aim Trainer, as its own transparent page. Free, no account needed. Want it in 3D? Try the <a href="/overlay3d?help=1">3D controller overlay</a>.</p>
+
+  <div class="card">
+    <h2 style="margin-top:0">Add it in OBS</h2>
+    <ol>
+      <li>In OBS, add a <b>Browser Source</b> (Sources → + → Browser).</li>
+      <li>Set the URL to:<br><code class="url" id="helpUrl">https://aim.bnsbuddy.com/overlay</code></li>
+      <li>Set the size to <span class="rec" id="helpSize">400 × 320</span> (width × height). That fits the default scale with a little padding for the hint.</li>
+      <li>Leave <b>Shutdown source when not visible</b> unchecked, so the controller stays connected when you switch scenes.</li>
+      <li>Press a button on your pad once after the source loads. The overlay lights up sticks, buttons and analog triggers in real time.</li>
+    </ol>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">URL options</h2>
+    <p>Add these after <code>?</code>, joined with <code>&amp;</code>. Example:<br>
+    <code id="helpEx">https://aim.bnsbuddy.com/overlay?scale=3&amp;opacity=1</code></p>
+    <table>
+      <thead><tr><th>Option</th><th>Default</th><th>What it does</th></tr></thead>
+      <tbody>
+        <tr><td><code>scale</code></td><td>3</td><td>Size of the controller, same units as Overlay size in the trainer (0.5–3). Scale 3 is the full drawing (340 × 232 CSS pixels).</td></tr>
+        <tr><td><code>opacity</code></td><td>1</td><td>Overall fade from 0.3 to 1. The in-game overlay defaults to 0.85; for OBS, 1 is usually best.</td></tr>
+        <tr><td><code>pad</code></td><td>auto</td><td>Gamepad index (0, 1, …). By default the first connected pad is used.</td></tr>
+        <tr><td><code>layout</code></td><td>auto</td><td><code>ps</code> or <code>xbox</code>. Auto-detects from the pad name; PlayStation layout if none is connected yet.</td></tr>
+        <tr><td><code>accent</code></td><td>4fd1c5</td><td>Highlight colour for pressed controls (hex, with or without <code>#</code>). <code>theme</code> is accepted as an alias.</td></tr>
+        <tr><td><code>hint</code></td><td>1</td><td><code>hint=0</code> hides the “Press any button” prompt.</td></tr>
+        <tr><td><code>bg</code></td><td>transparent</td><td>Solid page background for Window Capture / chroma key, e.g. <code>bg=00ff00</code> (green) or <code>bg=0b0e14</code> (the trainer’s dark).</td></tr>
+        <tr><td><code>user</code></td><td>off</td><td>Your trainer username, e.g. <code>user=YourName</code>. Pops a short <b>NEW PB!</b> / <b>RANK UP!</b> / warm-up streak banner on stream when you set a personal best or rank up in the trainer (signed in, and “Stream PB alerts” on in Settings → Controller display). Works in OBS and any other app; off unless you add it.</td></tr>
+        <tr><td><code>pb</code></td><td>0</td><td><code>pb=1</code> shows the same pops without a username, but only when the overlay is open in the same browser as the trainer (not in OBS).</td></tr>
+        <tr><td><code>pbtime</code></td><td>5</td><td>How long each pop stays up, in seconds (2–15).</td></tr>
+        <tr><td><code>help</code></td><td>0</td><td><code>help=1</code> shows this setup page.</td></tr>
+      </tbody>
+    </table>
+    <p style="margin-top:12px">Sticks are drawn from raw Gamepad API values (no deadzone applied), matching the in-game overlay. The overlay never takes input from the pad.</p>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">PB &amp; rank-up pops</h2>
+    <p>Add <code>&amp;user=YourName</code> (your trainer username) to the URL and the overlay celebrates on stream: a short banner when you beat a personal best on a drill or level, rank up, or finish your daily warm-up. Sign in to the trainer and keep <b>Stream PB alerts</b> on (Settings → Controller display). Example:<br><code id="helpPb">https://aim.bnsbuddy.com/overlay?user=YourName</code></p>
+    <p>Nothing else changes: without <code>user</code> the overlay never connects to the server.</p>
+  </div>
+  <div class="card">
+    <h2 style="margin-top:0">If the pad doesn’t show in OBS</h2>
+    <p>OBS’s built-in browser sometimes doesn’t see controllers. Use a Chrome window instead:</p>
+    <ol>
+      <li>Open <code id="helpChrome">https://aim.bnsbuddy.com/overlay?bg=00ff00</code> in a regular Chrome (or Edge) window. Resize the window to about the recommended size.</li>
+      <li>In OBS, add a <b>Window Capture</b> of that Chrome window.</li>
+      <li>Right-click the source → Filters → + → <b>Color Key</b>. Key colour <code>#00FF00</code>, then raise Similarity / Smoothness until the green is gone.</li>
+      <li>Or skip the key and use a solid backdrop that matches your scene, e.g. <code>?bg=0b0e14</code>.</li>
+    </ol>
+    <p>This page is also at <code>/overlay.html</code>. There is also a <a href="/overlay3d?help=1">3D version at /overlay3d</a>, and the trainer itself is at <a href="/">aim.bnsbuddy.com</a>.</p>
+  </div>
+</article>
+<script>
+/* Controller Aim Trainer — standalone OBS overlay.
+   Same drawing as the in-game overlay in aim-trainer.html (v21 / v21b).
+   Query options: scale, opacity, pad, layout, accent|theme, hint, bg, help, user, pb, pbtime. */
+const Q=new URLSearchParams(location.search);
+const num=(k,d,lo,hi)=>{const v=parseFloat(Q.get(k));return Number.isFinite(v)?Math.min(hi,Math.max(lo,v)):d};
+const OPT={
+  scale:num("scale",3,0.5,3),
+  opacity:num("opacity",1,0.3,1),
+  pad:Q.has("pad")&&Number.isFinite(+Q.get("pad"))?Math.max(0,Math.floor(+Q.get("pad"))):null,
+  layout:(Q.get("layout")||"").toLowerCase(),
+  accent:parseHex(Q.get("accent")||Q.get("theme")),
+  hint:Q.get("hint")!=="0",
+  help:Q.get("help")==="1",
+  bg:parseBg(Q.get("bg"))
+};
+function parseHex(s){if(!s)return"#4fd1c5";s=s.trim().replace(/^#/,"");if(/^([0-9a-f]{3})$/i.test(s))s=s.split("").map(c=>c+c).join("");return/^[0-9a-f]{6}$/i.test(s)?"#"+s.toLowerCase():"#4fd1c5"}
+function parseBg(s){if(!s||/^(transparent|none|0)$/i.test(s))return"transparent";s=s.trim();if(/^(rgb|hsl|#)/i.test(s))return s;if(/^([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(s))return"#"+s;return"transparent"}
+
+const S={ovSize:OPT.scale,ovOpacity:OPT.opacity};
+const pad={idx:null,name:"",prev:[],btn:[],axes:[0,0,0,0],gp:null};
+function padKind(){if(OPT.layout==="ps"||OPT.layout==="xbox")return OPT.layout;if(pad.idx==null)return"ps";const s=(pad.name||"").toLowerCase();
+  return/045e|xbox|xinput/.test(s)?"xbox":/054c|dualsense|dualshock|playstation|wireless controller/.test(s)?"ps":"generic"}
+function readPad(){
+  const list=navigator.getGamepads?navigator.getGamepads():[];
+  let gp=null;
+  if(OPT.pad!=null){const g=list[OPT.pad];if(g&&g.connected!==false)gp=g}
+  else{
+    if(pad.idx!=null)gp=list[pad.idx];
+    if(!gp||gp.connected===false){gp=null;for(const g of list){if(g&&g.connected!==false){gp=g;break}}}
+  }
+  if(!gp){if(pad.idx!=null){pad.idx=null;pad.gp=null;pad.name="";pad.btn=[];pad.axes=[0,0,0,0]}return null}
+  pad.idx=gp.index;pad.name=gp.id;pad.gp=gp;
+  pad.btn=gp.buttons.map(b=>typeof b==="object"?b.value:b);
+  pad.axes=[...gp.axes];while(pad.axes.length<4)pad.axes.push(0);
+  return gp;
+}
+function padKindLay(){const k=padKind();return{k,lay:k==="xbox"?"xbox":"ps"}}
+
+// ===== v21 on-screen controller overlay (OBS-style) — drawing copied from aim-trainer.html =====
+const OV={sig:"",draws:0,layout:null,ms:0,dirty:true};
+const ovDirty=()=>{OV.dirty=true};
+const OVW=340,OVH=232,OV_BASE=1/3;   // v21b: drawn at 1/3 of the v21 size (size slider ×3 = old size)
+const OV_LAY={
+  ps:{dp:[62,90],face:[280,92],ls:[111,137],rs:[229,137],sel:[103,58],sta:[237,58],home:[170,141],pad:true},
+  xbox:{ls:[88,96],dp:[128,137],face:[252,96],rs:[212,137],sel:[146,98],sta:[194,98],home:[170,66],pad:false}};
+const OV_FACE={ps:[["#6fa8ff","x"],["#ff6b6b","o"],["#ec8fd0","s"],["#38d39f","t"]],xbox:[["#5ee07a","A"],["#ff5a5a","B"],["#4fa3ff","X"],["#ffcf3a","Y"]]};
+function ovDraw(c,lay,kind,b,a,on){const K=(S.ovSize||1)*OV_BASE,LW=w=>Math.max(w,1.1/K),SMALL=K<0.55;const L=OV_LAY[lay],v=i=>b[i]||0,P=i=>v(i)>0.5,ACC=OPT.accent||"#4fd1c5",OFF="#262b36",EDGE="#3a4150";
+  const rr=(x,y,w,h,r)=>{c.beginPath();c.moveTo(x+r,y);c.arcTo(x+w,y,x+w,y+h,r);c.arcTo(x+w,y+h,x,y+h,r);c.arcTo(x,y+h,x,y,r);c.arcTo(x,y,x+w,y,r);c.closePath()};
+  // triggers (analog fill) + bumpers
+  for(const [i,x,lab] of [[6,62,lay==="ps"?"L2":"LT"],[7,218,lay==="ps"?"R2":"RT"]]){rr(x,4,60,24,7);c.fillStyle="#0d0f14";c.fill();c.strokeStyle=EDGE;c.lineWidth=LW(1.5);c.stroke();
+    const f=Math.max(0,Math.min(1,v(i)));if(f>0.01){c.save();rr(x,4,60,24,7);c.clip();c.fillStyle=ACC;c.fillRect(x,4+24*(1-f),60,24*f);c.restore()}
+    if(!SMALL){c.fillStyle=f>0.55?"#06110f":"#9aa6bb";c.font="bold 11px system-ui,sans-serif";c.textAlign="center";c.textBaseline="middle";c.fillText(lab,x+30,16)}}
+  for(const [i,x,lab] of [[4,60,lay==="ps"?"L1":"LB"],[5,216,lay==="ps"?"R1":"RB"]]){rr(x,31,64,11,5);c.fillStyle=P(i)?ACC:"#14171e";c.fill();c.strokeStyle=EDGE;c.stroke()}
+  // body silhouette
+  c.beginPath();c.moveTo(96,40);c.lineTo(244,40);c.bezierCurveTo(284,40,304,56,317,96);c.bezierCurveTo(331,141,337,192,321,213);c.bezierCurveTo(304,233,274,226,261,201);
+  {const A=OV_LAY[lay].arch||170,B=Math.max(179,A+9);c.bezierCurveTo(249,B,239,A,214,A);c.lineTo(126,A);c.bezierCurveTo(101,A,91,B,79,201);}c.bezierCurveTo(66,226,36,233,19,213);c.bezierCurveTo(3,192,9,141,23,96);c.bezierCurveTo(36,56,56,40,96,40);c.closePath();
+  c.fillStyle="#050608";c.fill();c.strokeStyle="#1f2430";c.lineWidth=LW(2);c.stroke();
+  if(L.pad){const tc=typeof PRO!=="undefined"&&HB.dev&&PRO.tclick;rr(114,46,112,56,8);c.fillStyle=P(17)||tc?ACC:"#0f1218";c.fill();c.strokeStyle=EDGE;c.lineWidth=LW(1.2);c.stroke();
+    if(typeof PRO!=="undefined"&&lbActive()&&(!HB.dev||HB.kind!=="xb")){const lc=rgb2hex(PRO.lb.cur);c.save();c.shadowColor=lc;c.shadowBlur=8;c.fillStyle=lc;rr(118,41,104,3.5,1.7);c.fill();rr(109,48,3,52,1.5);c.fill();rr(228,48,3,52,1.5);c.fill();c.restore()}
+    if(typeof PRO!=="undefined"&&HB.dev)PRO.touch.forEach((t,i)=>{if(!t.on)return;c.beginPath();c.arc(118+104*t.x,50+48*t.y,Math.max(4,2/K),0,7);c.fillStyle=i?"#7aa2ff":"#ffffff";c.fill()})}
+  // d-pad
+  const [dx,dy]=L.dp;for(const [i,ox,oy,w,h] of [[12,-6,-21,12,15],[13,-6,6,12,15],[14,-21,-6,15,12],[15,6,-6,15,12]]){rr(dx+ox,dy+oy,w,h,3);c.fillStyle=P(i)?ACC:OFF;c.fill();c.strokeStyle=EDGE;c.lineWidth=LW(1);c.stroke()}
+  c.fillStyle=OFF;c.fillRect(dx-6,dy-6,12,12);
+  // face buttons (bottom, right, left, top)
+  const [fx,fy]=L.face,FC=OV_FACE[lay],gen=kind==="generic";
+  [[0,0,19],[1,19,0],[2,-19,0],[3,0,-19]].forEach(([i,ox,oy])=>{const x=fx+ox,y=fy+oy,[col,sym]=FC[i],p=P(i);
+    c.beginPath();c.arc(x,y,SMALL?10.5:9.5,0,7);c.fillStyle=p?col:OFF;c.fill();c.strokeStyle=p||SMALL?col:EDGE;c.lineWidth=LW(SMALL?2.4:1.2);c.stroke();if(SMALL)return;
+    const ink=p?"#06080c":(gen?"#7d879a":col);c.strokeStyle=ink;c.fillStyle=ink;c.lineWidth=LW(1.8);
+    if(gen){c.beginPath();c.arc(x,y,2.6,0,7);c.fill()}
+    else if(lay==="ps"){c.beginPath();if(sym==="x"){c.moveTo(x-4,y-4);c.lineTo(x+4,y+4);c.moveTo(x+4,y-4);c.lineTo(x-4,y+4)}else if(sym==="o")c.arc(x,y,4.3,0,7);else if(sym==="s")c.rect(x-4,y-4,8,8);else{c.moveTo(x,y-5);c.lineTo(x+4.6,y+3.2);c.lineTo(x-4.6,y+3.2);c.closePath()}c.stroke()}
+    else{c.font="bold 11px system-ui,sans-serif";c.textAlign="center";c.textBaseline="middle";c.fillText(sym,x,y+0.5)}});
+  // small buttons
+  for(const [i,[x,y]] of [[8,L.sel],[9,L.sta]]){rr(x-7,y-4,14,8,4);c.fillStyle=P(i)?ACC:OFF;c.fill();c.strokeStyle=EDGE;c.lineWidth=LW(1);c.stroke()}
+  {const [x,y]=L.home;c.beginPath();c.arc(x,y,lay==="ps"?5:8,0,7);c.fillStyle=P(16)?ACC:OFF;c.fill();c.strokeStyle=EDGE;c.stroke()}
+  // sticks: live 2D position + L3/R3
+  for(const [i,ax,ay,[x,y]] of [[10,0,1,L.ls],[11,2,3,L.rs]]){const sx=Math.max(-1,Math.min(1,a[ax]||0)),sy=Math.max(-1,Math.min(1,a[ay]||0)),p=P(i);
+    c.beginPath();c.arc(x,y,21,0,7);c.fillStyle="#0c0e13";c.fill();c.strokeStyle=EDGE;c.lineWidth=LW(1.4);c.stroke();
+    c.beginPath();c.arc(x,y,13,0,7);c.strokeStyle="#1a1e27";c.lineWidth=LW(1);c.stroke();
+    const m=Math.hypot(sx,sy);if(m>0.05){c.beginPath();c.moveTo(x,y);c.lineTo(x+sx*13,y+sy*13);c.strokeStyle=ACC;c.globalAlpha=0.5;c.lineWidth=LW(2);c.stroke();c.globalAlpha=1}
+    c.beginPath();c.arc(x+sx*11,y+sy*11,11,0,7);c.fillStyle=p?ACC:"#2c323e";c.fill();c.strokeStyle=m>0.05?ACC:"#495266";c.lineWidth=LW(1.5);c.stroke()}
+  /* Standalone overlay: the "No controller" dim is replaced by the HTML hint so the silhouette stays visible in OBS. */}
+function ovFrame(){const cv=document.getElementById("ovCv");if(!cv)return;
+  const gp=readPad(),{k,lay}=padKindLay();
+  const b=gp?pad.btn:[],a=gp?pad.axes:[0,0,0,0];
+  const sig=lay+(gp?"1":"0")+b.map(v=>Math.round((v||0)*50)).join(",")+"|"+a.slice(0,4).map(v=>Math.round(v*100)).join(",")+"|"+S.ovSize+S.ovOpacity+(k==="generic"?"g":"")+OPT.accent;
+  if(!OV.dirty&&sig===OV.sig)return;OV.sig=sig;OV.dirty=false;
+  const t0=performance.now(),sc=(S.ovSize||1)*OV_BASE,dpr=Math.min(3,Math.max(2,devicePixelRatio||1)),W=Math.round(OVW*sc),H=Math.round(OVH*sc);
+  if(cv.width!==Math.round(W*dpr)){cv.width=Math.round(W*dpr);cv.height=Math.round(H*dpr)}
+  cv.style.width=W+"px";cv.style.height=H+"px";cv.style.display="block";cv.style.opacity=S.ovOpacity==null?1:S.ovOpacity;
+  const c=cv.getContext("2d");c.setTransform(dpr*sc,0,0,dpr*sc,0,0);c.clearRect(0,0,OVW,OVH);
+  ovDraw(c,lay,k,b,a,!!gp);OV.layout=lay;OV.draws++;OV.ms=performance.now()-t0;
+  const hint=document.getElementById("hint");
+  if(hint)hint.classList.toggle("on",OPT.hint&&!gp);
+}
+
+function recSize(){const sc=(OPT.scale||1)*OV_BASE,w=Math.round(OVW*sc)+60,h=Math.round(OVH*sc)+(OPT.hint?88:48);return{w,h}}
+function setupPage(){
+  document.documentElement.style.setProperty("--acc",OPT.accent);
+  if(OPT.help){document.body.classList.add("help","solid")}
+  else if(OPT.bg!=="transparent"){document.body.classList.add("solid");document.body.style.setProperty("--page-bg",OPT.bg);document.body.style.background=OPT.bg}
+  const {w,h}=recSize();
+  const set=(id,t)=>{const el=document.getElementById(id);if(el)el.textContent=t};
+  const base=location.origin+"/overlay";
+  set("helpSize",w+" × "+h);
+  set("helpUrl",base);
+  const ex=document.getElementById("helpEx");if(ex)ex.textContent=base+"?scale="+OPT.scale+"&opacity="+OPT.opacity;
+  {const pe=document.getElementById("helpPb");if(pe)pe.textContent=base+"?user=YourName"}const ch=document.getElementById("helpChrome");if(ch)ch.textContent=base+"?bg=00ff00&scale="+OPT.scale;
+}
+function loop(){ovFrame();requestAnimationFrame(loop)}
+window.addEventListener("gamepadconnected",()=>{ovDirty();readPad();ovFrame()});
+window.addEventListener("gamepaddisconnected",()=>{pad.idx=null;pad.gp=null;ovDirty();ovFrame()});
+setupPage();ovDirty();loop();
+</script>
+<!-- v26: personal-best / rank-up pops (opt-in: ?user=NAME across apps via the server, ?pb=1 same browser only) -->
+<style>
+#pbPop{position:fixed;left:50%;top:10px;z-index:60;transform:translate(-50%,-24px) scale(.86);opacity:0;pointer-events:none;
+  padding:9px 18px 10px;border-radius:14px;background:linear-gradient(135deg,rgba(18,23,35,.94),rgba(24,31,48,.9));border:2px solid var(--acc,#4fd1c5);
+  box-shadow:0 0 0 1px rgba(0,0,0,.4),0 0 26px color-mix(in srgb,var(--acc,#4fd1c5) 55%,transparent);text-align:center;color:#fff;white-space:nowrap;
+  font:900 22px/1.1 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;letter-spacing:.02em;text-shadow:0 2px 6px rgba(0,0,0,.6);
+  transition:opacity .25s ease,transform .45s cubic-bezier(.2,1.5,.4,1)}
+#pbPop.on{opacity:1;transform:translate(-50%,0) scale(1)}
+#pbPop .pt{display:block;color:var(--acc,#4fd1c5);font-size:13px;letter-spacing:.22em;font-weight:800}
+#pbPop .pt.rank{color:#ffd23d}
+#pbPop small{display:block;margin-top:3px;font:600 12px/1.3 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#c3cbdb;letter-spacing:.02em}
+#pbPop.on .pv{animation:pbPulse .9s ease-out 1}
+@keyframes pbPulse{0%{transform:scale(.7)}45%{transform:scale(1.18)}100%{transform:scale(1)}}
+#pbPop .pv{display:inline-block}
+body.help #pbPop{position:fixed}
+</style>
+<div id="pbPop" role="status" aria-live="polite"></div>
+<script>
+(function(){
+  const Q=new URLSearchParams(location.search),user=(Q.get("user")||"").trim(),same=Q.get("pb")==="1"||!!user,dur=Math.max(2,Math.min(15,+Q.get("pbtime")||5))*1000;
+  const el=document.getElementById("pbPop"),seen=new Set(),queue=[];let busy=false;
+  const S=window.OVPB={user:user||null,mode:null,shown:0,last:null,seen:0,show:ev=>push(ev)};
+  const esc=s=>String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+  const fmt=n=>Number(n||0).toLocaleString("en-US");
+  function html(ev){const what=esc(ev.drillName||"")+(ev.diffName&&ev.diff!=="b"?" · "+esc(ev.diffName):"");
+    if(ev.type==="rank")return`<span class="pt rank">RANK UP!</span><span class="pv">${esc(ev.rank||"")}</span><small>${ev.scope==="overall"?"Overall rank":what}${ev.prevRank?" · was "+esc(ev.prevRank):""}</small>`;
+    if(ev.type==="warmup")return`<span class="pt">WARM-UP DONE</span><span class="pv">🔥 ${fmt(ev.streak)}-day streak</span><small>Daily warm-up complete</small>`;
+    return`<span class="pt">NEW PB!</span><span class="pv">${fmt(ev.score)}</span><small>${what}${ev.prev!=null?" · +"+fmt(ev.score-ev.prev):""}</small>`}
+  function next(){if(busy||!queue.length)return;busy=true;const ev=queue.shift();el.innerHTML=html(ev);void el.offsetWidth;el.classList.add("on");S.shown++;S.last=ev;
+    setTimeout(()=>{el.classList.remove("on");setTimeout(()=>{busy=false;next()},450)},dur)}
+  function push(ev){if(!ev||!ev.type)return;const key=ev.cid||ev.id;if(key!=null){if(seen.has(key))return;seen.add(key)}
+    if(user&&ev.user&&String(ev.user).toLowerCase()!==user.toLowerCase())return;S.seen++;queue.push(ev);if(queue.length>4)queue.shift();next()}
+  if(!same)return;
+  // same browser (game and overlay open in one Chrome): BroadcastChannel, no account needed
+  try{const bc=new BroadcastChannel("cat-overlay");bc.onmessage=e=>push(e.data);S.mode="local"}catch(e){}
+  if(!/^[A-Za-z0-9_]{3,16}$/.test(user))return;
+  // across apps (OBS): server-sent events, falling back to polling if the stream is blocked or buffered by a proxy
+  const U=encodeURIComponent(user);let es=null,hello=false,pollT=null,since=0;
+  function poll(){fetch("/api/overlay/events?user="+U+(since?"&since="+since:""),{cache:"no-store"}).then(r=>r.json()).then(j=>{
+      for(const ev of j.events||[])push(ev);if(j.last)since=Math.max(since,j.last)}).catch(()=>{}).finally(()=>{pollT=setTimeout(poll,4000)})}
+  function startPoll(){if(pollT)return;if(es){try{es.close()}catch(e){}es=null}S.mode="poll";poll()}
+  if(typeof EventSource==="function"){
+    try{es=new EventSource("/api/overlay/stream?user="+U);S.mode="sse-connecting";
+      es.addEventListener("hello",()=>{hello=true;S.mode="sse"});
+      es.onmessage=e=>{try{push(JSON.parse(e.data))}catch(er){}};
+      es.onerror=()=>{if(!hello)startPoll()};
+      setTimeout(()=>{if(!hello)startPoll()},8000)}catch(e){startPoll()}
+  }else startPoll();
+})();
+</script>
+</body>
+</html>

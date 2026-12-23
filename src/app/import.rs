@@ -43,6 +43,8 @@ pub(crate) struct ImportedItem {
     pub monitoring: u32,
     /// Item blend mode (`blend_type`).
     pub blend: crate::core::gpu::BlendMode,
+    /// Item scale filtering (`scale_filter`).
+    pub scale_filter: crate::core::video::ScaleFilter,
     /// Audio sync offset (ms; OBS stores nanoseconds, can be negative —
     /// only delays are kept).
     pub sync_ms: u32,
@@ -210,6 +212,14 @@ fn obs_audio_device(type_id: &str, settings: &Value) -> AudioDevice {
     }
 }
 
+fn scale_filter_of(entry: &Value) -> crate::core::video::ScaleFilter {
+    entry
+        .get("scale_filter")
+        .and_then(|v| v.as_str())
+        .and_then(crate::core::video::ScaleFilter::from_obs)
+        .unwrap_or_default()
+}
+
 fn blend_of(entry: &Value) -> crate::core::gpu::BlendMode {
     entry
         .get("blend_type")
@@ -367,6 +377,7 @@ pub(crate) fn parse_collection(path: &Path) -> Result<ImportSummary, String> {
                     device: None,
                     monitoring: 0,
                     blend: blend_of(entry),
+                    scale_filter: scale_filter_of(entry),
                     sync_ms: 0,
                     tracks: crate::core::audio_bus::ALL_TRACKS,
                     balance: 0.5,
@@ -390,6 +401,7 @@ pub(crate) fn parse_collection(path: &Path) -> Result<ImportSummary, String> {
                 device: None,
                 monitoring: 0,
                 blend: blend_of(entry),
+                scale_filter: scale_filter_of(entry),
                 sync_ms: 0,
                 tracks: crate::core::audio_bus::ALL_TRACKS,
                 balance: 0.5,
@@ -427,6 +439,7 @@ pub(crate) fn parse_collection(path: &Path) -> Result<ImportSummary, String> {
                         .then(|| obs_audio_device(&t, src.get("settings").unwrap_or(&Value::Null))),
                     monitoring: monitoring_of(src),
                     blend: blend_of(entry),
+                    scale_filter: scale_filter_of(entry),
                     sync_ms: sync_of(src),
                     tracks: tracks_of(src),
                     balance: balance_of(src),
@@ -819,6 +832,7 @@ fn profile_hotkeys(raw: &[(String, Vec<Value>)]) -> (Vec<super::hotkeys::Binding
             "OBSBasic.StopRecording" => Some(HotkeyAction::StopRecord),
             "OBSBasic.PauseRecording" => Some(HotkeyAction::PauseRecord),
             "OBSBasic.UnpauseRecording" => Some(HotkeyAction::UnpauseRecord),
+            "OBSBasic.SplitFile" => Some(HotkeyAction::SplitRecord),
             "OBSBasic.StartReplayBuffer" => Some(HotkeyAction::StartReplay),
             "OBSBasic.StopReplayBuffer" => Some(HotkeyAction::StopReplay),
             "ReplayBuffer.Save" => Some(HotkeyAction::SaveReplay),
@@ -1223,8 +1237,9 @@ impl ObsNextApp {
                 self.save_settings_quietly();
                 self.profile_name = self.lib_unique(super::library::LibKind::Profile, &p.name);
                 self.saved_profile_name = self.profile_name.clone();
-                self.apply_profile(p);
+                let details = self.apply_profile(p);
                 done.push(format!("profile \"{}\"", p.name));
+                done.extend(details);
 
                 let (bindings, skipped) = profile_hotkeys(&p.hotkeys);
                 let added = self.add_hotkeys(bindings.into_iter());
@@ -1333,7 +1348,10 @@ impl ObsNextApp {
     }
 
     /// Stream service + key, bitrate, encoder and recording folder → outputs.
-    fn apply_profile(&mut self, p: &ProfileSettings) {
+    /// Bring an OBS profile's outputs over. Returns report lines for the
+    /// recording, replay and reconnect settings that came with it.
+    fn apply_profile(&mut self, p: &ProfileSettings) -> Vec<String> {
+        let mut details = Vec::new();
         let codec = p.encoder.clone().unwrap_or_else(|| "x264".into());
         let mode = if codec == "x264" {
             EncoderMode::Shared
@@ -1383,16 +1401,127 @@ impl ObsNextApp {
             };
             let o = &mut self.outputs[idx];
             o.sink = OutputSink::File { path: path.clone() };
-            o.encoder.codec = codec;
+            o.encoder.codec = codec.clone();
             o.encoder.mode = mode;
             if let Some(b) = p.video_bitrate {
                 o.encoder.bitrate = b.max(o.encoder.bitrate);
             }
+
+            // Format, file splitting, MP4 copies.
+            if let Some(f) = p.rec_format {
+                o.format = f;
+                details.push(format!("recording format {}", f.label()));
+            }
+            if let Some((minutes, mb)) = p.split {
+                o.split_minutes = minutes;
+                o.split_mb = mb;
+                if minutes > 0 {
+                    details.push(format!("new recording file every {minutes} min"));
+                } else if mb > 0 {
+                    details.push(format!(
+                        "new recording file at {mb} MB{}",
+                        if o.encoder.obs_encoder().is_some() {
+                            ""
+                        } else {
+                            " (with an OBS encoder; the built-in ones split by time)"
+                        }
+                    ));
+                }
+            }
+            if let (Some(remux), crate::core::output::RecFormat::Mkv) = (p.auto_remux, o.format) {
+                o.remux_mp4 = remux;
+                if remux {
+                    details.push("MP4 copy of each recording".into());
+                }
+            }
+        }
+
+        // Replay buffer: on in OBS → an enabled Replay Buffer output, saving
+        // next to the recordings like OBS does.
+        if let Some(secs) = p.replay_seconds {
+            let idx = match self
+                .outputs
+                .iter()
+                .position(|o| o.service == Service::ReplayBuffer)
+            {
+                Some(i) => i,
+                None => {
+                    self.outputs
+                        .push(Output::for_service(Service::ReplayBuffer, 6000));
+                    self.outputs.len() - 1
+                }
+            };
+            let o = &mut self.outputs[idx];
+            let range = crate::core::output::REPLAY_SECONDS;
+            o.replay_seconds = secs.clamp(*range.start(), *range.end());
+            o.enabled = true;
+            if let Some(path) = &p.recording_path {
+                o.sink = OutputSink::File { path: path.clone() };
+            }
+            o.encoder.codec = codec.clone();
+            o.encoder.mode = mode;
+            if let Some(b) = p.video_bitrate {
+                o.encoder.bitrate = b.max(o.encoder.bitrate);
+            }
+            details.push(format!("replay buffer ({} s)", o.replay_seconds));
+        }
+
+        // Reconnecting (only what the profile sets; the rest keeps ours).
+        let before = self.reconnect;
+        if let Some(on) = p.reconnect {
+            self.reconnect.enabled = on;
+        }
+        if let Some(d) = p.retry_delay_s {
+            self.reconnect.first_wait_s = d.clamp(1, 30);
+        }
+        if let Some(n) = p.max_retries {
+            self.reconnect.max_tries = n.clamp(1, 100);
+        }
+        if self.reconnect != before || p.reconnect.is_some() {
+            details.push(if self.reconnect.enabled {
+                format!(
+                    "reconnect ({} tries, {} s apart)",
+                    self.reconnect.max_tries, self.reconnect.first_wait_s
+                )
+            } else {
+                "no reconnecting (as in OBS)".to_string()
+            });
+        }
+
+        // Stream delay (on with its seconds, or off).
+        if let Some(secs) = p.stream_delay {
+            let before = self.stream_delay;
+            self.stream_delay.enabled = secs > 0;
+            if secs > 0 {
+                self.stream_delay.seconds = secs;
+            }
+            crate::core::stream_delay::set_seconds(self.stream_delay.effective());
+            if self.stream_delay != before || secs > 0 {
+                details.push(if secs > 0 {
+                    format!("stream delay ({secs} s)")
+                } else {
+                    "no stream delay (as in OBS)".to_string()
+                });
+            }
+        }
+        // Audio sample rate (streams and recordings).
+        if let Some(rate) = p.sample_rate {
+            if rate != self.sample_rate && !self.any_output_running() {
+                self.set_sample_rate(rate);
+                details.push(format!("audio at {:.1} kHz", rate as f32 / 1000.0));
+            }
+        }
+        if p.manual_split {
+            details.push(
+                "manual file splitting (Split Recording: hotkey, or the button next to Pause)"
+                    .into(),
+            );
         }
 
         self.outputs_draft = self.outputs.clone();
         self.draft_dirty = false;
         self.save_settings_quietly();
+        details
     }
 }
 
@@ -1547,6 +1676,17 @@ fn profile_ui(ui: &mut Ui, p: &ProfileSettings) {
                 if let Some(path) = &p.recording_path {
                     row(ui, "Recordings", path.clone());
                 }
+                if let Some(f) = p.rec_format {
+                    let split = match p.split {
+                        Some((m, _)) if m > 0 => format!(", new file every {m} min"),
+                        Some((_, mb)) if mb > 0 => format!(", new file at {mb} MB"),
+                        _ => String::new(),
+                    };
+                    row(ui, "Format", format!("{}{split}", f.label()));
+                }
+                if let Some(secs) = p.replay_seconds {
+                    row(ui, "Replay buffer", format!("{secs} s"));
+                }
                 if !p.hotkeys.is_empty() {
                     row(ui, "Hotkeys", format!("{}", p.hotkeys.len()));
                 }
@@ -1640,10 +1780,7 @@ fn build_scene(scene: &ImportedScene, obs_canvas: Option<(f32, f32)>, rescale: b
                 filters: obs_filters(&it.filters),
             });
         }
-        if matches!(
-            source.kind,
-            crate::core::capture::CaptureKind::Display { .. }
-        ) {
+        if source.kind.is_local() {
             let _ = source.start();
         }
         s.add_item(source);
@@ -1651,6 +1788,7 @@ fn build_scene(scene: &ImportedScene, obs_canvas: Option<(f32, f32)>, rescale: b
             last.visible = it.visible;
             last.locked = it.locked;
             last.blend = it.blend;
+            last.scale_filter = it.scale_filter;
             if let Some((t, canvas)) = it.transform {
                 last.transform = Some(if rescale {
                     let (w, h) = canvas.or(obs_canvas).unwrap_or((1920.0, 1080.0));

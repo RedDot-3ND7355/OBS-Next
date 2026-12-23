@@ -38,6 +38,12 @@ pub enum CaptureKind {
     Group {
         name: String,
     },
+    /// Keyboard / mouse / controller drawn by OBS Next itself; reads input
+    /// whatever window has focus (see `input_overlay`).
+    InputOverlay {
+        #[serde(default)]
+        config: super::input_overlay::InputOverlayConfig,
+    },
 }
 
 impl CaptureKind {
@@ -51,7 +57,16 @@ impl CaptureKind {
             CaptureKind::Obs { .. } => "OBS Source",
             CaptureKind::Scene { .. } => "Scene",
             CaptureKind::Group { .. } => "Group",
+            CaptureKind::InputOverlay { .. } => "Input Overlay",
         }
+    }
+
+    /// Rendered by OBS Next itself on a thread (start it when loaded).
+    pub fn is_local(&self) -> bool {
+        matches!(
+            self,
+            CaptureKind::Display { .. } | CaptureKind::InputOverlay { .. }
+        )
     }
 }
 
@@ -170,6 +185,28 @@ impl ObsFilter {
     }
 }
 
+/// An OBS window capture with enabled filters: OBS Next captures the window
+/// itself (as smooth as without filters) and the image goes through a copy
+/// of the source's filters in the plugin host (a feed, like filtered
+/// scenes). OBS's own frames show until that's running.
+#[derive(Debug)]
+pub struct WindowFx {
+    /// OBS Next's capture of the window.
+    pub raw: Arc<Mutex<CapturedFrame>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    feed: Option<WindowFeed>,
+}
+
+#[derive(Debug)]
+struct WindowFeed {
+    id: u64,
+    /// The filtered image.
+    out: Arc<Mutex<CapturedFrame>>,
+    size: (u32, u32),
+    filter_ids: Vec<u64>,
+    showing: bool,
+}
+
 #[derive(Debug)]
 pub struct CaptureSource {
     /// Set for sources imported from OBS Studio.
@@ -184,6 +221,8 @@ pub struct CaptureSource {
     /// Plugin sources: currently on screen (Program/Preview and visible).
     showing: bool,
     stop_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Window capture with filters (see `WindowFx`).
+    window_fx: Option<WindowFx>,
 }
 
 impl CaptureSource {
@@ -199,6 +238,7 @@ impl CaptureSource {
             latest_pixels: None,
             showing: false,
             stop_flag: None,
+            window_fx: None,
         }
     }
 
@@ -324,6 +364,31 @@ impl CaptureSource {
         }
     }
 
+    /// A new Input Overlay (keyboard + mouse to start with).
+    pub fn input_overlay(name: impl Into<String>) -> Self {
+        Self::with_kind(
+            name.into(),
+            CaptureKind::InputOverlay {
+                config: Default::default(),
+            },
+        )
+    }
+
+    /// Input Overlay: new settings (redraws with them right away).
+    pub fn set_input_overlay(&mut self, config: super::input_overlay::InputOverlayConfig) {
+        let CaptureKind::InputOverlay { config: c } = &mut self.kind else {
+            return;
+        };
+        if *c == config {
+            return;
+        }
+        *c = config;
+        if self.active {
+            self.stop();
+            let _ = self.start();
+        }
+    }
+
     /// New, inactive source with the same configuration.
     pub fn duplicate(&self, name: impl Into<String>) -> Self {
         let mut s = Self::with_kind(name.into(), self.kind.clone());
@@ -397,6 +462,19 @@ impl CaptureSource {
                 self.sync_native_window();
                 Ok(())
             }
+            CaptureKind::InputOverlay { config } => {
+                let pixels = Arc::new(Mutex::new(CapturedFrame::default()));
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.latest_pixels = Some(pixels.clone());
+                self.stop_flag = Some(stop.clone());
+                let config = config.clone();
+                thread::Builder::new()
+                    .name("input-overlay".into())
+                    .spawn(move || super::input_overlay::run(config, pixels, stop))
+                    .map_err(|e| e.to_string())?;
+                self.active = true;
+                Ok(())
+            }
             _ => {
                 self.active = true;
                 Ok(())
@@ -426,6 +504,136 @@ impl CaptureSource {
         // The window (or cursor / client area) may have changed.
         self.stop_native_window();
         self.sync_native_window();
+        self.stop_window_fx();
+    }
+
+    /// Like `wants_native_window`, for window captures whose enabled
+    /// filters then run on a feed (`WindowFx`).
+    fn wants_window_fx(&self) -> bool {
+        let (CaptureKind::Obs { type_id }, Some(o)) = (&self.kind, &self.obs_origin) else {
+            return false;
+        };
+        type_id == "window_capture"
+            && o.settings.get("method").and_then(|m| m.as_i64()) != Some(1)
+            && o.settings
+                .get("window")
+                .and_then(|w| w.as_str())
+                .is_some_and(|w| !w.is_empty())
+            && o.filters.iter().any(|f| f.enabled)
+    }
+
+    /// Keep a filtered window capture's own capture and feed running
+    /// (called every frame; `plugins`: the plugin host is available).
+    pub fn sync_window_fx(&mut self, plugins: bool) {
+        let want = plugins && self.active && cfg!(windows) && self.wants_window_fx();
+        if !want {
+            self.stop_window_fx();
+            return;
+        }
+        if self.window_fx.is_none() {
+            #[cfg(windows)]
+            {
+                let Some(o) = &self.obs_origin else { return };
+                let raw = Arc::new(Mutex::new(CapturedFrame::default()));
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let settings = o.settings.clone();
+                {
+                    let (raw, stop) = (raw.clone(), stop.clone());
+                    thread::spawn(move || run_native_window(settings, raw, stop));
+                }
+                self.window_fx = Some(WindowFx {
+                    raw,
+                    stop,
+                    feed: None,
+                });
+            }
+            #[cfg(not(windows))]
+            return;
+        }
+        let filters: Vec<ObsFilter> = self
+            .obs_origin
+            .as_ref()
+            .map(|o| o.filters.clone())
+            .unwrap_or_default();
+        let ids: Vec<u64> = filters.iter().map(|f| f.id).collect();
+        let showing = self.showing;
+        let name = format!("{} (filters)", self.name);
+        let Some(fx) = self.window_fx.as_mut() else {
+            return;
+        };
+        // The window's size, once OBS Next is capturing it.
+        let size = fx
+            .raw
+            .lock()
+            .ok()
+            .filter(|f| f.native && f.width > 0 && f.height > 0)
+            .map(|f| (f.width.min(8192), f.height.min(8192)));
+        let Some(size) = size else {
+            return; // not found (yet): OBS's frames meanwhile
+        };
+        if let Some(feed) = &mut fx.feed {
+            if feed.size == size && feed.filter_ids == ids {
+                if feed.showing != showing {
+                    feed.showing = showing;
+                    super::plugin_runtime::set_showing(feed.id, showing);
+                }
+                return;
+            }
+        }
+        // New, resized window or other filters: a fresh feed (attached
+        // before the old one goes).
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(3 << 60);
+        // Two ids: the feed, and (+1) the raw capture's texture.
+        let id = NEXT_ID.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+        let out = super::plugin_runtime::attach_feed(
+            id,
+            &name,
+            size,
+            showing,
+            filters.iter().map(ObsFilter::spec).collect(),
+        );
+        let old = fx.feed.replace(WindowFeed {
+            id,
+            out,
+            size,
+            filter_ids: ids,
+            showing,
+        });
+        if let Some(old) = old {
+            super::plugin_runtime::detach(old.id);
+        }
+    }
+
+    fn stop_window_fx(&mut self) {
+        if let Some(fx) = self.window_fx.take() {
+            fx.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(feed) = fx.feed {
+                super::plugin_runtime::detach(feed.id);
+            }
+        }
+    }
+
+    /// A filtered window capture ready to draw: (feed id, OBS Next's
+    /// capture, the filtered image, size). The compositor copies the
+    /// capture into the feed (id), and draws the filtered image.
+    pub fn window_fx_frames(
+        &self,
+    ) -> Option<(
+        u64,
+        Arc<Mutex<CapturedFrame>>,
+        Arc<Mutex<CapturedFrame>>,
+        (u32, u32),
+    )> {
+        let fx = self.window_fx.as_ref()?;
+        let feed = fx.feed.as_ref()?;
+        let captured = fx.raw.lock().ok().is_some_and(|f| f.native);
+        let filtered = feed.out.lock().ok().is_some_and(|f| f.shared.is_some());
+        (captured && filtered).then(|| (feed.id, fx.raw.clone(), feed.out.clone(), feed.size))
+    }
+
+    /// The filter feed's id, for filter edits (they go to both).
+    fn window_feed_id(&self) -> Option<u64> {
+        self.window_fx.as_ref()?.feed.as_ref().map(|f| f.id)
     }
 
     /// OBS window capture sources (Windows Graphics Capture method, no
@@ -519,12 +727,18 @@ impl CaptureSource {
         if self.active && self.is_plugin() {
             super::plugin_runtime::set_filter_enabled(self.id, filter, enabled);
         }
+        if let Some(feed) = self.window_feed_id() {
+            super::plugin_runtime::set_filter_enabled(feed, filter, enabled);
+        }
         self.sync_native_window();
     }
 
     pub fn set_filter_settings(&mut self, filter: u64, settings: serde_json::Value) {
         if let Some(f) = self.filter_mut(filter) {
             f.settings = settings.clone();
+        }
+        if let Some(feed) = self.window_feed_id() {
+            super::plugin_runtime::update_filter(feed, filter, settings.clone());
         }
         if self.active && self.is_plugin() {
             super::plugin_runtime::update_filter(self.id, filter, settings);
@@ -576,6 +790,7 @@ impl CaptureSource {
     }
 
     pub fn stop(&mut self) {
+        self.stop_window_fx();
         if self.active && matches!(self.kind, CaptureKind::Obs { .. }) {
             super::plugin_runtime::detach(self.id);
         }

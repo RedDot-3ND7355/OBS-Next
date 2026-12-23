@@ -11,6 +11,8 @@
 //! - `import.rs`   — OBS scene-collection import
 
 mod automation;
+mod backup;
+mod splash;
 mod canvas_edit;
 mod chat;
 mod chat_account;
@@ -34,6 +36,8 @@ mod scenes;
 mod settings;
 mod sources;
 mod stats;
+mod support;
+mod thumbs;
 mod tools;
 mod top_bar;
 mod vertical;
@@ -55,6 +59,7 @@ use crate::ui::{theme, widgets};
 use egui::Context;
 use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
 use import::ImportState;
+pub use splash::{Launcher, SPLASH_SIZE};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -174,6 +179,25 @@ impl Default for ReconnectSettings {
     }
 }
 
+/// Settings → Stream → Stream delay (OBS's Advanced → Stream Delay):
+/// viewers see streams this many seconds late.
+#[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
+pub(crate) struct StreamDelaySettings {
+    pub enabled: bool,
+    pub seconds: u32,
+}
+
+impl StreamDelaySettings {
+    /// Seconds in effect (0: off).
+    pub fn effective(&self) -> u32 {
+        if self.enabled {
+            self.seconds.clamp(1, crate::core::stream_delay::MAX_SECONDS)
+        } else {
+            0
+        }
+    }
+}
+
 /// Longest wait between reconnect tries.
 const STREAM_RETRY_MAX: Duration = Duration::from_secs(30);
 /// Up this long again = the connection is back (tries start over).
@@ -278,6 +302,8 @@ pub struct ObsNextApp {
     profile_name: String,
     /// Active scene collection (collections/<name>.json).
     collection_name: String,
+    /// Scene thumbnails saved last run (see app/thumbs.rs).
+    saved_thumbs: thumbs::SavedThumbs,
     lib_edit: library::LibEdit,
     /// Last profile name written to disk (to save edits once typing is done).
     saved_profile_name: String,
@@ -318,6 +344,13 @@ pub struct ObsNextApp {
     /// checked about once a second.
     refresh_hz: f64,
     refresh_checked: Option<Instant>,
+    /// Minimized with no projector or floating panel open: nothing on
+    /// screen, so the UI only ticks (10 times a second) and draws nothing.
+    window_hidden: bool,
+    /// A live canvas (preview, projector, vertical canvas) was drawn this
+    /// frame. Without one, canvas frames don't make the UI repaint: the
+    /// window redraws only for input and its own timer.
+    canvas_shown: std::cell::Cell<bool>,
     /// Settings → Video edits not applied yet.
     video_draft: Option<crate::core::video::VideoSettings>,
     /// Program scene last frame (by name: indexes shift when scenes move).
@@ -327,6 +360,10 @@ pub struct ObsNextApp {
     /// scenes.json as last written, and when we last checked for changes.
     scenes_saved: String,
     scenes_checked: Instant,
+    /// Input since the last scene autosave check (see `autosave_scenes`).
+    scenes_activity: bool,
+    /// Last check that ran without input (remote control, automation).
+    scenes_idle_checked: Instant,
     /// Move/resize in progress on the edit canvas.
     canvas_drag: Option<canvas_edit::Drag>,
     /// A source inside the selected group, edited on its own: (group, index).
@@ -369,6 +406,10 @@ pub struct ObsNextApp {
 
     // --- Import ---
     show_import_dialog: bool,
+    /// Settings → General → Backup.
+    backup_ui: backup::BackupUi,
+    /// Crash prompt, log viewer, updates.
+    support: support::Support,
     import: ImportState,
 
     /// Panels popped out into their own OS windows.
@@ -403,6 +444,10 @@ pub struct ObsNextApp {
     audio_props_open: bool,
     /// Stream reconnect settings (Settings → Stream).
     reconnect: ReconnectSettings,
+    /// Stream delay settings (Settings → Stream).
+    stream_delay: StreamDelaySettings,
+    /// Settings → Audio → Sample rate for streams and recordings (Hz).
+    sample_rate: u32,
 
     /// Undo / redo history of scene and source edits.
     undo: edit::UndoState,
@@ -437,6 +482,10 @@ pub struct ObsNextApp {
     automation: automation::Automation,
     /// CPU sampling for the Stats panel.
     cpu: stats::CpuSample,
+    /// Benchmark running (Stats panel), and the last one's summary file
+    /// and text.
+    bench: Option<stats::Bench>,
+    bench_last: Option<(PathBuf, String)>,
 
     // --- Global hotkeys ---
     hotkeys: hotkeys::Hotkeys,
@@ -463,9 +512,19 @@ pub struct ObsNextApp {
 }
 
 impl ObsNextApp {
+    #[allow(dead_code)]
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::setup(&cc.egui_ctx);
         top_bar::round_window_corners(cc);
+        Self::build(&cc.egui_ctx, cc.wgpu_render_state.as_ref())
+    }
+
+    /// Everything the app loads at startup (settings, profile, scenes,
+    /// engine). The splash (`splash::Launcher`) shows while it runs.
+    pub(crate) fn build(
+        ctx: &egui::Context,
+        render_state: Option<&eframe::egui_wgpu::RenderState>,
+    ) -> Self {
 
         let mut compositor = Compositor::default();
 
@@ -531,6 +590,7 @@ impl ObsNextApp {
             mixer_dirty: false,
             profile_name: "Streaming".into(),
             collection_name: "Default".into(),
+            saved_thumbs: thumbs::SavedThumbs::default(),
             lib_edit: library::LibEdit::default(),
             saved_profile_name: "Streaming".into(),
             selected_source: None,
@@ -547,6 +607,8 @@ impl ObsNextApp {
             last_frame: None,
             refresh_hz: 60.0,
             refresh_checked: None,
+            window_hidden: false,
+            canvas_shown: std::cell::Cell::new(false),
             obs_tr_run: None,
             container_fx: std::collections::HashMap::new(),
             audio_fx: std::collections::HashMap::new(),
@@ -557,6 +619,8 @@ impl ObsNextApp {
             transition_from: None,
             scenes_saved: String::new(),
             scenes_checked: Instant::now(),
+            scenes_activity: false,
+            scenes_idle_checked: Instant::now(),
             canvas_drag: None,
             selected_child: None,
             child_drag: None,
@@ -581,6 +645,8 @@ impl ObsNextApp {
             reveal_key: None,
             show_encoder_help: false,
             show_import_dialog: false,
+            backup_ui: backup::BackupUi::default(),
+            support: support::Support::new(),
             import: ImportState::default(),
             props_window: None,
             floating: Vec::new(),
@@ -601,11 +667,10 @@ impl ObsNextApp {
             tbar_from: None,
             quick_fade: None,
             wizard: None,
-            gpu_vendor: cc
-                .wgpu_render_state
-                .as_ref()
-                .map(|rs| rs.adapter.get_info().vendor),
+            gpu_vendor: render_state.map(|rs| rs.adapter.get_info().vendor),
             cpu: Default::default(),
+            bench: None,
+            bench_last: None,
             automation: Default::default(),
             iso_running: Vec::new(),
             chat: Default::default(),
@@ -620,6 +685,8 @@ impl ObsNextApp {
             monitor_on: None,
             audio_props_open: false,
             reconnect: ReconnectSettings::default(),
+            stream_delay: StreamDelaySettings::default(),
+            sample_rate: crate::core::audio_bus::SAMPLE_RATE,
             remote: remote::Remote::default(),
             plugin_host: PluginHost::default(),
             obs_dir_override: None,
@@ -627,10 +694,7 @@ impl ObsNextApp {
             rename_buf: String::new(),
             toast: None,
             clock: Instant::now(),
-            engine: cc
-                .wgpu_render_state
-                .as_ref()
-                .map(|rs| Engine::new(rs, cc.egui_ctx.clone())),
+            engine: render_state.map(|rs| Engine::new(rs, ctx.clone())),
         };
         app.refresh_layouts();
         if !persist::settings_path().exists() {
@@ -657,8 +721,31 @@ impl ObsNextApp {
 
     // ---- Layouts --------------------------------------------------------
 
+    /// Saved panel layouts: in the config folder (an installed app can't
+    /// write next to itself). The first time, the layouts shipped next to
+    /// the app (or in the folder it runs from) are copied in.
     fn layouts_dir() -> PathBuf {
-        PathBuf::from("layouts")
+        let dir = crate::app_config_dir().join("layouts");
+        if !dir.exists() && fs::create_dir_all(&dir).is_ok() {
+            let shipped = std::env::current_exe()
+                .ok()
+                .and_then(|e| e.parent().map(|p| p.join("layouts")))
+                .into_iter()
+                .chain(std::iter::once(PathBuf::from("layouts")));
+            for from in shipped {
+                for e in fs::read_dir(&from).into_iter().flatten().flatten() {
+                    let p = e.path();
+                    if p.extension().is_some_and(|x| x == "json") {
+                        if let Some(name) = p.file_name() {
+                            if !dir.join(name).exists() {
+                                let _ = fs::copy(&p, dir.join(name));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        dir
     }
 
     fn layout_path(name: &str) -> PathBuf {
@@ -752,6 +839,7 @@ impl ObsNextApp {
                         fx: Default::default(),
                         parents: Vec::new(),
                         blend: Default::default(),
+                        scale: Default::default(),
                     }),
                     None => {
                         self.plan_scene(scene, &mut Vec::new(), &mut visiting, time, &fx, &mut out)
@@ -786,6 +874,7 @@ impl ObsNextApp {
                             fx: Default::default(),
                             parents: Vec::new(),
                             blend: Default::default(),
+                            scale: Default::default(),
                         }),
                     }
                 })
@@ -846,7 +935,8 @@ impl ObsNextApp {
                 .map(|s| s.name.clone())
         };
         let program_scene = name(self.compositor.program_scene).filter(|_| !main_idle);
-        let preview_scene = name(self.preview_scene).filter(|_| self.studio_mode && !main_idle);
+        let preview_scene = name(self.preview_scene)
+            .filter(|_| self.studio_mode && !main_idle && !self.window_hidden);
         // Thumbnails: the last frame each scene showed on Program / Preview.
         let on_screen: Vec<&str> = [&program_scene, &preview_scene]
             .into_iter()
@@ -898,7 +988,9 @@ impl ObsNextApp {
         engine.set_plan(RenderPlan {
             iso,
             program: program_items,
-            preview: (self.studio_mode && !main_idle).then(|| items(self.preview_scene)),
+            // Nobody sees Preview while minimized: don't draw it.
+            preview: (self.studio_mode && !main_idle && !self.window_hidden)
+                .then(|| items(self.preview_scene)),
             transition,
             obs_transition,
             program_scene,
@@ -909,7 +1001,15 @@ impl ObsNextApp {
         engine.set_audio_feeds(self.mixer.feeds());
     }
 
+    /// A live canvas to draw (the UI then repaints with every canvas frame).
     fn canvas_texture(&self, canvas: Canvas) -> Option<egui::TextureId> {
+        self.canvas_shown.set(true);
+        self.canvas_texture_quiet(canvas)
+    }
+
+    /// The same, for small pictures that needn't move at the canvas rate
+    /// (scene cards): they refresh with the UI's own timer.
+    fn canvas_texture_quiet(&self, canvas: Canvas) -> Option<egui::TextureId> {
         self.engine.as_ref().and_then(|e| e.output(canvas))
     }
 
@@ -1000,6 +1100,7 @@ impl ObsNextApp {
                         fx: Default::default(),
                         parents: parents.clone(),
                         blend: it.blend,
+                        scale: it.scale_filter,
                     }),
                     None => {
                         parents.insert(0, (t, size));
@@ -1011,6 +1112,42 @@ impl ObsNextApp {
                 continue;
             }
             if let Some(frame) = &it.source.latest_pixels {
+                // A window capture with filters: OBS Next's own capture goes
+                // through the filters (copied into its feed), and the
+                // filtered image is drawn.
+                let filtered = it.source.window_fx_frames().and_then(|(id, raw, out, size)| {
+                    let feed = crate::core::plugin_runtime::feed_texture(id)?;
+                    if !fx.borrow().iter().any(|p| p.id == id) {
+                        let (cw, ch) = crate::core::video::canvas();
+                        let fill = crate::core::transform::Transform {
+                            scale: [
+                                cw as f32 / size.0.max(1) as f32,
+                                ch as f32 / size.1.max(1) as f32,
+                            ],
+                            ..Default::default()
+                        };
+                        fx.borrow_mut().push(crate::core::gpu::ContainerPlan {
+                            id,
+                            items: vec![PlanItem {
+                                id: id + 1,
+                                frame: raw,
+                                transform: Some(Default::default()),
+                                keep_alpha: false,
+                                fx: Default::default(),
+                                parents: vec![(fill, size)],
+                                blend: Default::default(),
+                                scale: Default::default(),
+                            }],
+                            size,
+                            feed,
+                        });
+                    }
+                    Some((id, out))
+                });
+                let (item_id, frame) = match &filtered {
+                    Some((id, out)) => (*id, out),
+                    None => (it.source.id, frame),
+                };
                 // Fitted items inside a group / nested scene, or on a vertical
                 // scene: fit that one's canvas (the compositor's own default
                 // is the main canvas).
@@ -1030,10 +1167,11 @@ impl ObsNextApp {
                     ))
                 });
                 out.push(PlanItem {
-                    id: it.source.id,
+                    id: item_id,
                     frame: frame.clone(),
                     transform,
-                    keep_alpha: it.source.is_plugin(),
+                    keep_alpha: it.source.is_plugin()
+                        || matches!(it.source.kind, CaptureKind::InputOverlay { .. }),
                     // Native sources: GPU filters in the compositor.
                     fx: match (&it.source.obs_origin, it.source.is_plugin()) {
                         (Some(o), false) => crate::core::native_filters::params(&o.filters, time),
@@ -1041,6 +1179,7 @@ impl ObsNextApp {
                     },
                     parents: parents.clone(),
                     blend: it.blend,
+                    scale: it.scale_filter,
                 });
             }
         }
@@ -1512,6 +1651,7 @@ impl ObsNextApp {
     /// Preview in Studio Mode, and not hidden) render, saving GPU time.
     fn sync_plugin_sources(&mut self) {
         let on_air = self.on_air_containers();
+        let plugins = self.obs_dir().is_some();
         let compositor = &mut self.compositor;
         let containers = compositor
             .scenes
@@ -1524,6 +1664,7 @@ impl ObsNextApp {
                     .map(|g| (format!("group:{}", g.name), g)),
             );
         let keep_all = self.keep_all_loaded;
+        let mut overlay_wanted = false;
         for (key, scene) in containers {
             let live = on_air.contains(&key);
             // "Keep in memory": rendered (not heard) while off screen.
@@ -1532,12 +1673,27 @@ impl ObsNextApp {
                 if !item.source.is_plugin() {
                     continue;
                 }
+                // The trainer's input overlays: OBS Next serves and feeds them.
+                if !overlay_wanted && !crate::core::overlay_server::started() {
+                    overlay_wanted = item
+                        .source
+                        .obs_origin
+                        .as_ref()
+                        .filter(|o| o.type_id == "browser_source")
+                        .and_then(|o| o.settings.get("url").and_then(|u| u.as_str()))
+                        .is_some_and(crate::core::overlay_server::wants);
+                }
                 let showing = (live || keep_scene) && item.visible || item.keep_loaded;
                 item.source.set_showing(showing);
                 if !item.source.active {
                     let _ = item.source.start();
                 }
+                // Window captures with filters: OBS Next's capture, filtered.
+                item.source.sync_window_fx(plugins);
             }
+        }
+        if overlay_wanted {
+            crate::core::overlay_server::ensure_started();
         }
     }
 
@@ -1718,7 +1874,36 @@ impl ObsNextApp {
         self.stream_started.is_some()
     }
 
+    /// Streaming, recording or a replay buffer running.
+    pub(super) fn any_output_running(&self) -> bool {
+        self.stream_started.is_some() || self.record_started.is_some() || self.replay_started.is_some()
+    }
+
+    /// Settings → Audio → Sample rate. OBS encoders follow after the
+    /// plugin host restarts (done here; nothing may be running).
+    pub(super) fn set_sample_rate(&mut self, rate: u32) {
+        if rate == self.sample_rate {
+            return;
+        }
+        self.sample_rate = rate;
+        crate::core::audio_bus::set_output_rate(rate);
+        crate::core::plugin_runtime::restart();
+    }
+
     fn toggle_streaming(&mut self) {
+        // Stopped, but delayed streams are still sending what they hold:
+        // pressing again ends them now.
+        if self.stream_started.is_none() {
+            if let Some((n, _)) = crate::core::stream_delay::draining() {
+                crate::core::stream_delay::cancel_all();
+                self.notify(if n == 1 {
+                    "Delayed stream ended now".to_string()
+                } else {
+                    format!("{n} delayed streams ended now")
+                });
+                return;
+            }
+        }
         if self.stream_started.take().is_some() {
             self.stream_retries.clear();
             if let Some(e) = &self.engine {
@@ -1729,7 +1914,15 @@ impl ObsNextApp {
             for o in self.outputs.iter_mut().filter(|o| o.service.is_stream()) {
                 o.stop();
             }
-            self.notify("Stream ended");
+            let delay = self.stream_delay.effective();
+            if delay > 0 {
+                self.notify(format!(
+                    "Stream stopping: viewers see the last {delay} s first (stream delay). \
+                     Press the button again to end it now."
+                ));
+            } else {
+                self.notify("Stream ended");
+            }
             return;
         }
         self.start_encoding(SessionKind::Stream);
@@ -1772,6 +1965,41 @@ impl ObsNextApp {
 
     pub(super) fn is_record_paused(&self) -> bool {
         self.record_paused_at.is_some()
+    }
+
+    /// Split the recording: every recording output continues in a new file
+    /// (OBS's "Split Recording"; also by hotkey and remote control).
+    pub(super) fn split_recording(&mut self) {
+        if self.record_started.is_none() || self.is_record_paused() {
+            return;
+        }
+        let builtin: Vec<Output> = self
+            .outputs
+            .iter()
+            .filter(|o| {
+                o.enabled
+                    && o.service.session() == SessionKind::Record
+                    && o.encoder.obs_encoder().is_none()
+            })
+            .cloned()
+            .collect();
+        let mut split = 0;
+        if !builtin.is_empty() {
+            let refs: Vec<&Output> = builtin.iter().collect();
+            let r = self
+                .engine
+                .as_ref()
+                .map(|e| e.encoders().split_recording(&refs));
+            match r {
+                Some(Ok(n)) => split += n,
+                Some(Err(e)) => self.notify(format!("Couldn't split the recording: {e}")),
+                None => {}
+            }
+        }
+        split += self.split_obs_recordings();
+        if split > 0 {
+            self.notify("Recording continues in a new file");
+        }
     }
 
     /// Pause / resume recording. Built-in encoders finish the file so far
@@ -2353,6 +2581,7 @@ impl eframe::App for ObsNextApp {
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.load_saved_thumbnails(ctx);
         // Frame cap: windows present without vsync (see main.rs), so input
         // alone (a fast mouse sends ~1000 moves a second, window drags too)
         // could redraw every window hundreds of times a second and starve
@@ -2381,6 +2610,14 @@ impl eframe::App for ObsNextApp {
             }
         }
         self.last_frame = Some(Instant::now());
+        self.window_hidden = ctx.input(|i| i.viewport().minimized == Some(true))
+            && self.projectors.is_empty()
+            && self.floating.is_empty();
+        if self.window_hidden {
+            if let Some(e) = &self.engine {
+                e.set_ui_idle(true);
+            }
+        }
         self.paint_window_background(ctx);
         if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
             self.window_rects.insert(floating::WinId::Main, r);
@@ -2416,6 +2653,9 @@ impl eframe::App for ObsNextApp {
         self.kick_tick();
         self.automation_tick();
         self.sync_monitoring();
+        if ctx.input(|i| !i.events.is_empty()) {
+            self.scenes_activity = true;
+        }
         self.autosave_scenes(false);
         self.undo_tick(ctx);
         self.edit_shortcuts(ctx);
@@ -2428,14 +2668,32 @@ impl eframe::App for ObsNextApp {
         self.poll_recording_notes();
         self.poll_screenshots();
         self.sync_iso();
+        self.bench_tick();
         // ~30 fps keeps meters and timers smooth (also without new canvas
         // frames). egui starts timed repaints one predicted frame early, so
         // add that back, or this fires every ~16 ms and adds frames between
         // the canvas-driven ones.
         let early = Duration::from_secs_f32(ctx.input(|i| i.predicted_dt).clamp(0.0, 0.1));
-        ctx.request_repaint_after(Duration::from_millis(33) + early);
+        // Studio: meters and timers at ~30 fps. Settings / Help: ~20 fps
+        // is plenty for what moves there.
+        let tick = if self.view == View::Studio { 33 } else { 50 };
+        if self.window_hidden {
+            // Minimized: outputs, hotkeys, automation and autosave keep
+            // ticking; nothing is drawn until the window comes back.
+            ctx.request_repaint_after(Duration::from_millis(100));
+            if ctx.input(|i| i.viewport().close_requested()) {
+                self.autosave_scenes(true);
+                self.autosave_workspace();
+                self.save_settings_quietly();
+                self.save_thumbnails();
+            }
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(tick) + early);
+        self.canvas_shown.set(false);
 
         self.top_bar(ctx);
+        self.support_ui(ctx);
         self.window_frame(ctx);
         self.import_window(ctx);
         self.properties_window(ctx);
@@ -2454,12 +2712,18 @@ impl eframe::App for ObsNextApp {
         widgets::paint_focus_ring(ctx);
         self.floating_windows(ctx);
         self.projector_windows(ctx);
+        // No live canvas on screen (Settings, Help, the preview tab hidden
+        // behind another): canvas frames stop waking the UI.
+        if let Some(e) = &self.engine {
+            e.set_ui_idle(!self.canvas_shown.get());
+        }
 
         // Closing: save everything now (autosave runs every couple of seconds).
         if ctx.input(|i| i.viewport().close_requested()) {
             self.autosave_scenes(true);
             self.autosave_workspace();
             self.save_settings_quietly();
+            self.save_thumbnails();
         }
 
         // Mixer: save after the change is finished (not on every drag frame).

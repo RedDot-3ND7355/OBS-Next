@@ -137,7 +137,9 @@ impl ObsNextApp {
         let paused = self.is_record_paused();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let width = if recording { (w - 4.0) / 2.0 } else { w };
+            // Recording: Stop (half), Pause and Split (a quarter each).
+            let width = if recording { (w - 8.0) / 2.0 } else { w };
+            let small = (w - 8.0) / 4.0;
             if widgets::action_button_w(
                 ui,
                 Some(if recording { Icon::Stop } else { Icon::Record }),
@@ -171,11 +173,28 @@ impl ObsNextApp {
                         Tone::Secondary
                     },
                     40.0,
-                    width,
+                    small,
                 )
                 .clicked()
             {
                 self.toggle_record_pause();
+            }
+            if recording {
+                let r = ui.add_enabled_ui(!paused, |ui| {
+                    widgets::action_button_w(
+                        ui,
+                        Some(Icon::Duplicate),
+                        None,
+                        "Split",
+                        Tone::Secondary,
+                        40.0,
+                        small,
+                    )
+                    .on_hover_text("Continue the recording in a new file")
+                });
+                if r.inner.clicked() {
+                    self.split_recording();
+                }
             }
         });
         ui.add_space(4.0);

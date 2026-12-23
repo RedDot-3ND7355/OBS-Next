@@ -16,6 +16,8 @@ enum MenuAction {
     Screenshot,
     Wizard,
     Import,
+    Logs,
+    CheckUpdates,
     TogglePanel(Panel),
     SaveLayout,
     LoadLayout(String),
@@ -63,11 +65,11 @@ impl ObsNextApp {
                 }
 
                 ui.horizontal_centered(|ui| {
-                    widgets::logo(ui, 28.0, BG);
+                    widgets::logo(ui, 30.0, BG);
                     ui.add_space(4.0);
                     ui.spacing_mut().item_spacing.x = 5.0;
-                    ui.label(RichText::new("OBS").font(font_sb(17.0)).color(TEXT));
-                    ui.label(RichText::new("Next").font(font_sb(17.0)).color(ACCENT));
+                    ui.label(RichText::new("OBS").font(font_brand(19.0)).color(TEXT));
+                    ui.label(RichText::new("Next").font(font_brand(19.0)).color(ACCENT));
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.add_space(26.0);
 
@@ -91,6 +93,8 @@ impl ObsNextApp {
                         self.timers(ui);
                         ui.add_space(14.0);
                         self.profile_chip(ui);
+                        ui.add_space(12.0);
+                        self.update_chip(ui);
                     });
                 });
             });
@@ -287,6 +291,12 @@ impl ObsNextApp {
                 if widgets::menu_item(ui, Some(Icon::Help), "Setup wizard…").clicked() {
                     action = Some(MenuAction::Wizard);
                 }
+                if widgets::menu_item(ui, Some(Icon::Info), "View logs…").clicked() {
+                    action = Some(MenuAction::Logs);
+                }
+                if widgets::menu_item(ui, Some(Icon::Refresh), "Check for updates…").clicked() {
+                    action = Some(MenuAction::CheckUpdates);
+                }
                 widgets::menu_separator(ui);
                 widgets::menu_label(ui, "PANELS");
                 for (panel, open) in &panels {
@@ -347,6 +357,14 @@ impl ObsNextApp {
             MenuAction::Wizard => {
                 widgets::close_popup(ui);
                 self.wizard = Some(super::wizard::Wizard::new());
+            }
+            MenuAction::Logs => {
+                widgets::close_popup(ui);
+                self.support.logs = Some(super::support::LogViewer::open(None));
+            }
+            MenuAction::CheckUpdates => {
+                widgets::close_popup(ui);
+                self.check_for_updates(ui.ctx());
             }
             MenuAction::Screenshot => {
                 widgets::close_popup(ui);
@@ -488,7 +506,7 @@ fn window_controls(ui: &mut Ui, ctx: &Context) {
 /// Set when Windows rounds (and outlines) the window itself.
 static NATIVE_CORNERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn native_corners() -> bool {
+pub(super) fn native_corners() -> bool {
     NATIVE_CORNERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 

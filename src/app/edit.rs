@@ -45,6 +45,7 @@ pub(crate) struct ClipSource {
     visible: bool,
     transform: Option<Transform>,
     blend: crate::core::gpu::BlendMode,
+    scale_filter: crate::core::video::ScaleFilter,
 }
 
 /// Text put on the system clipboard when a source is copied: pasting it
@@ -161,6 +162,7 @@ impl ObsNextApp {
             visible: it.visible,
             transform: it.transform,
             blend: it.blend,
+            scale_filter: it.scale_filter,
         });
         self.clip.pending_text = Some(clip_marker(&name));
         self.notify(format!("Copied \"{name}\""));
@@ -191,7 +193,7 @@ impl ObsNextApp {
             target.items.iter().map(|it| it.source.name.as_str()),
         );
         let mut source = clip.source.duplicate(name.clone());
-        if matches!(source.kind, CaptureKind::Display { .. }) {
+        if source.kind.is_local() {
             let _ = source.start();
         }
         let item = crate::core::composite::SceneItem {
@@ -200,6 +202,7 @@ impl ObsNextApp {
             locked: false,
             transform: clip.transform,
             blend: clip.blend,
+            scale_filter: clip.scale_filter,
             keep_loaded: false,
         };
         let s = &mut self.compositor.scenes[scene];

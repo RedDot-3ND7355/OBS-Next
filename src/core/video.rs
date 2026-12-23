@@ -6,7 +6,227 @@
 //! compositor's textures and these values always agree.
 
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+
+/// How an image is resampled when its size changes: per scene item (OBS's
+/// "Scale Filtering") and for the canvas going to the output resolution
+/// (OBS's "Downscale Filter").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScaleFilter {
+    /// Smooth and cheap (what a scene item uses unless set otherwise).
+    #[default]
+    Bilinear,
+    /// Hard pixel edges (pixel art, retro games).
+    Point,
+    /// Sharper than bilinear, 16 samples.
+    Bicubic,
+    /// Sharpest, 36 samples.
+    Lanczos,
+    /// Averages every pixel it covers: best for strong downscaling.
+    Area,
+}
+
+impl ScaleFilter {
+    pub const ALL: [ScaleFilter; 5] = [
+        ScaleFilter::Bilinear,
+        ScaleFilter::Point,
+        ScaleFilter::Bicubic,
+        ScaleFilter::Lanczos,
+        ScaleFilter::Area,
+    ];
+
+    /// The output downscale choices (OBS offers no point there).
+    pub const DOWNSCALE: [ScaleFilter; 4] = [
+        ScaleFilter::Bilinear,
+        ScaleFilter::Area,
+        ScaleFilter::Bicubic,
+        ScaleFilter::Lanczos,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ScaleFilter::Bilinear => "Bilinear",
+            ScaleFilter::Point => "Point",
+            ScaleFilter::Bicubic => "Bicubic",
+            ScaleFilter::Lanczos => "Lanczos",
+            ScaleFilter::Area => "Area",
+        }
+    }
+
+    /// The compositor shader's code for it.
+    pub fn code(self) -> u32 {
+        match self {
+            ScaleFilter::Bilinear => 0,
+            ScaleFilter::Point => 1,
+            ScaleFilter::Bicubic => 2,
+            ScaleFilter::Lanczos => 3,
+            ScaleFilter::Area => 4,
+        }
+    }
+
+    fn from_code(c: u8) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|f| f.code() == c as u32)
+            .unwrap_or_default()
+    }
+
+    /// OBS's names: a scene item's `scale_filter` ("disable" = ours by
+    /// default), profiles' `ScaleType`.
+    pub fn from_obs(s: &str) -> Option<Self> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "point" => ScaleFilter::Point,
+            "bilinear" | "disable" => ScaleFilter::Bilinear,
+            "bicubic" => ScaleFilter::Bicubic,
+            "lanczos" => ScaleFilter::Lanczos,
+            "area" => ScaleFilter::Area,
+            _ => return None,
+        })
+    }
+
+    /// libobs's `enum obs_scale_type`.
+    pub fn obs_scale_type(self) -> i32 {
+        match self {
+            ScaleFilter::Point => 1,
+            ScaleFilter::Bicubic => 2,
+            ScaleFilter::Bilinear => 3,
+            ScaleFilter::Lanczos => 4,
+            ScaleFilter::Area => 5,
+        }
+    }
+}
+
+/// The YCbCr colour space encoders get (OBS's Advanced → Video → Color
+/// Space). HDR spaces (Rec. 2100) need a 10-bit pipeline OBS Next doesn't
+/// have yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ColorSpace {
+    /// HD video (what nearly everything expects).
+    #[default]
+    Rec709,
+    /// SD video (older players, some capture workflows).
+    Rec601,
+    /// Rec. 709 colours with the sRGB curve (OBS's "sRGB").
+    Srgb,
+}
+
+impl ColorSpace {
+    pub const ALL: [ColorSpace; 3] = [ColorSpace::Rec709, ColorSpace::Rec601, ColorSpace::Srgb];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ColorSpace::Rec709 => "Rec. 709",
+            ColorSpace::Rec601 => "Rec. 601",
+            ColorSpace::Srgb => "sRGB",
+        }
+    }
+
+    /// Luma weights of red and blue (Kr, Kb).
+    pub fn kr_kb(self) -> (f32, f32) {
+        match self {
+            ColorSpace::Rec601 => (0.299, 0.114),
+            ColorSpace::Rec709 | ColorSpace::Srgb => (0.2126, 0.0722),
+        }
+    }
+
+    /// FFmpeg's names: (matrix, primaries, transfer).
+    pub fn ffmpeg_tags(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            ColorSpace::Rec709 => ("bt709", "bt709", "bt709"),
+            ColorSpace::Rec601 => ("smpte170m", "smpte170m", "smpte170m"),
+            ColorSpace::Srgb => ("bt709", "bt709", "iec61966-2-1"),
+        }
+    }
+
+    /// libobs's `enum video_colorspace`.
+    pub fn obs_value(self) -> i32 {
+        match self {
+            ColorSpace::Rec601 => 1,
+            ColorSpace::Rec709 => 2,
+            ColorSpace::Srgb => 3,
+        }
+    }
+
+    /// OBS profiles' `ColorSpace` ("709", "601", "sRGB", "2100PQ"…);
+    /// `None` for what OBS Next can't do.
+    pub fn from_obs(s: &str) -> Option<Self> {
+        match s.trim() {
+            "709" => Some(ColorSpace::Rec709),
+            "601" => Some(ColorSpace::Rec601),
+            "sRGB" | "srgb" => Some(ColorSpace::Srgb),
+            _ => None,
+        }
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            ColorSpace::Rec709 => 0,
+            ColorSpace::Rec601 => 1,
+            ColorSpace::Srgb => 2,
+        }
+    }
+
+    fn from_code(c: u8) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|s| s.code() == c)
+            .unwrap_or_default()
+    }
+}
+
+/// Limited (16–235, what video uses) or full (0–255) range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ColorRange {
+    #[default]
+    Limited,
+    Full,
+}
+
+impl ColorRange {
+    pub const ALL: [ColorRange; 2] = [ColorRange::Limited, ColorRange::Full];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ColorRange::Limited => "Limited",
+            ColorRange::Full => "Full",
+        }
+    }
+
+    pub fn is_full(self) -> bool {
+        self == ColorRange::Full
+    }
+
+    /// FFmpeg's `-color_range`.
+    pub fn ffmpeg(self) -> &'static str {
+        match self {
+            ColorRange::Limited => "tv",
+            ColorRange::Full => "pc",
+        }
+    }
+
+    /// libobs's `enum video_range_type`.
+    pub fn obs_value(self) -> i32 {
+        match self {
+            ColorRange::Limited => 1,
+            ColorRange::Full => 2,
+        }
+    }
+
+    /// OBS profiles' `ColorRange` ("Partial" / "Full").
+    pub fn from_obs(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "partial" => Some(ColorRange::Limited),
+            "full" => Some(ColorRange::Full),
+            _ => None,
+        }
+    }
+}
+
+fn default_downscale() -> ScaleFilter {
+    // OBS Studio's default.
+    ScaleFilter::Bicubic
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoSettings {
@@ -19,6 +239,14 @@ pub struct VideoSettings {
     /// Frame rate as a fraction (30000/1001 = 29.97).
     pub fps_num: u32,
     pub fps_den: u32,
+    /// How the canvas is scaled to the output resolution.
+    #[serde(default = "default_downscale")]
+    pub downscale: ScaleFilter,
+    /// What encoders get: colour space and range.
+    #[serde(default)]
+    pub color_space: ColorSpace,
+    #[serde(default)]
+    pub color_range: ColorRange,
 }
 
 impl Default for VideoSettings {
@@ -30,6 +258,9 @@ impl Default for VideoSettings {
             out_h: 1080,
             fps_num: 30,
             fps_den: 1,
+            downscale: default_downscale(),
+            color_space: ColorSpace::Rec709,
+            color_range: ColorRange::Limited,
         }
     }
 }
@@ -43,6 +274,9 @@ impl VideoSettings {
         self.base_h = even(self.base_h);
         self.out_w = even(self.out_w).min(self.base_w);
         self.out_h = even(self.out_h).min(self.base_h);
+        if self.downscale == ScaleFilter::Point {
+            self.downscale = ScaleFilter::Bilinear;
+        }
         if self.fps_num == 0 || self.fps_den == 0 {
             self.fps_num = 30;
             self.fps_den = 1;
@@ -115,6 +349,9 @@ static OUT_W: AtomicU32 = AtomicU32::new(1920);
 static OUT_H: AtomicU32 = AtomicU32::new(1080);
 static FPS_NUM: AtomicU32 = AtomicU32::new(30);
 static FPS_DEN: AtomicU32 = AtomicU32::new(1);
+static DOWNSCALE: AtomicU8 = AtomicU8::new(2); // bicubic
+static COLOR_SPACE: AtomicU8 = AtomicU8::new(0); // Rec. 709
+static FULL_RANGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The settings in effect.
 pub fn current() -> VideoSettings {
@@ -125,7 +362,29 @@ pub fn current() -> VideoSettings {
         out_h: OUT_H.load(Ordering::Relaxed),
         fps_num: FPS_NUM.load(Ordering::Relaxed),
         fps_den: FPS_DEN.load(Ordering::Relaxed),
+        downscale: downscale(),
+        color_space: color_space(),
+        color_range: color_range(),
     }
+}
+
+/// The colour space encoders get.
+pub fn color_space() -> ColorSpace {
+    ColorSpace::from_code(COLOR_SPACE.load(Ordering::Relaxed))
+}
+
+/// The colour range encoders get.
+pub fn color_range() -> ColorRange {
+    if FULL_RANGE.load(Ordering::Relaxed) {
+        ColorRange::Full
+    } else {
+        ColorRange::Limited
+    }
+}
+
+/// How the canvas is scaled to the output resolution.
+pub fn downscale() -> ScaleFilter {
+    ScaleFilter::from_code(DOWNSCALE.load(Ordering::Relaxed))
 }
 
 /// Canvas size in pixels.
@@ -170,6 +429,9 @@ pub(crate) fn store(v: VideoSettings) {
     OUT_H.store(v.out_h, Ordering::Relaxed);
     FPS_NUM.store(v.fps_num, Ordering::Relaxed);
     FPS_DEN.store(v.fps_den, Ordering::Relaxed);
+    DOWNSCALE.store(v.downscale.code() as u8, Ordering::Relaxed);
+    COLOR_SPACE.store(v.color_space.code(), Ordering::Relaxed);
+    FULL_RANGE.store(v.color_range.is_full(), Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -185,8 +447,12 @@ mod tests {
             out_h: 3000,
             fps_num: 60000,
             fps_den: 1001,
+            downscale: ScaleFilter::Point,
+            color_space: ColorSpace::Rec601,
+            color_range: ColorRange::Full,
         }
         .sanitized();
+        assert_eq!(v.downscale, ScaleFilter::Bilinear);
         assert_eq!((v.base_w, v.base_h), (2560, 1440));
         assert_eq!((v.out_w, v.out_h), (2560, 1440));
         assert_eq!(v.label(), "1440p59.94");

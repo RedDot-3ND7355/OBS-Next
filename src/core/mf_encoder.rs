@@ -4,7 +4,7 @@
 //! 1. The compositor (wgpu / D3D12) copies the Program canvas into a ring of
 //!    textures that we create here on a D3D11 device and share by NT handle.
 //! 2. The D3D11 video processor converts that RGBA texture to NV12
-//!    (BT.709, limited range) on the GPU.
+//!    (Settings → Video colour space and range) on the GPU.
 //! 3. The GPU's hardware H.264 encoder MFT (NVENC / AMF / QuickSync, whichever
 //!    the adapter has) encodes the NV12 texture directly from video memory.
 //! 4. Only the compressed bitstream (~MB/s) reaches the CPU; FFmpeg just muxes
@@ -41,8 +41,10 @@ use win62::Win32::Graphics::Direct3D11::{
     D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use win62::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-    DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601,
+    DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use win62::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4, IDXGIResource1,
@@ -53,11 +55,12 @@ use win62::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode,
     ICodecAPI, IMFActivate, IMFMediaEventGenerator, IMFMediaType, IMFTransform,
     MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateSample,
-    MFMediaType_Video, MFNominalRange_16_235, MFStartup, MFTEnumEx, MFVideoFormat_H264,
-    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
-    MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFMediaType_Video, MFNominalRange_0_255, MFNominalRange_16_235, MFStartup, MFTEnumEx,
+    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    MFVideoPrimaries_BT709, MFVideoPrimaries_SMPTE170M, MFVideoTransFunc_709,
+    MFVideoTransFunc_sRGB, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
+    MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
@@ -136,17 +139,26 @@ impl VideoInner {
             .CreateVideoProcessorEnumerator(&content)
             .map_err(e)?;
         let vp = self.vdev.CreateVideoProcessor(&venum, 0).map_err(e)?;
-        // sRGB full-range RGB in → BT.709 limited-range YCbCr out.
+        // sRGB full-range RGB in → YCbCr out in Settings → Video's colour
+        // space and range (BT.709 limited by default).
         if let Ok(vctx1) = self.vctx.cast::<ID3D11VideoContext1>() {
             vctx1.VideoProcessorSetStreamColorSpace1(
                 &vp,
                 0,
                 DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
             );
-            vctx1.VideoProcessorSetOutputColorSpace1(
-                &vp,
-                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-            );
+            let full = super::video::color_range().is_full();
+            let out = match (super::video::color_space(), full) {
+                (super::video::ColorSpace::Rec601, false) => {
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601
+                }
+                (super::video::ColorSpace::Rec601, true) => {
+                    DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601
+                }
+                (_, false) => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                (_, true) => DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+            };
+            vctx1.VideoProcessorSetOutputColorSpace1(&vp, out);
         }
         let ivd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
@@ -459,11 +471,33 @@ fn media_type(subtype: &GUID, w: u32, h: u32, fps: (u32, u32)) -> Res<IMFMediaTy
             .map_err(e)?;
         t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
             .map_err(e)?;
-        // BT.709 limited range, matching the video processor's output.
-        let _ = t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
-        let _ = t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
-        let _ = t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
-        let _ = t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+        // Colour space and range, matching the video processor's output.
+        let (primaries, transfer, matrix) = match super::video::color_space() {
+            super::video::ColorSpace::Rec709 => (
+                MFVideoPrimaries_BT709.0,
+                MFVideoTransFunc_709.0,
+                MFVideoTransferMatrix_BT709.0,
+            ),
+            super::video::ColorSpace::Rec601 => (
+                MFVideoPrimaries_SMPTE170M.0,
+                MFVideoTransFunc_709.0,
+                MFVideoTransferMatrix_BT601.0,
+            ),
+            super::video::ColorSpace::Srgb => (
+                MFVideoPrimaries_BT709.0,
+                MFVideoTransFunc_sRGB.0,
+                MFVideoTransferMatrix_BT709.0,
+            ),
+        };
+        let range = if super::video::color_range().is_full() {
+            MFNominalRange_0_255.0
+        } else {
+            MFNominalRange_16_235.0
+        };
+        let _ = t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, primaries as u32);
+        let _ = t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, transfer as u32);
+        let _ = t.SetUINT32(&MF_MT_YUV_MATRIX, matrix as u32);
+        let _ = t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, range as u32);
         Ok(t)
     }
 }

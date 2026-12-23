@@ -87,11 +87,17 @@ unsafe extern "C" fn quiet_log(
         let _ = args;
         CStr::from_ptr(format).to_string_lossy().into_owned()
     };
+    // Browser pages' own console messages (obs-browser logs `console.log`
+    // as debug): kept, up to a limit, so overlays can be diagnosed.
+    static PAGE_LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    const PAGE_LINES_MAX: u32 = 2000;
+    let page_console = text.starts_with("[obs-browser:")
+        && PAGE_LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < PAGE_LINES_MAX;
     let tag = match level {
         l if l <= 100 => "error",
         l if l <= 200 => "warning",
         l if l <= 300 => "info",
-        _ if VERBOSE.load(std::sync::atomic::Ordering::Relaxed) => "debug",
+        _ if VERBOSE.load(std::sync::atomic::Ordering::Relaxed) || page_console => "debug",
         _ => return, // debug: too chatty
     };
     log_line(&format!("{tag}: {text}"));
@@ -419,6 +425,90 @@ fn run(obs_dir: &Path, cfg: &live::Config) -> HostReport {
     report
 }
 
+/// Where plugins keep their settings and data: `%APPDATA%\OBS-Next\plugin_config`
+/// (it used to be in the temp folder, which Windows may clear).
+///
+/// The first time, obs-browser's profile is copied from OBS Studio's
+/// (cookies, local storage, site permissions), so browser overlays start
+/// with what they had there: logins, saved settings, pairings with
+/// companion apps. Caches aren't copied; OBS Studio's files are only read.
+fn plugin_config_dir() -> PathBuf {
+    let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) else {
+        return std::env::temp_dir().join("obs-next-plugin-host");
+    };
+    let config = appdata.join("OBS-Next").join("plugin_config");
+    let browser = config.join("obs-browser");
+    if !browser.exists() {
+        let from_obs = appdata
+            .join("obs-studio")
+            .join("plugin_config")
+            .join("obs-browser");
+        // Before: a throwaway profile in the temp folder.
+        let from_temp = std::env::temp_dir()
+            .join("obs-next-plugin-host")
+            .join("obs-browser");
+        let source = [from_obs, from_temp].into_iter().find(|d| d.is_dir());
+        if let Some(source) = source {
+            let (mut copied, mut failed) = (0usize, 0usize);
+            copy_profile(&source, &browser, &mut copied, &mut failed);
+            log_line(&format!(
+                "obs-next: browser profile copied from {} ({copied} files{})",
+                source.display(),
+                if failed > 0 {
+                    format!(", {failed} in use and skipped: close OBS Studio the first time for a full copy")
+                } else {
+                    String::new()
+                }
+            ));
+        }
+    }
+    config
+}
+
+/// Copy a Chromium profile folder, skipping caches and lock files.
+fn copy_profile(from: &Path, to: &Path, copied: &mut usize, failed: &mut usize) {
+    const SKIP: &[&str] = &[
+        "cache",
+        "code cache",
+        "gpucache",
+        "grshadercache",
+        "shadercache",
+        "graphitedawncache",
+        "dawncache",
+        "dawngraphitecache",
+        "dawnwebgpucache",
+        "crashpad",
+        "lockfile",
+        "singletonlock",
+        "singletoncookie",
+        "singletonsocket",
+    ];
+    let Ok(entries) = std::fs::read_dir(from) else {
+        *failed += 1;
+        return;
+    };
+    if std::fs::create_dir_all(to).is_err() {
+        *failed += 1;
+        return;
+    }
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        if SKIP.contains(&name.as_str()) || (name.starts_with("debug") && name.ends_with(".log")) {
+            continue;
+        }
+        let path = entry.path();
+        let target = to.join(entry.file_name());
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => copy_profile(&path, &target, copied, failed),
+            Ok(t) if t.is_file() => match std::fs::copy(&path, &target) {
+                Ok(_) => *copied += 1,
+                Err(_) => *failed += 1,
+            },
+            _ => {}
+        }
+    }
+}
+
 /// Start libobs and load every module. `reset` (live mode) sets up video and
 /// audio first: many plugins need the graphics subsystem while loading.
 unsafe fn boot(
@@ -428,8 +518,9 @@ unsafe fn boot(
     reset: Option<&dyn Fn() -> Result<(), String>>,
 ) -> Result<(), String> {
     {
-        // Our own module config folder, so OBS Studio's settings are never touched.
-        let config = std::env::temp_dir().join("obs-next-plugin-host");
+        // Our own module config folder, so OBS Studio's settings are never
+        // touched (plugins keep their data there; obs-browser its profile).
+        let config = plugin_config_dir();
         let _ = std::fs::create_dir_all(&config);
         if let Some(set) = obs.set_log_handler {
             set(quiet_log, std::ptr::null_mut());
@@ -744,6 +835,34 @@ fn main() {
                 }
             }
             "--audio-port" => live.audio_port = args.next().and_then(|v| v.parse().ok()),
+            "--color-space" => {
+                live.color_space = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|c| (1..=3).contains(c))
+                    .unwrap_or(2)
+            }
+            "--color-range" => {
+                live.color_range = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|r| (1..=2).contains(r))
+                    .unwrap_or(1)
+            }
+            "--scale-type" => {
+                live.scale_type = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|t| (1..=5).contains(t))
+                    .unwrap_or(2)
+            }
+            "--sample-rate" => {
+                live.sample_rate = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|r| [44_100, 48_000].contains(r))
+                    .unwrap_or(48_000)
+            }
             "--fps" => {
                 // "60" or "60000/1001" (59.94).
                 if let Some(v) = args.next() {
@@ -927,6 +1046,16 @@ mod live {
         pub adapter_luid: Option<(u32, i32)>,
         /// OBS Next's local socket for source audio.
         pub audio_port: Option<u16>,
+        /// libobs's audio rate (OBS encoders use it). OBS Next's mixer is
+        /// 48 kHz: audio sent back is converted to that.
+        pub sample_rate: u32,
+        /// libobs `obs_scale_type` for scaling the canvas to an output's
+        /// size (Settings → Video → Downscale filter).
+        pub scale_type: i32,
+        /// libobs `video_colorspace` / `video_range_type` for outputs
+        /// (Settings → Video).
+        pub color_space: i32,
+        pub color_range: i32,
     }
 
     impl Default for Config {
@@ -938,6 +1067,10 @@ mod live {
                 fps_den: 1,
                 adapter_luid: None,
                 audio_port: None,
+                sample_rate: 48_000,
+                scale_type: OBS_SCALE_BICUBIC,
+                color_space: VIDEO_CS_709,
+                color_range: VIDEO_RANGE_PARTIAL,
             }
         }
     }
@@ -1291,6 +1424,8 @@ mod live {
         // inside `output`, so what's missing is held by the filters).
         let mut delays: HashMap<u64, (f64, f64)> = HashMap::new();
         let mut reported = std::time::Instant::now();
+        // For the log: each feed's first seconds, then every minute.
+        let mut logged: HashMap<u64, (std::time::Instant, u32)> = HashMap::new();
         while r.read_exact(&mut head).is_ok() {
             let id = u64::from_le_bytes(head[..8].try_into().unwrap_or_default());
             let frames = u32::from_le_bytes(head[8..12].try_into().unwrap_or_default());
@@ -1332,6 +1467,15 @@ mod live {
             let d = delays.entry(id).or_insert((0.0, 0.0));
             d.0 += frames as f64 / rate.max(8_000) as f64;
             d.1 += out as f64 / 48_000.0;
+            let (sent, back) = *d;
+            let l = logged.entry(id).or_insert((std::time::Instant::now(), 0));
+            let every = if l.1 < 2 { 5 } else { 60 };
+            if l.0.elapsed() >= std::time::Duration::from_secs(every) {
+                *l = (std::time::Instant::now(), l.1 + 1);
+                log_line(&format!(
+                    "obs-next: audio feed {id}: {sent:.1} s in ({rate} Hz), {back:.1} s back through its filters"
+                ));
+            }
             if reported.elapsed() >= std::time::Duration::from_secs(2) {
                 reported = std::time::Instant::now();
                 // (Feeds without a capture callback never send anything back.)
@@ -1583,7 +1727,59 @@ mod live {
         });
     }
 
-    /// libobs audio thread: one packet per source per audio tick.
+    /// `Config::color_space` / `color_range`, for every output's video.
+    static COLOR_SPACE: std::sync::atomic::AtomicI32 =
+        std::sync::atomic::AtomicI32::new(VIDEO_CS_709);
+    static COLOR_RANGE: std::sync::atomic::AtomicI32 =
+        std::sync::atomic::AtomicI32::new(VIDEO_RANGE_PARTIAL);
+
+    /// `Config::scale_type`, for every output's video.
+    static SCALE_TYPE: std::sync::atomic::AtomicI32 =
+        std::sync::atomic::AtomicI32::new(OBS_SCALE_BICUBIC);
+
+    /// libobs's audio rate (`Config::sample_rate`).
+    static LIBOBS_RATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(48_000);
+
+    /// Converting a source's audio from libobs's rate to OBS Next's 48 kHz:
+    /// position in the input (from the previous block's last frame, at -1)
+    /// and that last frame.
+    #[derive(Default)]
+    struct ToMixRate {
+        pos: f64,
+        last: (f32, f32),
+    }
+
+    impl ToMixRate {
+        /// Linear interpolation, continuous across blocks.
+        fn run(&mut self, frames: &[(f32, f32)], step: f64, out: &mut Vec<(f32, f32)>) {
+            let n = frames.len();
+            if n == 0 {
+                return;
+            }
+            while self.pos <= (n - 1) as f64 {
+                let i = self.pos.floor();
+                let f = (self.pos - i) as f32;
+                let a = if i < 0.0 {
+                    self.last
+                } else {
+                    frames[i as usize]
+                };
+                let b = frames[(i + 1.0) as usize];
+                out.push((a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f));
+                self.pos += step;
+            }
+            self.pos -= n as f64;
+            self.last = frames[n - 1];
+        }
+    }
+
+    fn to_mix_rate() -> &'static Mutex<HashMap<usize, ToMixRate>> {
+        static M: OnceLock<Mutex<HashMap<usize, ToMixRate>>> = OnceLock::new();
+        M.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// libobs audio thread: one packet per source per audio tick (always
+    /// 48 kHz, OBS Next's mixer rate).
     unsafe extern "C" fn on_audio(param: P, _source: P, audio: *const AudioData, _muted: bool) {
         let (Some(tx), Some(a)) = (AUDIO_TX.get(), audio.as_ref()) else {
             return;
@@ -1592,19 +1788,35 @@ mod live {
         if n == 0 || a.data[0].is_null() {
             return;
         }
-        FILTERED_FRAMES.with(|f| f.set(f.get() + n as u64));
         let l = a.data[0] as *const f32;
         let r = if a.data[1].is_null() {
             l
         } else {
             a.data[1] as *const f32
         };
-        let mut pkt = Vec::with_capacity(12 + n * 8);
+        let frames: Vec<(f32, f32)> = (0..n).map(|i| (*l.add(i), *r.add(i))).collect();
+        let rate = LIBOBS_RATE.load(std::sync::atomic::Ordering::Relaxed);
+        let frames = if rate == 48_000 {
+            frames
+        } else {
+            let mut out = Vec::with_capacity(n * 48_000 / rate.max(1) as usize + 2);
+            if let Ok(mut m) = to_mix_rate().lock() {
+                m.entry(param as usize)
+                    .or_default()
+                    .run(&frames, rate as f64 / 48_000.0, &mut out);
+            }
+            out
+        };
+        if frames.is_empty() {
+            return;
+        }
+        FILTERED_FRAMES.with(|f| f.set(f.get() + frames.len() as u64));
+        let mut pkt = Vec::with_capacity(12 + frames.len() * 8);
         pkt.extend_from_slice(&(param as usize as u64).to_le_bytes());
-        pkt.extend_from_slice(&(n as u32).to_le_bytes());
-        for i in 0..n {
-            pkt.extend_from_slice(&(*l.add(i)).to_le_bytes());
-            pkt.extend_from_slice(&(*r.add(i)).to_le_bytes());
+        pkt.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+        for (l, r) in frames {
+            pkt.extend_from_slice(&l.to_le_bytes());
+            pkt.extend_from_slice(&r.to_le_bytes());
         }
         let _ = tx.try_send(pkt);
     }
@@ -2043,9 +2255,13 @@ mod live {
         std::mem::forget(lib);
 
         let audio = AudioInfo {
-            samples_per_sec: 48_000,
+            samples_per_sec: cfg.sample_rate,
             speakers: SPEAKERS_STEREO,
         };
+        LIBOBS_RATE.store(cfg.sample_rate, std::sync::atomic::Ordering::Relaxed);
+        SCALE_TYPE.store(cfg.scale_type, std::sync::atomic::Ordering::Relaxed);
+        COLOR_SPACE.store(cfg.color_space, std::sync::atomic::Ordering::Relaxed);
+        COLOR_RANGE.store(cfg.color_range, std::sync::atomic::Ordering::Relaxed);
         if !reset_audio(&audio) {
             return Err("libobs couldn't start audio".into());
         }
@@ -2067,9 +2283,9 @@ mod live {
             output_format: VIDEO_FORMAT_NV12,
             adapter: adapter_index(cfg.adapter_luid),
             gpu_conversion: true,
-            colorspace: VIDEO_CS_709,
-            range: VIDEO_RANGE_PARTIAL,
-            scale_type: OBS_SCALE_BICUBIC,
+            colorspace: COLOR_SPACE.load(std::sync::atomic::Ordering::Relaxed),
+            range: COLOR_RANGE.load(std::sync::atomic::Ordering::Relaxed),
+            scale_type: SCALE_TYPE.load(std::sync::atomic::Ordering::Relaxed),
         };
         match reset_video(&mut video) {
             0 => Ok(()),
@@ -2473,6 +2689,8 @@ mod live {
         output_procs: Option<unsafe extern "C" fn(P) -> P>,
         output_pause: Option<unsafe extern "C" fn(P, bool) -> bool>,
         output_reconnect: Option<unsafe extern "C" fn(P, i32, i32)>,
+        output_set_delay: Option<unsafe extern "C" fn(P, u32, u32)>,
+        bfree: Option<unsafe extern "C" fn(P)>,
         proc_call: Option<unsafe extern "C" fn(P, Cs, *mut Calldata) -> bool>,
         encoder_defaults: Option<unsafe extern "C" fn(Cs) -> P>,
         data_apply: Option<unsafe extern "C" fn(P, P)>,
@@ -2512,6 +2730,8 @@ mod live {
                 output_procs: sym(lib, "obs_output_get_proc_handler").ok(),
                 output_pause: sym(lib, "obs_output_pause").ok(),
                 output_reconnect: sym(lib, "obs_output_set_reconnect_settings").ok(),
+                output_set_delay: sym(lib, "obs_output_set_delay").ok(),
+                bfree: sym(lib, "bfree").ok(),
                 proc_call: sym(lib, "proc_handler_call").ok(),
                 encoder_defaults: sym(lib, "obs_encoder_defaults").ok(),
                 data_apply: sym(lib, "obs_data_apply").ok(),
@@ -2538,6 +2758,8 @@ mod live {
         sent: Option<&'static str>,
         /// Asked to stop (`OutputStop`), when.
         stopping: Option<std::time::Instant>,
+        /// Stream delay, s: after Stop it keeps sending this long.
+        delay_sec: u32,
         /// Connected without dropping since (live only after a few seconds).
         steady_since: Option<std::time::Instant>,
         /// Connects and drops, from the output's signals.
@@ -2732,6 +2954,47 @@ mod live {
         }
     }
 
+    /// Recording: continue in a new file now (libobs's "split_file"
+    /// procedure; recordings are started ready for it, see `start_output`).
+    unsafe fn split_recording(st: &State, id: u64) {
+        let api = &st.api.out;
+        let Ok(outputs) = st.outputs.lock() else {
+            return;
+        };
+        let Some(o) = outputs
+            .get(&id)
+            .filter(|o| !o.replay && o.service.is_null() && o.stopping.is_none())
+        else {
+            return;
+        };
+        let (Some(procs), Some(call)) = (api.output_procs, api.proc_call) else {
+            log_line("obs-next: this OBS version can't split recordings");
+            return;
+        };
+        let ph = procs(o.output);
+        if ph.is_null() {
+            return;
+        }
+        let mut cd = Calldata {
+            stack: std::ptr::null_mut(),
+            size: 0,
+            capacity: 0,
+            fixed: false,
+        };
+        if !call(ph, b"split_file\0".as_ptr() as Cs, &mut cd) {
+            log_line(&format!("obs-next: output {id} couldn't split its file"));
+        } else {
+            log_line(&format!("obs-next: output {id} -> new file"));
+        }
+        // The procedure answers in the calldata ("split_file_enabled"):
+        // libobs allocated it.
+        if !cd.stack.is_null() {
+            if let Some(free) = api.bfree {
+                free(cd.stack as P);
+            }
+        }
+    }
+
     /// Build and start an output (see `HostCmd::OutputStart`).
     unsafe fn start_output(st: &State, id: u64, spec: plugin_protocol::OutputSpec) {
         use plugin_protocol::{OutputState, OutputTarget};
@@ -2802,6 +3065,7 @@ mod live {
             was_active: false,
             sent: None,
             stopping: None,
+            delay_sec: 0,
             steady_since: None,
             link: None,
             replay: matches!(spec.target, OutputTarget::Replay { .. }),
@@ -2827,9 +3091,9 @@ mod live {
                 output_format: VIDEO_FORMAT_NV12,
                 adapter: 0,
                 gpu_conversion: true,
-                colorspace: VIDEO_CS_709,
-                range: VIDEO_RANGE_PARTIAL,
-                scale_type: OBS_SCALE_BICUBIC,
+                colorspace: COLOR_SPACE.load(std::sync::atomic::Ordering::Relaxed),
+                range: COLOR_RANGE.load(std::sync::atomic::Ordering::Relaxed),
+                scale_type: SCALE_TYPE.load(std::sync::atomic::Ordering::Relaxed),
             };
             let video = view_add2(o.view, &mut ovi);
             if video.is_null() {
@@ -2927,8 +3191,10 @@ mod live {
                 } => {
                     let mut s =
                         serde_json::json!({ "path": path, "muxer_settings": muxer_settings });
-                    // New files named like the first, by the clock.
-                    if *split_sec > 0 || *split_mb > 0 {
+                    // New files named like the first, by the clock. Always
+                    // ready to split (by hand, too); limits of 0 never split
+                    // by themselves.
+                    {
                         s["split_file"] = true.into();
                         s["max_time_sec"] = (*split_sec).into();
                         s["max_size_mb"] = (*split_mb).into();
@@ -2999,6 +3265,21 @@ mod live {
             if let (Some((tries, secs)), Some(set)) = (spec.reconnect, api.output_reconnect) {
                 set(o.output, tries.min(1000) as i32, secs.clamp(1, 30) as i32);
             }
+            // Stream delay (OBS's own): kept across reconnects, like OBS's
+            // default "preserve cutoff point".
+            let streams = !matches!(
+                spec.target,
+                OutputTarget::File { .. } | OutputTarget::Replay { .. }
+            );
+            if let (true, true, Some(set)) = (streams, spec.delay_sec > 0, api.output_set_delay) {
+                const OBS_OUTPUT_DELAY_PRESERVE: u32 = 1;
+                set(
+                    o.output,
+                    spec.delay_sec.min(1800),
+                    OBS_OUTPUT_DELAY_PRESERVE,
+                );
+                o.delay_sec = spec.delay_sec.min(1800);
+            }
             if !output_start(o.output) {
                 return Err(
                     output_error(api, o.output).unwrap_or_else(|| "the output didn't start".into())
@@ -3046,7 +3327,8 @@ mod live {
             let is_active = active(o.output);
             if let Some(since) = o.stopping {
                 // Asked to stop: done once inactive (files are finalized).
-                if !is_active || since.elapsed() > std::time::Duration::from_secs(10) {
+                let grace = std::time::Duration::from_secs(10 + o.delay_sec as u64);
+                if !is_active || since.elapsed() > grace {
                     ended.push((id, o.failure.take()));
                 }
                 continue;
@@ -3307,6 +3589,7 @@ mod live {
             } => create_audio_feed(st, id, &name, program, track),
             HostCmd::OutputStart { id, spec } => start_output(st, id, spec),
             HostCmd::OutputSave { id } => save_replay(st, id),
+            HostCmd::OutputSplit { id } => split_recording(st, id),
             HostCmd::OutputPause { id, paused } => {
                 let done = st.outputs.lock().ok().and_then(|outputs| {
                     let o = outputs.get(&id)?;

@@ -1,15 +1,26 @@
 //! ISO recordings: a scene recorded on its own file next to the main
 //! recording (native; OBS Studio needs the Source Record plugin). The
-//! render thread draws the scene into its own canvas, converts it to NV12
-//! and reads it back; each frame is piped to its own FFmpeg, with the
-//! recording's first audio track from the mixer (over loopback TCP, like
-//! the main recordings).
+//! render thread draws the scene into its own canvas; each recording has
+//! its own FFmpeg, with the recording's first audio track from the mixer
+//! (over loopback TCP, like the main recordings). The vertical canvas's
+//! streams and recordings use the same recorders.
+//!
+//! - **GPU H.264 / HEVC** (NVENC / AMF / QSV presets, Windows): zero-copy,
+//!   like the main outputs. The canvas is copied into a texture ring shared
+//!   with the recorder's own Media Foundation encoder (`mf_encoder`), and
+//!   FFmpeg only muxes (`-c:v copy`). Falls back to the path below if the
+//!   hardware encoder can't start.
+//! - Otherwise (x264, AV1): the canvas is converted to NV12 on the GPU,
+//!   read back, and piped to FFmpeg, which encodes.
 
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::Arc;
+
+use super::capture::SharedTextures;
+use super::mf_encoder::{self, HwVideo};
 
 /// Audio for an ISO file: the mixer and the track (0-based) to take.
 pub struct IsoAudio {
@@ -18,7 +29,11 @@ pub struct IsoAudio {
 }
 
 pub struct IsoRecorder {
+    /// NV12 frames for FFmpeg (CPU path).
     tx: Option<SyncSender<Vec<u8>>>,
+    /// Zero-copy path: the encoder (its canvas ring) and the slots to
+    /// encode.
+    hw: Option<(Arc<HwVideo>, SyncSender<usize>)>,
     child: Option<Child>,
     pub path: String,
     pub sent: u64,
@@ -58,7 +73,21 @@ impl IsoRecorder {
             ))
             .display()
             .to_string();
-        Self::start_to(None, &path, path.clone(), codec, bitrate, 2, (w, h), audio)
+        // Drawn on the main canvas, encoded at the output size.
+        let canvas = super::video::canvas();
+        Self::start_inner(
+            None,
+            &[],
+            &path,
+            path.clone(),
+            codec,
+            bitrate,
+            2,
+            (w, h),
+            canvas,
+            audio,
+            true,
+        )
     }
 
     /// Like `start`, to any FFmpeg target: a file (`muxer` None: by its
@@ -99,33 +128,110 @@ impl IsoRecorder {
         codec: &str,
         bitrate: u32,
         keyint_sec: u32,
-        (w, h): (u32, u32),
+        size: (u32, u32),
         audio: Option<IsoAudio>,
     ) -> Result<Self, String> {
+        // Extra canvases (vertical) are encoded at their own size.
+        Self::start_inner(
+            muxer, out_args, target, label, codec, bitrate, keyint_sec, size, size, audio, true,
+        )
+    }
+
+    /// The hardware encoder for `codec` (GPU H.264 / HEVC presets), with a
+    /// ring at `canvas` size encoded at `out`; `None`: FFmpeg encodes.
+    fn hw_video(codec: &str, canvas: (u32, u32), out: (u32, u32)) -> Option<Arc<HwVideo>> {
+        if codec == "x264" || super::encode::is_av1(codec) {
+            return None;
+        }
+        let luid = (*super::capture::ADAPTER_LUID.lock().ok()?)?;
+        // Even sizes, like the compositor's extra canvases.
+        let canvas = (canvas.0.max(2) & !1, canvas.1.max(2) & !1);
+        match HwVideo::new(luid, canvas, out, super::video::fps_frac()) {
+            Ok(hw) => Some(Arc::new(hw)),
+            Err(e) => {
+                eprintln!("ISO: hardware encoder unavailable ({e}); FFmpeg encodes");
+                None
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_inner(
+        muxer: Option<&str>,
+        out_args: &[String],
+        target: &str,
+        label: String,
+        codec: &str,
+        bitrate: u32,
+        keyint_sec: u32,
+        (w, h): (u32, u32),
+        canvas: (u32, u32),
+        audio: Option<IsoAudio>,
+        allow_hw: bool,
+    ) -> Result<Self, String> {
+        let hw = if allow_hw {
+            Self::hw_video(codec, canvas, (w, h))
+        } else {
+            None
+        };
+        let hevc = super::encode::is_hevc(codec);
         let name = label.clone();
         let (num, den) = super::video::fps_frac();
-        let mut args: Vec<String> = [
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "nv12",
-            "-s",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
-        args.push(format!("{w}x{h}"));
-        args.push("-framerate".into());
-        args.push(format!("{num}/{den}"));
-        args.extend(
-            ["-color_range", "tv", "-colorspace", "bt709", "-i", "-"]
+        let rate = if den == 1 {
+            num.to_string()
+        } else {
+            format!("{num}/{den}")
+        };
+        let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-y"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        if hw.is_some() {
+            // Encoded on the GPU: raw H.264 / HEVC on stdin, stamped as it
+            // arrives (it has no timestamps of its own), probed briefly.
+            args.extend(
+                [
+                    "-thread_queue_size",
+                    "64",
+                    "-use_wallclock_as_timestamps",
+                    "1",
+                    "-fflags",
+                    "+nobuffer",
+                    "-probesize",
+                    "1000000",
+                    "-analyzeduration",
+                    "500000",
+                    "-f",
+                    if hevc { "hevc" } else { "h264" },
+                    "-framerate",
+                ]
                 .into_iter()
                 .map(String::from),
-        );
+            );
+            args.push(rate);
+            args.extend(["-i".to_string(), "-".into()]);
+        } else {
+            args.extend(
+                ["-f", "rawvideo", "-pix_fmt", "nv12", "-s"]
+                    .into_iter()
+                    .map(String::from),
+            );
+            args.push(format!("{w}x{h}"));
+            args.push("-framerate".into());
+            args.push(rate);
+            args.extend(
+                [
+                    "-color_range",
+                    super::video::color_range().ffmpeg(),
+                    "-colorspace",
+                    super::video::color_space().ffmpeg_tags().0,
+                    "-i",
+                    "-",
+                ]
+                .into_iter()
+                .map(String::from),
+            );
+        }
         // Audio over loopback TCP (FFmpeg connects to us).
         let listener = match &audio {
             Some(_) => Some(
@@ -158,13 +264,36 @@ impl IsoRecorder {
             args.push(format!("tcp://127.0.0.1:{port}"));
             args.extend(["-map", "0:v", "-map", "1:a"].into_iter().map(String::from));
         }
-        args.extend(super::ffmpeg::video_args(codec, bitrate, keyint_sec));
+        if hw.is_some() {
+            args.extend(["-c:v".to_string(), "copy".into()]);
+        } else {
+            args.extend(super::ffmpeg::video_args(codec, bitrate, keyint_sec));
+        }
+        let (matrix, primaries, trc) = super::video::color_space().ffmpeg_tags();
+        args.extend(
+            [
+                "-color_range",
+                super::video::color_range().ffmpeg(),
+                "-colorspace",
+                matrix,
+                "-color_primaries",
+                primaries,
+                "-color_trc",
+                trc,
+            ]
+            .into_iter()
+            .map(String::from),
+        );
         if listener.is_some() {
             args.extend(
                 ["-c:a", "aac", "-b:a", "160k"]
                     .into_iter()
                     .map(String::from),
             );
+            let rate = super::audio_bus::output_rate();
+            if rate != super::audio_bus::SAMPLE_RATE {
+                args.extend(["-ar".to_string(), rate.to_string()]);
+            }
         } else {
             args.push("-an".into());
         }
@@ -190,19 +319,61 @@ impl IsoRecorder {
             .spawn()
             .map_err(|e| format!("Couldn't start FFmpeg: {e}"))?;
         let mut stdin = child.stdin.take().ok_or("FFmpeg has no input")?;
-        // A few frames of slack; more means the encoder can't keep up.
-        let (tx, rx) = sync_channel::<Vec<u8>>(8);
-        std::thread::Builder::new()
-            .name("iso writer".into())
-            .spawn(move || {
-                for frame in rx {
-                    if stdin.write_all(&frame).is_err() {
-                        break;
+        let (tx, hw) = match hw {
+            Some(hw) => {
+                let params = mf_encoder::SessionParams {
+                    size: (w, h),
+                    bitrate_kbps: bitrate,
+                    keyint_sec,
+                    hevc,
+                };
+                let rate = Arc::new(std::sync::atomic::AtomicU32::new(bitrate));
+                match mf_encoder::spawn_session(
+                    hw.clone(),
+                    params,
+                    rate,
+                    Box::new(stdin),
+                    Box::new(|| {}),
+                ) {
+                    Ok(slots) => (None, Some((hw, slots))),
+                    Err(e) => {
+                        // Not this way: FFmpeg encodes instead.
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        eprintln!("ISO: hardware encoder failed ({e}); FFmpeg encodes");
+                        return Self::start_inner(
+                            muxer,
+                            out_args,
+                            target,
+                            label,
+                            codec,
+                            bitrate,
+                            keyint_sec,
+                            (w, h),
+                            canvas,
+                            audio,
+                            false,
+                        );
                     }
                 }
-                // Dropping stdin ends the file.
-            })
-            .map_err(|e| e.to_string())?;
+            }
+            None => {
+                // A few frames of slack; more means the encoder can't keep up.
+                let (tx, rx) = sync_channel::<Vec<u8>>(8);
+                std::thread::Builder::new()
+                    .name("iso writer".into())
+                    .spawn(move || {
+                        for frame in rx {
+                            if stdin.write_all(&frame).is_err() {
+                                break;
+                            }
+                        }
+                        // Dropping stdin ends the file.
+                    })
+                    .map_err(|e| e.to_string())?;
+                (Some(tx), None)
+            }
+        };
         let audio = match (audio, listener) {
             (Some(a), Some(listener)) => {
                 let stop = Arc::new(AtomicBool::new(false));
@@ -219,7 +390,8 @@ impl IsoRecorder {
             _ => None,
         };
         Ok(Self {
-            tx: Some(tx),
+            tx,
+            hw,
             child: Some(child),
             path: label,
             sent: 0,
@@ -241,9 +413,35 @@ impl IsoRecorder {
         }
     }
 
-    /// Still accepting frames (FFmpeg hasn't quit).
+    /// Still accepting frames (FFmpeg / the encoder hasn't quit).
     pub fn alive(&self) -> bool {
+        self.tx.is_some() || self.hw.is_some()
+    }
+
+    /// Wants NV12 frames read back (FFmpeg encodes).
+    pub fn needs_cpu(&self) -> bool {
         self.tx.is_some()
+    }
+
+    /// Zero-copy: the ring the compositor copies this canvas into.
+    pub fn hw_ring(&self) -> Option<Arc<SharedTextures>> {
+        self.hw.as_ref().map(|(hw, _)| hw.ring.clone())
+    }
+
+    /// A ring slot holds a new frame: encode it (dropped if behind).
+    pub fn push_slot(&mut self, generation: u64, slot: usize) {
+        let Some((hw, tx)) = &self.hw else { return };
+        if hw.ring.generation != generation {
+            return;
+        }
+        match tx.try_send(slot) {
+            Ok(()) => self.sent += 1,
+            Err(TrySendError::Full(_)) => self.dropped += 1,
+            Err(TrySendError::Disconnected(_)) => {
+                self.dropped += 1;
+                self.hw = None;
+            }
+        }
     }
 }
 
@@ -251,6 +449,8 @@ impl Drop for IsoRecorder {
     /// Finish the file: close the input and let FFmpeg end on its own.
     fn drop(&mut self) {
         self.tx = None;
+        // The encoder drains, then closes FFmpeg's input.
+        self.hw = None;
         if let Some((bus, stop)) = self.audio.take() {
             stop.store(true, Ordering::SeqCst);
             bus.release();

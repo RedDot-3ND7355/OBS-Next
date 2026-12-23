@@ -111,20 +111,22 @@ impl ObsNextApp {
                             pj.apply_fullscreen = true;
                         }
                         resp.context_menu(|ui| {
-                            let label = if pj.fullscreen {
-                                "Leave fullscreen  (Esc)"
-                            } else {
-                                "Fullscreen  (F11 / double-click)"
-                            };
-                            if ui.button(label).clicked() {
-                                pj.fullscreen = !pj.fullscreen;
-                                pj.apply_fullscreen = true;
-                                ui.close_menu();
-                            }
-                            if ui.button("Close projector").clicked() {
-                                closed.push(pj.id);
-                                ui.close_menu();
-                            }
+                            widgets::menu_scroll(ui, |ui| {
+                                let label = if pj.fullscreen {
+                                    "Leave fullscreen  (Esc)"
+                                } else {
+                                    "Fullscreen  (F11 / double-click)"
+                                };
+                                if ui.button(label).clicked() {
+                                    pj.fullscreen = !pj.fullscreen;
+                                    pj.apply_fullscreen = true;
+                                    ui.close_menu();
+                                }
+                                if ui.button("Close projector").clicked() {
+                                    closed.push(pj.id);
+                                    ui.close_menu();
+                                }
+                            });
                         });
                     });
             });

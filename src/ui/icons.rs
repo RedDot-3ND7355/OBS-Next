@@ -3,7 +3,7 @@
 //! Painting our own icons keeps them crisp at any DPI and avoids depending on
 //! which emoji glyphs happen to exist in the active font.
 
-use egui::{vec2, Color32, Painter, Pos2, Rect, Shape, Stroke, StrokeKind};
+use egui::{pos2, vec2, Color32, Painter, Pos2, Rect, Shape, Stroke, StrokeKind};
 use std::f32::consts::PI;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +53,7 @@ pub enum Icon {
     WinMaximize,
     WinRestore,
     Headphones,
+    Gamepad,
 }
 
 struct Pen<'a> {
@@ -373,6 +374,13 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::WinMinimize => pen.line(&[(3.0, 8.5), (13.0, 8.5)]),
         Icon::WinMaximize => pen.rrect(3.0, 3.0, 13.0, 13.0, 1.0),
+        Icon::Gamepad => {
+            pen.rrect(1.5, 4.5, 14.5, 12.0, 3.5);
+            pen.line(&[(5.0, 6.8), (5.0, 9.8)]);
+            pen.line(&[(3.5, 8.3), (6.5, 8.3)]);
+            pen.dot(10.6, 7.4, 0.8);
+            pen.dot(12.2, 9.2, 0.8);
+        }
         Icon::Headphones => {
             pen.arc(8.0, 9.0, 5.5, PI, 2.0 * PI);
             pen.fill_rrect(1.8, 8.5, 5.0, 14.0, 1.2);
@@ -399,21 +407,71 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
 
 /// The OBS Next brand mark: a cyan-to-blue rounded tile with an "N" stroke.
 /// `bg` is the color behind the logo (used to round off the tile corners).
-pub fn paint_logo(painter: &Painter, rect: Rect, bg: Color32) {
+pub fn paint_logo(painter: &Painter, rect: Rect, _bg: Color32) {
+    paint_logo_glitch(painter, rect, 1.0, 0.0);
+}
+
+/// The OBS Next mark: a white N split into violet and cyan, two slices torn
+/// sideways, a few scan streaks and the red live pixel (designed on a 64-unit
+/// grid). `settle` 1 is the logo at rest; below that (the splash) the
+/// split is wider and the slices jitter with `time` (seconds). Under 20 px
+/// only the colour split is drawn, so it still reads as an N.
+pub fn paint_logo_glitch(painter: &Painter, rect: Rect, settle: f32, time: f32) {
+    use super::theme::{ACCENT, REC, TEXT, VIOLET};
     let s = rect.width().min(rect.height());
-    let r = Rect::from_center_size(rect.center(), vec2(s, s));
-    super::widgets::paint_gradient(
-        painter,
-        r,
-        super::theme::ACCENT,
-        Color32::from_rgb(37, 99, 235),
-    );
-    super::widgets::round_corners(painter, r, s * 0.24, bg);
-    let u = s / 16.0;
-    let o = r.center() - vec2(8.0, 8.0) * u;
+    let u = s / 64.0;
+    let o = rect.center() - vec2(32.0, 32.0) * u;
     let p = |x: f32, y: f32| o + vec2(x, y) * u;
-    painter.add(Shape::line(
-        vec![p(4.5, 12.0), p(4.5, 4.0), p(11.5, 12.0), p(11.5, 4.0)],
-        Stroke::new(2.0 * u, super::theme::ON_ACCENT),
-    ));
+    let wild = (1.0 - settle.clamp(0.0, 1.0)).powi(2);
+    // The N as three convex pieces (stems and the diagonal), shifted by dx.
+    let n = |painter: &Painter, dx: f32, color: Color32| {
+        for pts in [
+            [(14.0, 12.0), (24.0, 12.0), (24.0, 52.0), (14.0, 52.0)],
+            [(40.0, 12.0), (50.0, 12.0), (50.0, 52.0), (40.0, 52.0)],
+            [(14.0, 12.0), (25.0, 12.0), (50.0, 52.0), (39.0, 52.0)],
+        ] {
+            let pts = pts.iter().map(|&(x, y)| p(x + dx, y)).collect();
+            painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+    };
+    let jitter = |k: f32| (time * 37.0 + k * 2.3).sin() * wild;
+    let split = 2.8 + 5.0 * wild + 1.5 * jitter(1.0);
+    let layers = |painter: &Painter, shift: f32| {
+        n(painter, shift - split, VIOLET);
+        n(painter, shift + split, ACCENT);
+        n(painter, shift, TEXT);
+    };
+    if s < 20.0 {
+        n(painter, -3.0, VIOLET);
+        n(painter, 3.0, ACCENT);
+        n(painter, 0.0, TEXT);
+        return;
+    }
+    // Horizontal bands of the drawing; two are torn sideways.
+    let band = |y0: f32, y1: f32| {
+        Rect::from_min_max(
+            pos2(rect.left() - s, p(0.0, y0).y),
+            pos2(rect.right() + s, p(0.0, y1).y),
+        )
+    };
+    let tear_a = 4.0 + 6.0 * jitter(2.0);
+    let tear_b = -3.5 - 6.0 * jitter(3.0);
+    for (y0, y1, shift) in [
+        (-8.0, 20.3, 0.0),
+        (20.0, 25.0, tear_a),
+        (24.7, 37.3, 0.0),
+        (37.0, 41.0, tear_b),
+        (40.7, 72.0, 0.0),
+    ] {
+        layers(&painter.with_clip_rect(band(y0, y1)), shift);
+    }
+    let bar = |x: f32, y: f32, w: f32, h: f32, c: Color32| {
+        painter.rect_filled(Rect::from_min_size(p(x, y), vec2(w, h) * u), 0.0, c);
+    };
+    bar(51.0 + tear_a - 4.0, 21.2, 9.0, 1.8, ACCENT);
+    bar(55.0 + tear_a - 4.0, 23.6, 4.0, 1.2, TEXT);
+    bar(4.0 + tear_b + 3.5, 38.0, 8.0, 1.8, VIOLET);
+    bar(6.0 + tear_b + 3.5, 40.2, 3.5, 1.0, TEXT);
+    bar(27.0, 7.5, 6.0, 1.4, ACCENT);
+    bar(53.0, 8.0, 5.0, 5.0, REC);
 }

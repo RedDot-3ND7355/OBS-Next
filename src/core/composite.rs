@@ -10,6 +10,8 @@ pub struct SceneItem {
     pub transform: Option<super::transform::Transform>,
     /// How it mixes with what's under it.
     pub blend: super::gpu::BlendMode,
+    /// How it's resampled when scaled (OBS's "Scale Filtering").
+    pub scale_filter: super::video::ScaleFilter,
     /// Keep it loaded and running while off screen (plugin sources):
     /// instant when shown, media keeps playing, more memory / GPU.
     pub keep_loaded: bool,
@@ -68,6 +70,7 @@ impl Scene {
             locked: false,
             transform,
             blend: Default::default(),
+            scale_filter: Default::default(),
             keep_loaded: false,
         });
     }
@@ -96,6 +99,7 @@ impl Scene {
                 locked: item.locked,
                 transform: item.transform,
                 blend: item.blend,
+                scale_filter: item.scale_filter,
                 keep_loaded: item.keep_loaded,
             });
         }

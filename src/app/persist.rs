@@ -28,6 +28,15 @@ struct SavedSettings {
     /// Stream reconnect settings (None: defaults).
     #[serde(default)]
     reconnect: Option<super::ReconnectSettings>,
+    /// Stream delay (None: off).
+    #[serde(default)]
+    stream_delay: Option<super::StreamDelaySettings>,
+    /// Streams' and recordings' audio sample rate (None: 48 kHz).
+    #[serde(default)]
+    sample_rate: Option<u32>,
+    /// Check GitHub for updates once a day (None: on, the default).
+    #[serde(default)]
+    auto_update: Option<bool>,
     /// WebSocket remote control (None = defaults).
     #[serde(default)]
     remote: Option<super::remote::RemoteSettings>,
@@ -158,6 +167,14 @@ impl ObsNextApp {
                 self.obs_dir_override = saved.obs_dir.map(PathBuf::from);
                 self.monitoring_device = saved.monitoring_device.clone();
                 self.reconnect = saved.reconnect.unwrap_or_default();
+                self.stream_delay = saved.stream_delay.unwrap_or_default();
+                crate::core::stream_delay::set_seconds(self.stream_delay.effective());
+                self.sample_rate = saved
+                    .sample_rate
+                    .filter(|r| crate::core::audio_bus::OUTPUT_RATES.contains(r))
+                    .unwrap_or(crate::core::audio_bus::SAMPLE_RATE);
+                crate::core::audio_bus::set_output_rate(self.sample_rate);
+                self.support.auto_update = saved.auto_update.unwrap_or(true);
                 if let Some(h) = saved.hotkeys.clone() {
                     self.hotkeys.bindings = h;
                 }
@@ -235,6 +252,9 @@ impl ObsNextApp {
                 .map(|p| p.display().to_string()),
             monitoring_device: self.monitoring_device.clone(),
             reconnect: Some(self.reconnect),
+            stream_delay: Some(self.stream_delay),
+            sample_rate: Some(self.sample_rate),
+            auto_update: Some(self.support.auto_update),
             // The mixer belongs to the scene collection now.
             mixer: None,
         };
@@ -320,6 +340,7 @@ fn scene_to_saved(s: &Scene) -> SavedScene {
                 locked: it.locked,
                 transform: it.transform,
                 blend: it.blend,
+                scale: it.scale_filter,
                 keep: it.keep_loaded,
                 obs: it.source.obs_origin.as_ref().map(|o| SavedObs {
                     type_id: o.type_id.clone(),
@@ -344,6 +365,7 @@ fn saved_to_scene(scene: &SavedScene) -> Scene {
             last.locked = it.locked;
             last.transform = it.transform;
             last.blend = it.blend;
+            last.scale_filter = it.scale;
             last.keep_loaded = it.keep;
         }
     }
@@ -362,7 +384,7 @@ fn saved_to_source(it: &SavedItem) -> CaptureSource {
             filters: o.filters.iter().map(loaded_filter).collect(),
         });
     }
-    if matches!(it.kind, crate::core::capture::CaptureKind::Display { .. }) {
+    if it.kind.is_local() {
         let _ = source.start();
     }
     source
@@ -379,11 +401,18 @@ struct SavedItem {
     transform: Option<crate::core::transform::Transform>,
     #[serde(default, skip_serializing_if = "is_normal")]
     blend: crate::core::gpu::BlendMode,
+    /// Scale filtering (absent: bilinear).
+    #[serde(default, skip_serializing_if = "is_bilinear")]
+    scale: crate::core::video::ScaleFilter,
     #[serde(default)]
     obs: Option<SavedObs>,
     /// Kept loaded while off screen.
     #[serde(default, skip_serializing_if = "is_false")]
     keep: bool,
+}
+
+fn is_bilinear(f: &crate::core::video::ScaleFilter) -> bool {
+    *f == crate::core::video::ScaleFilter::Bilinear
 }
 
 fn is_normal(b: &crate::core::gpu::BlendMode) -> bool {
@@ -429,8 +458,12 @@ fn legacy_scenes_path() -> PathBuf {
     crate::app_config_dir().join("scenes.json")
 }
 
-/// How often to check whether scenes changed.
+/// How often to check whether scenes changed after input (mouse,
+/// keyboard, files dropped).
 const SCENE_SAVE_INTERVAL: Duration = Duration::from_secs(2);
+/// Without input, changes can still come from remote control, automation
+/// or hotkeys in another app: checked this often (closing always saves).
+const SCENE_IDLE_INTERVAL: Duration = Duration::from_secs(20);
 
 impl ObsNextApp {
     fn scenes_json(&self) -> Option<String> {
@@ -477,7 +510,17 @@ impl ObsNextApp {
         if !force && self.scenes_checked.elapsed() < SCENE_SAVE_INTERVAL {
             return;
         }
+        // Serializing a big collection isn't free: without input, only
+        // now and then (most of a stream: nobody touches anything).
+        if !force
+            && !self.scenes_activity
+            && self.scenes_idle_checked.elapsed() < SCENE_IDLE_INTERVAL
+        {
+            return;
+        }
         self.scenes_checked = Instant::now();
+        self.scenes_idle_checked = Instant::now();
+        self.scenes_activity = false;
         self.autosave_workspace();
         let Some(json) = self.scenes_json() else {
             return;
@@ -691,6 +734,7 @@ impl ObsNextApp {
                     locked: it.locked,
                     transform: it.transform,
                     blend: it.blend,
+                    scale_filter: it.scale,
                     keep_loaded: it.keep,
                 });
             }

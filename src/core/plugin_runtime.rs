@@ -97,7 +97,11 @@ impl Entry {
 
 struct Proc {
     child: Child,
-    stdin: ChildStdin,
+    /// Lines for the helper's stdin, written by its own thread: a write
+    /// waits while the helper is busy (libobs starting, the pipe is only a
+    /// few KB), and waiting here would hold up the UI, and the runtime lock
+    /// the event reader needs. Dropping it closes stdin (the helper exits).
+    input: std::sync::mpsc::Sender<String>,
     /// Bumped per spawn so a dying reader can't clobber its successor.
     epoch: u64,
 }
@@ -314,6 +318,15 @@ pub fn pause_output(id: u64, paused: bool) {
     if let Ok(mut rt) = rt().lock() {
         if rt.outputs.contains(&id) {
             send(&mut rt, &HostCmd::OutputPause { id, paused });
+        }
+    }
+}
+
+/// Recording output: continue in a new file.
+pub fn split_output(id: u64) {
+    if let Ok(mut rt) = rt().lock() {
+        if rt.outputs.contains(&id) {
+            send(&mut rt, &HostCmd::OutputSplit { id });
         }
     }
 }
@@ -936,7 +949,7 @@ fn detach_locked(rt: &mut Runtime, id: u64) {
     if rt.sources.is_empty() {
         // Nothing left to render: free the helper (and its GPU memory).
         if let Some(p) = rt.proc.take() {
-            drop(p.stdin); // the helper exits when its stdin closes
+            drop(p.input); // the helper exits when its stdin closes
         }
         rt.status = RuntimeStatus::Off;
     }
@@ -947,12 +960,8 @@ fn send(rt: &mut Runtime, cmd: &HostCmd) {
     let Ok(line) = serde_json::to_string(cmd) else {
         return;
     };
-    if writeln!(p.stdin, "{line}")
-        .and_then(|_| p.stdin.flush())
-        .is_err()
-    {
-        // The reader thread notices the exit and handles restarts.
-    }
+    // A helper that exited: the reader thread notices and handles restarts.
+    let _ = p.input.send(line);
 }
 
 fn spawn(rt: &mut Runtime) {
@@ -986,7 +995,18 @@ fn spawn(rt: &mut Runtime) {
         .arg("--canvas")
         .arg(format!("{w}x{h}"))
         .arg("--fps")
-        .arg(format!("{fps_num}/{fps_den}"));
+        .arg(format!("{fps_num}/{fps_den}"))
+        // OBS encoders encode at libobs's rate (Settings → Audio).
+        .arg("--sample-rate")
+        .arg(super::audio_bus::output_rate().to_string())
+        // How libobs scales the canvas for OBS encoders' outputs.
+        .arg("--scale-type")
+        .arg(super::video::downscale().obs_scale_type().to_string())
+        // Colour space and range of OBS encoders' outputs.
+        .arg("--color-space")
+        .arg(super::video::color_space().obs_value().to_string())
+        .arg("--color-range")
+        .arg(super::video::color_range().obs_value().to_string());
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -997,7 +1017,7 @@ fn spawn(rt: &mut Runtime) {
             return;
         }
     };
-    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         let _ = child.kill();
         rt.status = RuntimeStatus::Failed("couldn't talk to the plugin host".into());
         return;
@@ -1005,6 +1025,12 @@ fn spawn(rt: &mut Runtime) {
     let process = process_handle(&child);
     rt.epoch += 1;
     let epoch = rt.epoch;
+
+    let (input, lines) = std::sync::mpsc::channel::<String>();
+    std::thread::Builder::new()
+        .name("plugin-host-writer".into())
+        .spawn(move || write_lines(stdin, lines))
+        .ok();
 
     // Queue every source; the helper reads them once libobs is up.
     for (&id, e) in rt.sources.iter_mut() {
@@ -1014,14 +1040,13 @@ fn spawn(rt: &mut Runtime) {
         let cmds = std::iter::once(e.create.clone()).chain(e.filters.iter().map(|f| f.add_cmd(id)));
         for cmd in cmds {
             if let Ok(line) = serde_json::to_string(&cmd) {
-                let _ = writeln!(stdin, "{line}");
+                let _ = input.send(line);
             }
         }
     }
-    let _ = stdin.flush();
     rt.proc = Some(Proc {
         child,
-        stdin,
+        input,
         epoch,
     });
     rt.status = RuntimeStatus::Starting;
@@ -1030,6 +1055,26 @@ fn spawn(rt: &mut Runtime) {
         .name("plugin-host-reader".into())
         .spawn(move || read_events(stdout, process, epoch))
         .ok();
+}
+
+/// The helper's stdin: lines in order, flushed once the queue is empty.
+/// Ends (closing stdin) when the `Proc` is dropped or the helper is gone.
+fn write_lines(stdin: ChildStdin, lines: std::sync::mpsc::Receiver<String>) {
+    let mut out = std::io::BufWriter::new(stdin);
+    while let Ok(line) = lines.recv() {
+        if writeln!(out, "{line}").is_err() {
+            return;
+        }
+        // More waiting: write them together.
+        while let Ok(line) = lines.try_recv() {
+            if writeln!(out, "{line}").is_err() {
+                return;
+            }
+        }
+        if out.flush().is_err() {
+            return;
+        }
+    }
 }
 
 fn read_events(stdout: std::process::ChildStdout, process: isize, epoch: u64) {

@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Keyboard &amp; mouse overlay – Controller Aim Trainer</title>
+<meta name="description" content="Transparent OBS Browser Source overlay of your keyboard and mouse in the Controller Aim Trainer. WASD and your bound keys, mouse buttons, scroll wheel and a live mouse-movement trail light up as you play.">
+<meta name="robots" content="noindex,follow">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="canonical" href="https://aim.bnsbuddy.com/overlaykbm">
+<style>
+/*@@BASECSS@@*/
+#hint{max-width:420px}#hint[hidden]{display:none!important}body.debug #hint{display:block!important;opacity:1}
+</style>
+</head>
+<body>
+<main id="stage">
+  <canvas id="ovCv" width="400" height="184" aria-label="Live keyboard and mouse overlay"></canvas>
+  <p id="hint" hidden></p>
+</main>
+<article id="help">
+  <h1>Keyboard &amp; mouse <span>overlay</span> for OBS</h1>
+  <p class="sub">Your WASD and bound keys, mouse buttons, scroll wheel and a live mouse-movement trail, as their own transparent page. Same look as the <a href="/overlay?help=1">2D controller overlay</a>. Want it in 3D? Try the <a href="/overlaykbm3d?help=1">3D keyboard &amp; mouse overlay</a>.</p>
+
+  <div class="card">
+    <h2 style="margin-top:0">How it works</h2>
+    <p>A web page can’t see your keyboard or mouse while it isn’t the window you are using, and OBS Browser Sources never are. So the inputs have to be sent to the overlay. There are two ways:</p>
+    <ul>
+      <li><b>Companion app (works everywhere, including while you play another game):</b> download <b>AimTrainerKbmOverlay.exe</b> from the trainer (Settings → Mouse &amp; Keyboard → OBS overlays), run it, and point OBS at <code>http://127.0.0.1:17833/overlaykbm</code> (or <code>/overlaykbm3d</code>). It reads the keyboard and mouse for the whole PC and sends them only to the overlay on your own computer. Nothing is stored or uploaded.</li>
+      <li><b>The trainer tab:</b> while the trainer is open and focused, it sends your keys, mouse buttons and mouse movement to the overlay. Same browser: open the overlay, nothing to add. OBS or another app: add <code>?user=YourName</code> and stay signed in to the trainer. When the trainer isn’t focused it can’t see your input, so use the companion for gameplay in other apps.</li>
+    </ul>
+    <p>The overlay tries the companion first and falls back to the trainer. <code>?source=trainer</code> uses only the trainer, <code>?source=local</code> keeps looking for the companion.</p>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">Add it in OBS</h2>
+    <ol>
+      <li>In OBS, add a <b>Browser Source</b> (Sources → + → Browser).</li>
+      <li>Set the URL to:<br><code class="url" id="helpUrl">https://aim.bnsbuddy.com/overlaykbm?user=YourName</code></li>
+      <li>Set the size to <span class="rec" id="helpSize">460 × 300</span> (width × height). That fits the default scale with a little padding.</li>
+      <li>Leave <b>Shutdown source when not visible</b> unchecked, so it stays connected when you switch scenes.</li>
+      <li>Keep the trainer open and signed in, start a drill with keyboard &amp; mouse, and the overlay lights up.</li>
+      <li>After an update, right-click the source → <b>Refresh cache of current page</b>.</li>
+    </ol>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">URL options</h2>
+    <p>Add these after <code>?</code>, joined with <code>&amp;</code>. Example:<br>
+    <code id="helpEx">https://aim.bnsbuddy.com/overlaykbm?user=YourName&amp;scale=3&amp;layout=compact</code></p>
+    <table>
+      <thead><tr><th>Option</th><th>Default</th><th>What it does</th></tr></thead>
+      <tbody>
+        <tr><td><code>user</code></td><td>off</td><td>Your trainer username, e.g. <code>user=YourName</code>. Needed for OBS and other apps. Also pops the <b>NEW PB!</b> / <b>RANK UP!</b> banners (see below).</td></tr>
+        <tr><td><code>scale</code></td><td>3</td><td>Size, same units as the controller overlay (0.5–3). Scale 3 is the full drawing (400 × 184 CSS pixels with the full keyboard).</td></tr>
+        <tr><td><code>opacity</code></td><td>1</td><td>Overall fade from 0.3 to 1.</td></tr>
+        <tr><td><code>show</code></td><td>both</td><td><code>both</code>, <code>keys</code> (keyboard only) or <code>mouse</code> (mouse and movement trail only).</td></tr>
+        <tr><td><code>layout</code></td><td>full</td><td><code>full</code> (Esc, number row, Tab, Caps, Shift, Ctrl, Alt, Space) or <code>compact</code> (Q W E R / A S D F / Shift Z X C / Ctrl Alt Space).</td></tr>
+        <tr><td><code>labels</code></td><td>keys</td><td><code>keys</code> shows the letters, <code>actions</code> shows what each bound key does (FWD, JUMP, RUN, RELOAD…) and FIRE / ADS on the mouse, <code>none</code> hides labels.</td></tr>
+        <tr><td><code>trail</code></td><td>1</td><td><code>trail=0</code> hides the mouse-movement pad.</td></tr>
+        <tr><td><code>accent</code></td><td>4fd1c5</td><td>Highlight colour for pressed keys and buttons (hex, with or without <code>#</code>). <code>theme</code> is accepted as an alias.</td></tr>
+        <tr><td><code>hint</code></td><td>1</td><td>Kept for compatibility; the overlay shows no status text. <code>debug=1</code> shows a small status line.</td></tr>
+        <tr><td><code>bg</code></td><td>transparent</td><td>Solid page background for Window Capture / chroma key, e.g. <code>bg=00ff00</code> (green) or <code>bg=0b0e14</code> (the trainer’s dark).</td></tr>
+        <tr><td><code>local</code></td><td>1</td><td><code>local=0</code> ignores the same-browser link and only listens to the server (with <code>user</code>).</td></tr>
+        <tr><td><code>direct</code></td><td>0</td><td><code>direct=1</code> shows this page’s own keyboard and mouse (click the page first). For testing the look, or OBS “Interact”.</td></tr>
+        <tr><td><code>pb</code></td><td>0</td><td><code>pb=1</code> shows PB pops without a username, only when open in the same browser as the trainer.</td></tr>
+        <tr><td><code>pbtime</code></td><td>5</td><td>How long each pop stays up, in seconds (2–15).</td></tr>
+        <tr><td><code>help</code></td><td>0</td><td><code>help=1</code> shows this setup page.</td></tr>
+      </tbody>
+    </table>
+    <p style="margin-top:12px">Keys are drawn from your trainer key bindings (Settings → Mouse &amp; Keyboard), so a rebound key lights up on the right cap. Keys that aren’t on the drawing show as a small label under the keyboard. The mouse pad shows direction and speed of the raw mouse movement; it never takes input from your devices.</p>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">PB &amp; rank-up pops</h2>
+    <p>With <code>user=YourName</code> in the URL the overlay also celebrates on stream: a short banner when you beat a personal best, rank up, or finish your daily warm-up (keep <b>Stream PB alerts</b> on in Settings → Controller display).</p>
+  </div>
+  <div class="card">
+    <h2 style="margin-top:0">Window Capture instead of a Browser Source</h2>
+    <ol>
+      <li>Open <code id="helpChrome">https://aim.bnsbuddy.com/overlaykbm?bg=00ff00</code> in a regular Chrome (or Edge) window, in the same browser profile as the trainer. Resize it to about the recommended size.</li>
+      <li>In OBS, add a <b>Window Capture</b> of that window, then right-click the source → Filters → + → <b>Color Key</b> (key colour <code>#00FF00</code>).</li>
+      <li>Or skip the key and use a solid backdrop that matches your scene, e.g. <code>?bg=0b0e14</code>.</li>
+    </ol>
+    <p>This page is also at <code>/overlaykbm.html</code>. The 3D version is at <a href="/overlaykbm3d?help=1">/overlaykbm3d</a>, the controller overlays are <a href="/overlay?help=1">/overlay</a> and <a href="/overlay3d?help=1">/overlay3d</a>, and the trainer is at <a href="/">aim.bnsbuddy.com</a>.</p>
+  </div>
+</article>
+<script>
+/* Controller Aim Trainer — keyboard & mouse OBS overlay (2D). Same look and options as /overlay.
+   Query options: user, scale, opacity, show, layout, labels, trail, accent|theme, hint, bg, help, local, direct, pb, pbtime. */
+const Q=new URLSearchParams(location.search);
+const num=(k,d,lo,hi)=>{const v=parseFloat(Q.get(k));return Number.isFinite(v)?Math.min(hi,Math.max(lo,v)):d};
+const pick=(k,list,d)=>{const v=(Q.get(k)||"").toLowerCase();return list.includes(v)?v:d};
+function parseHex(s){if(!s)return"#4fd1c5";s=s.trim().replace(/^#/,"");if(/^([0-9a-f]{3})$/i.test(s))s=s.split("").map(c=>c+c).join("");return/^[0-9a-f]{6}$/i.test(s)?"#"+s.toLowerCase():"#4fd1c5"}
+function parseBg(s){if(!s||/^(transparent|none|0)$/i.test(s))return"transparent";s=s.trim();if(/^(rgb|hsl|#)/i.test(s))return s;if(/^([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(s))return"#"+s;return"transparent"}
+const OPT={
+  scale:num("scale",3,0.5,3),opacity:num("opacity",1,0.3,1),
+  accent:parseHex(Q.get("accent")||Q.get("theme")),hint:Q.get("hint")!=="0",help:Q.get("help")==="1",debug:Q.get("debug")==="1",bg:parseBg(Q.get("bg")),
+  show:pick("show",["both","keys","mouse"],"both"),layout:pick("layout",["full","compact"],"full"),labels:pick("labels",["keys","actions","none"],"keys"),
+  trail:Q.get("trail")!=="0"
+};
+/*@@KBSRC@@*/
+
+// ===== drawing (same palette and line weights as the controller overlay: OFF #262b36, EDGE #3a4150, accent for pressed) =====
+const P=27,KH=24;   // key pitch / height in drawing units
+const ROWS={
+  full:[[0,[["Escape","Esc",1]]],
+        [0,[["Backquote","`",1],["Digit1","1",1],["Digit2","2",1],["Digit3","3",1],["Digit4","4",1],["Digit5","5",1]]],
+        [0,[["Tab","Tab",1.5],["KeyQ","Q",1],["KeyW","W",1],["KeyE","E",1],["KeyR","R",1],["KeyT","T",1]]],
+        [0,[["CapsLock","Caps",1.75],["KeyA","A",1],["KeyS","S",1],["KeyD","D",1],["KeyF","F",1],["KeyG","G",1]]],
+        [0,[["ShiftLeft","Shift",2.25],["KeyZ","Z",1],["KeyX","X",1],["KeyC","C",1],["KeyV","V",1],["KeyB","B",1]]],
+        [0,[["ControlLeft","Ctrl",1.25],["MetaLeft","Win",1.25],["AltLeft","Alt",1.25],["Space","Space",4]]]],
+  compact:[[0.5,[["KeyQ","Q",1],["KeyW","W",1],["KeyE","E",1],["KeyR","R",1]]],
+        [0.75,[["KeyA","A",1],["KeyS","S",1],["KeyD","D",1],["KeyF","F",1]]],
+        [0,[["ShiftLeft","Shift",1.25],["KeyZ","Z",1],["KeyX","X",1],["KeyC","C",1]]],
+        [0,[["ControlLeft","Ctrl",1.25],["AltLeft","Alt",1.25],["Space","Space",3.5]]]]};
+const KEYSET=new Set();for(const l in ROWS)for(const [,r] of ROWS[l])for(const [c] of r)KEYSET.add(c);
+const showK=OPT.show!=="mouse",showM=OPT.show!=="keys";
+const KBW=OPT.layout==="full"?7.75*P:5.2*P,KBH=(OPT.layout==="full"?6:4)*P;
+const MW=70,MHt=118,PADW=96;
+const GAP=14;
+const bodyH=Math.max(showK?KBH:0,showM?(MHt+6):0);
+const OVW=Math.round((showK?KBW+6:0)+(showM?(MW+14+(OPT.trail?GAP+PADW:0)+6):0)+(showK&&showM?GAP:0)),OVH=Math.round(bodyH+22),OV_BASE=1/3;
+const KX=4,KY=4,MX=(showK?KBW+6+GAP:0)+10,MY=6,PX=MX+MW+GAP+8,PY=6;
+const ACC=OPT.accent,OFF="#262b36",DIM="#1b1f28",EDGE="#3a4150";
+const M={spd:0,vx:0,vy:0,px:0,py:0,wf:0,tr:[],last:performance.now(),sig:"",draws:0,anim:false,ms:0,dirty:true,hold:0};
+function rr(c,x,y,w,h,r){c.beginPath();c.moveTo(x+r,y);c.arcTo(x+w,y,x+w,y+h,r);c.arcTo(x+w,y+h,x,y+h,r);c.arcTo(x,y+h,x,y,r);c.arcTo(x,y,x+w,y,r);c.closePath()}
+function rrc(c,x,y,w,h,tl,tr,br,bl){c.beginPath();c.moveTo(x+tl,y);c.lineTo(x+w-tr,y);c.arcTo(x+w,y,x+w,y+tr,tr);c.lineTo(x+w,y+h-br);c.arcTo(x+w,y+h,x+w-br,y+h,br);c.lineTo(x+bl,y+h);c.arcTo(x,y+h,x,y+h-bl,bl);c.lineTo(x,y+tl);c.arcTo(x,y,x+tl,y,tl);c.closePath()}
+function actionLabel(code,acts){const a=acts[code];if(!a)return null;const n=a.map(x=>KB.ACT[x]);return n[0]}
+function draw(c,K,SMALL,t){
+  const LW=w=>Math.max(w,1.1/K),acts=KB.actions(),bound=new Set(Object.keys(acts)),keys=KB.S.keys,b=KB.S.b;
+  if(showK){
+    const rows=ROWS[OPT.layout];
+    rows.forEach(([off,row],ri)=>{let x=KX+off*P;const y=KY+ri*P;
+      for(const [code,lab,wu] of row){const w=wu*P-3,on=keys.has(code),isB=bound.has(code);
+        rr(c,x,y,w,KH,5);c.fillStyle=on?ACC:(isB?OFF:DIM);c.fill();c.strokeStyle=on?ACC:(isB?EDGE:"#2a303c");c.lineWidth=LW(isB?1.2:1);c.stroke();
+        if(!SMALL&&OPT.labels!=="none"){let txt=lab;if(OPT.labels==="actions"){const al=actionLabel(code,acts);if(al)txt=al}
+          c.font=(txt.length>3?"bold 9px":"bold 11px")+" system-ui,sans-serif";c.textAlign="center";c.textBaseline="middle";
+          c.fillStyle=on?"#06110f":(isB?"#c3cbdb":"#6c778c");c.fillText(txt,x+w/2,y+KH/2+0.5)}
+        x+=wu*P}});
+    // keys held that aren't drawn (arrows, F-keys, right-hand modifiers…)
+    const extra=[...keys].filter(k=>!KEYSET.has(k));
+    if(extra.length&&!SMALL){c.font="bold 11px system-ui,sans-serif";c.textAlign="left";c.textBaseline="middle";const txt="+ "+extra.slice(0,5).map(k=>KB.label(k)).join(" · ");
+      const tw=c.measureText(txt).width+14;rr(c,KX,OVH-19,tw,15,7);c.fillStyle=ACC;c.fill();c.fillStyle="#06110f";c.fillText(txt,KX+7,OVH-11.5)}
+    else if(extra.length){rr(c,KX,OVH-14,24,8,4);c.fillStyle=ACC;c.fill()}
+  }
+  if(showM){
+    // mouse body (top view): left / right button, wheel, two side buttons
+    const x=MX,y=MY,w=MW,h=MHt,sp=3.5,lw=(w-sp)/2,bh=50;
+    rrc(c,x,y,w,h,32,32,28,28);c.fillStyle="#050608";c.fill();c.strokeStyle="#1f2430";c.lineWidth=LW(2);c.stroke();
+    const btn=(bx,by,bw,bh2,tl,tr,br,bl,on,lab,sub)=>{rrc(c,bx,by,bw,bh2,tl,tr,br,bl);c.fillStyle=on?ACC:OFF;c.fill();c.strokeStyle=on?ACC:EDGE;c.lineWidth=LW(1.2);c.stroke();
+      if(!SMALL&&lab){c.font="bold 10px system-ui,sans-serif";c.textAlign="center";c.textBaseline="middle";c.fillStyle=on?"#06110f":"#9aa6bb";c.fillText(lab,bx+bw/2,by+bh2-13)}};
+    const actM=Object.assign({},KB.DEF,KB.S.binds||{});
+    const lab=(code,d)=>OPT.labels==="none"?"":(OPT.labels==="actions"?(()=>{const a=Object.keys(actM).find(k=>actM[k]===code&&KB.ACT[k]);return a?KB.ACT[a]:d})():d);
+    btn(x+2,y+2,lw-1,bh,30,2,2,2,!!(b&1),lab("MouseLeft","LMB"));
+    btn(x+w-lw-1,y+2,lw-1,bh,2,30,2,2,!!(b&2),lab("MouseRight","RMB"));
+    // wheel (lights on middle click; the arrow shows scroll direction)
+    const wf=Math.min(1,Math.abs(M.wf)),wOn=!!(b&4);
+    rr(c,x+w/2-5,y+12,10,24,4);c.fillStyle=wOn?ACC:"#0d0f14";c.fill();c.strokeStyle=wOn||wf>0.05?ACC:EDGE;c.lineWidth=LW(1.2);c.stroke();
+    if(wf>0.05&&!wOn){c.save();rr(c,x+w/2-5,y+12,10,24,4);c.clip();c.globalAlpha=Math.min(1,wf*1.2);c.fillStyle=ACC;const up=M.wf>0?0:1;c.fillRect(x+w/2-5,up?y+24:y+12,10,12);c.restore()}
+    if(!SMALL){c.strokeStyle=wOn?"#06110f":"#5b667c";c.lineWidth=LW(1.4);c.beginPath();for(const yy of [18,24,30]){c.moveTo(x+w/2-3,y+yy);c.lineTo(x+w/2+3,y+yy)}c.stroke()}
+    // side buttons: forward (upper), back (lower)
+    for(const [bit,yy,txt] of [[16,y+58,"F"],[8,y+74,"B"]]){const on=!!(b&bit);rr(c,x-5,yy,9,13,3);c.fillStyle=on?ACC:OFF;c.fill();c.strokeStyle=on?ACC:EDGE;c.lineWidth=LW(1.1);c.stroke()}
+    // palm / logo strip
+    rr(c,x+w/2-9,y+h-26,18,5,2.5);c.fillStyle=Math.min(1,M.spd/1500)>0.03?ACC:"#161a22";c.globalAlpha=Math.min(1,0.25+M.spd/2500);c.fill();c.globalAlpha=1;
+    // movement pad: dot + fading trail + velocity arrow, speed bar underneath
+    if(OPT.trail){
+      const R=PADW/2-4,cx=PX+PADW/2,cy=PY+PADW/2;
+      rr(c,PX,PY,PADW,PADW,10);c.fillStyle="#0c0e13";c.fill();c.strokeStyle=EDGE;c.lineWidth=LW(1.4);c.stroke();
+      c.strokeStyle="#1a1e27";c.lineWidth=LW(1);c.beginPath();c.arc(cx,cy,R*0.55,0,7);c.stroke();c.beginPath();c.arc(cx,cy,R,0,7);c.stroke();
+      c.beginPath();c.moveTo(cx-R,cy);c.lineTo(cx+R,cy);c.moveTo(cx,cy-R);c.lineTo(cx,cy+R);c.stroke();
+      const T=M.tr,age=a=>Math.max(0,1-(t-a)/650);
+      if(T.length>1){c.lineCap="round";for(let i=1;i<T.length;i++){const a=age(T[i].t);if(a<=0)continue;c.beginPath();c.moveTo(cx+T[i-1].x,cy+T[i-1].y);c.lineTo(cx+T[i].x,cy+T[i].y);c.strokeStyle=ACC;c.globalAlpha=a*0.85;c.lineWidth=LW(1+2.2*a);c.stroke()}c.globalAlpha=1;c.lineCap="butt"}
+      const d=disp(),mv=M.spd>8;
+      if(mv){const m=Math.hypot(M.vx,M.vy)||1,al=Math.min(R*0.5,6+M.spd/160);c.beginPath();c.moveTo(cx+d.x,cy+d.y);c.lineTo(cx+d.x+M.vx/m*al,cy+d.y+M.vy/m*al);c.strokeStyle=ACC;c.globalAlpha=0.55;c.lineWidth=LW(2);c.stroke();c.globalAlpha=1}
+      c.beginPath();c.arc(cx+d.x,cy+d.y,6,0,7);c.fillStyle=mv?ACC:"#2c323e";c.fill();c.strokeStyle=mv?ACC:"#495266";c.lineWidth=LW(1.5);c.stroke();
+      const sy=PY+PADW+8,f=Math.min(1,Math.log10(1+M.spd)/4);   // speed bar (log scale, counts per second)
+      rr(c,PX,sy,PADW,7,3.5);c.fillStyle="#0d0f14";c.fill();c.strokeStyle=EDGE;c.lineWidth=LW(1);c.stroke();
+      if(f>0.02){c.save();rr(c,PX,sy,PADW,7,3.5);c.clip();c.fillStyle=ACC;c.fillRect(PX,sy,PADW*f,7);c.restore()}
+      if(!SMALL){c.font="bold 9px system-ui,sans-serif";c.textAlign="right";c.textBaseline="top";c.fillStyle="#7d879a";c.fillText(M.spd<1?"idle":(Math.round(M.spd/10)*10)+" counts/s",PX+PADW,sy+10)}
+    }
+  }
+}
+function disp(){const R=PADW/2-8,m=Math.hypot(M.px,M.py);if(m<1e-3)return{x:0,y:0};const k=R*Math.tanh(m/R)/m;return{x:M.px*k,y:M.py*k}}
+const GAIN=0.11;   // pad pixels per mouse count before the soft limit
+function step(t){
+  const dt=Math.min(0.1,Math.max(0.001,(t-M.last)/1000));M.last=t;KB.tick();
+  const {dx,dy,dw}=KB.consume();
+  const ex=1-Math.exp(-dt*14);M.vx+=(dx/dt-M.vx)*ex;M.vy+=(dy/dt-M.vy)*ex;M.spd=Math.hypot(M.vx,M.vy);if(M.spd<2){M.spd=0;M.vx=M.vy=0}
+  M.px=(M.px+dx*GAIN)*Math.exp(-dt*4);M.py=(M.py+dy*GAIN)*Math.exp(-dt*4);
+  if(Math.abs(M.px)<0.25)M.px=0;if(Math.abs(M.py)<0.25)M.py=0;
+  M.wf+=dw*0.9;M.wf*=Math.exp(-dt*6);if(Math.abs(M.wf)<0.02)M.wf=0;
+  const d=disp();
+  if(dx||dy||M.px!==0||M.py!==0)M.tr.push({x:d.x,y:d.y,t});
+  while(M.tr.length&&t-M.tr[0].t>650)M.tr.shift();
+  if(M.tr.length>80)M.tr.splice(0,M.tr.length-80);
+  M.anim=M.spd>0||M.px!==0||M.py!==0||M.wf!==0||M.tr.length>0;
+  return {dx,dy,dw};
+}
+function frame(t){
+  const cv=document.getElementById("ovCv");if(!cv){requestAnimationFrame(frame);return}
+  step(t);
+  const S=KB.S,sig=[...S.keys].sort().join(",")+"|"+S.b+"|"+S.bj+"|"+S.connected+S.play;
+  if(!(S.changed||sig!==M.sig||M.anim||M.dirty)){requestAnimationFrame(frame);return}
+  M.sig=sig;S.changed=false;M.dirty=false;
+  const t0=performance.now(),sc=OPT.scale*OV_BASE,dpr=Math.min(3,Math.max(2,devicePixelRatio||1)),W=Math.round(OVW*sc),H=Math.round(OVH*sc);
+  if(cv.width!==Math.round(W*dpr)){cv.width=Math.round(W*dpr);cv.height=Math.round(H*dpr)}
+  cv.style.width=W+"px";cv.style.height=H+"px";cv.style.display="block";cv.style.opacity=OPT.opacity;
+  const c=cv.getContext("2d");c.setTransform(dpr*sc,0,0,dpr*sc,0,0);c.clearRect(0,0,OVW,OVH);
+  draw(c,sc,sc<0.55,t);M.draws++;M.ms=performance.now()-t0;
+  const hint=document.getElementById("hint");
+  if(hint&&OPT.debug){const L=S.local,msg="debug · source: "+(L.state==="on"?"companion (127.0.0.1:"+L.port+")":(KB.direct?"direct":(S.mode||"none")))+" · trainer: "+(S.connected?(S.play?"live":"idle"):"not connected")+" · companion: "+L.state+" · keys: "+([...S.keys].join(" ")||"-")+" · buttons: "+S.b;
+    if(hint.textContent!==msg)hint.textContent=msg;hint.hidden=false;document.body.classList.add("debug")}
+  requestAnimationFrame(frame);
+}
+function recSize(){const sc=OPT.scale*OV_BASE,w=Math.round(OVW*sc)+60,h=Math.round(OVH*sc)+48;return{w,h}}
+function setupPage(){
+  document.documentElement.style.setProperty("--acc",OPT.accent);
+  if(OPT.help){document.body.classList.add("help","solid")}
+  else if(OPT.bg!=="transparent"){document.body.classList.add("solid");document.body.style.setProperty("--page-bg",OPT.bg);document.body.style.background=OPT.bg}
+  const {w,h}=recSize(),set=(id,t)=>{const el=document.getElementById(id);if(el)el.textContent=t},base=location.origin+"/overlaykbm";
+  set("helpSize",w+" × "+h);set("helpUrl",base+"?user=YourName");set("helpEx",base+"?user=YourName&scale="+OPT.scale+"&layout=compact");set("helpChrome",base+"?bg=00ff00&scale="+OPT.scale);
+}
+function keyCenter(code){if(!showK)return null;const rows=ROWS[OPT.layout];for(let ri=0;ri<rows.length;ri++){let x=KX+rows[ri][0]*P;for(const [c,,wu] of rows[ri][1]){if(c===code)return[x+(wu*P-3)/2,KY+ri*P+KH/2];x+=wu*P}}return null}
+const PTS=showM?{lmb:[MX+2+((MW-3.5)/2-1)/2,MY+18],rmb:[MX+MW-2-((MW-3.5)/2-1)/2,MY+18],wheel:[MX+MW/2+3.5,MY+15],fwd:[MX-0.5,MY+64.5],back:[MX-0.5,MY+80.5],pad:[PX+PADW/2,PY+PADW/2]}:{};
+function sample(x,y){const cv=document.getElementById("ovCv"),k=cv.width/OVW;return[...cv.getContext("2d").getImageData(Math.round(x*k),Math.round(y*k),1,1).data]}
+window.OVK={keyCenter,PTS,sample,KB,OPT,M,draw,get draws(){return M.draws},get ms(){return M.ms},size:{w:OVW,h:OVH},ready:true,redraw(){M.dirty=true}};
+setupPage();requestAnimationFrame(t=>{M.last=t;frame(t)});
+</script>
+/*@@PBPOP@@*/
+</body>
+</html>

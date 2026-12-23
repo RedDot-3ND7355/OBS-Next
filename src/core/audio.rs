@@ -117,6 +117,16 @@ pub fn clear_fx(feed: &Arc<ChannelFeed>, id: u64) {
     }
 }
 
+/// A channel's filters: `None` when its audio isn't routed through any,
+/// `Some(true)` while filtered audio comes back, `Some(false)` when it's
+/// routed but nothing comes back (the raw audio is used instead).
+pub fn fx_running(feed: &ChannelFeed) -> Option<bool> {
+    if feed.fx_id.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    Some(clock_ms().saturating_sub(feed.fx_seen.load(Ordering::Relaxed)) < FX_TIMEOUT_MS)
+}
+
 /// Filtered audio back from the plugin host (interleaved stereo, 48 kHz).
 pub fn push_fx_audio(id: u64, interleaved: &[f32]) {
     let Some(sink) = fx_routes().lock().ok().and_then(|r| r.get(&id).cloned()) else {

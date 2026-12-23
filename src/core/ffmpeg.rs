@@ -141,6 +141,9 @@ struct Session {
     spawned: Instant,
     /// Adaptive bitrate (GPU streams that asked for it).
     adapt: Option<Adapt>,
+    /// Stream delay: its delayed destinations (they keep sending what they
+    /// hold after the session stops).
+    relays: Vec<super::stream_delay::Relay>,
 }
 
 /// Adaptive bitrate for one GPU stream: frames dropped because the
@@ -511,6 +514,69 @@ impl EncodeManager {
             .ok();
     }
 
+    /// Manual file split: each recording continues in a new file. The new
+    /// FFmpeg starts before the old one finishes, so nothing is lost in
+    /// between. If a new one can't start, recording carries on in the old
+    /// files.
+    pub fn split_recording(&mut self, outputs: &[&Output]) -> Result<usize, String> {
+        if !self.paused.is_empty() {
+            return Err("recording is paused".into());
+        }
+        let (old, keep): (Vec<Session>, Vec<Session>) = self
+            .sessions
+            .drain(..)
+            .partition(|s| s.kind == SessionKind::Record);
+        self.sessions = keep;
+        if old.is_empty() {
+            return Ok(0);
+        }
+        let results = self.start(SessionKind::Record, outputs);
+        if let Some(e) = results.iter().find_map(|(_, r)| r.as_ref().err()) {
+            // Undo: end the new ones (and their files), keep the old.
+            let e = e.clone();
+            let (new, keep): (Vec<Session>, Vec<Session>) = self
+                .sessions
+                .drain(..)
+                .partition(|s| s.kind == SessionKind::Record);
+            self.sessions = keep;
+            for mut s in new {
+                s.tx = None;
+                s.hw_tx = None;
+                s.audio_stop.store(true, Ordering::SeqCst);
+                let _ = s.child.kill();
+                let files: Vec<String> = s.files.iter().map(|f| f.path.clone()).collect();
+                let mut child = s.child;
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                    for f in files {
+                        let _ = std::fs::remove_file(f);
+                    }
+                });
+            }
+            self.sessions.extend(old);
+            return Err(e);
+        }
+        let n = old.len();
+        let mut finish = Finish {
+            children: Vec::new(),
+            files: Vec::new(),
+            scan: Vec::new(),
+            since: std::time::SystemTime::now(),
+        };
+        for mut s in old {
+            s.tx = None;
+            s.hw_tx = None;
+            s.audio_stop.store(true, Ordering::SeqCst);
+            finish.children.push(s.child);
+            finish.files.extend(s.files);
+        }
+        std::thread::Builder::new()
+            .name("recording-finish".into())
+            .spawn(move || finish_recording(finish))
+            .ok();
+        Ok(n)
+    }
+
     /// Close the sessions of `kind` (FFmpeg flushes and exits by itself);
     /// their processes and recording files.
     fn end_sessions(&mut self, kind: SessionKind) -> Vec<(Child, Vec<RecFile>)> {
@@ -554,6 +620,26 @@ impl EncodeManager {
         let mut i = 0;
         while i < self.sessions.len() {
             let s = &mut self.sessions[i];
+            // A delayed stream couldn't send: end the session (reconnect
+            // starts it again).
+            if let Some(why) = s.relays.iter().find_map(|r| r.failure()) {
+                let mut s = self.sessions.remove(i);
+                let _ = s.child.kill();
+                s.audio_stop.store(true, Ordering::SeqCst);
+                for r in &s.relays {
+                    r.cancel();
+                }
+                if self.sessions.is_empty() {
+                    self.audio.stop();
+                }
+                ended.push(SessionEnded {
+                    kind: s.kind,
+                    outputs: s.outputs,
+                    message: why,
+                    ran: s.spawned.elapsed(),
+                });
+                continue;
+            }
             if let Ok(Some(status)) = s.child.try_wait() {
                 let log = s.log.lock().map(|l| l.join(" ")).unwrap_or_default();
                 let message = if log.trim().is_empty() {
@@ -730,10 +816,16 @@ pub fn recording_file(output: &str, folder: &str, ext: &str) -> Result<String, S
         std::path::PathBuf::from(folder.trim())
     };
     std::fs::create_dir_all(&dir).map_err(|e| format!("{output}: {e}"))?;
-    Ok(dir
-        .join(format!("OBS-Next {}.{ext}", timestamp()))
-        .display()
-        .to_string())
+    // A file from the same second (a split right after starting) isn't
+    // overwritten: " (2)", " (3)"…
+    let stamp = timestamp();
+    let mut path = dir.join(format!("OBS-Next {stamp}.{ext}"));
+    let mut n = 2;
+    while path.exists() && n < 100 {
+        path = dir.join(format!("OBS-Next {stamp} ({n}).{ext}"));
+        n += 1;
+    }
+    Ok(path.display().to_string())
 }
 
 /// A new screenshot file in `folder` (default: Videos): "Screenshot
@@ -791,10 +883,23 @@ fn spawn_session(
     hw: Option<Arc<HwVideo>>,
 ) -> Result<Session, String> {
     let lead = group.first().ok_or("empty output group")?;
-    let dests = group
+    let mut dests = group
         .iter()
         .map(|o| destination(o))
         .collect::<Result<Vec<_>, _>>()?;
+    // Stream delay: streams go to a local relay that sends them on later.
+    let mut relays = Vec::new();
+    let delay = super::stream_delay::seconds();
+    if kind == SessionKind::Stream && delay > 0 {
+        for (o, dest) in group.iter().zip(dests.iter_mut()) {
+            if !o.service.is_stream() {
+                continue;
+            }
+            let relay = super::stream_delay::Relay::start(&o.name, dest.0, &dest.1, delay)?;
+            *dest = relay.local_target();
+            relays.push(relay);
+        }
+    }
     // An independent output's own size (shared encoders use Settings →
     // Video's); `None` when it's the same anyway.
     let own_size = lead
@@ -865,9 +970,9 @@ fn spawn_session(
             "-framerate".into(),
             rate_arg(),
             "-color_range".into(),
-            "tv".into(),
+            super::video::color_range().ffmpeg().into(),
             "-colorspace".into(),
-            "bt709".into(),
+            super::video::color_space().ffmpeg_tags().0.into(),
             "-i".into(),
             "-".into(),
         ]);
@@ -937,16 +1042,18 @@ fn spawn_session(
             lead.encoder.keyint_sec,
         ));
     }
+    // Settings → Video → colour space and range (what the frames are).
+    let (matrix, primaries, trc) = super::video::color_space().ffmpeg_tags();
     args.extend(
         [
             "-color_range",
-            "tv",
+            super::video::color_range().ffmpeg(),
             "-colorspace",
-            "bt709",
+            matrix,
             "-color_primaries",
-            "bt709",
+            primaries,
             "-color_trc",
-            "bt709",
+            trc,
             "-c:a",
             "aac",
         ]
@@ -957,6 +1064,11 @@ fn spawn_session(
         "-b:a".to_string(),
         format!("{}k", lead.encoder.audio_bitrate.clamp(32, 512)),
     ]);
+    // Settings → Audio → Sample rate (the mix itself is 48 kHz).
+    let rate = super::audio_bus::output_rate();
+    if rate != SAMPLE_RATE {
+        args.extend(["-ar".to_string(), rate.to_string()]);
+    }
     // `-shortest` holds packets back to line the streams up (latency);
     // the GPU path ends video and audio together anyway.
     if hw.is_none() {
@@ -1251,6 +1363,7 @@ fn spawn_session(
             dropped: 0,
             calm_since: Instant::now(),
         }),
+        relays,
     })
 }
 

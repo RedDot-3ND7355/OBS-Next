@@ -1273,6 +1273,10 @@ impl ObsNextApp {
         if import {
             self.show_import_dialog = true;
         }
+        ui.add_space(16.0);
+        self.backup_card(ui);
+        ui.add_space(16.0);
+        self.support_card(ui);
     }
 
     // ---- Video page -----------------------------------------------------
@@ -1610,7 +1614,7 @@ impl ObsNextApp {
                             ui.vertical(|ui| {
                                 ui.label(RichText::new("OBS Next").font(font_sb(28.0)).color(TEXT));
                                 ui.label(
-                                    RichText::new(format!("Version {} · UI prototype", env!("CARGO_PKG_VERSION")))
+                                    RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
                                         .color(MUTED),
                                 );
                             });
@@ -1643,6 +1647,98 @@ impl ObsNextApp {
                                 });
                                 ui.add_space(4.0);
                             }
+                        });
+                        ui.add_space(16.0);
+                        settings_card(ui, "Input overlays: keyboard, mouse and controller", |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Show your keys, mouse and controller on stream. Both kinds below keep working \
+                                     while a game is focused, and only the keys drawn on the overlay ever show up.",
+                                )
+                                .color(TEXT_DIM),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal_top(|ui| {
+                                widgets::icon(ui, Icon::Gamepad, 18.0, ACCENT);
+                                ui.add_space(6.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Built in: Sources → + → Input Overlay. Pick a Style (OBS Next or Aim \
+                                             Trainer), a layout (keyboard + mouse, WASD, mouse, Xbox or PlayStation \
+                                             controller), size and colours in its Properties. No browser needed.",
+                                        )
+                                        .color(TEXT),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal_top(|ui| {
+                                widgets::icon(ui, Icon::Globe, 18.0, ACCENT);
+                                ui.add_space(6.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Web versions (including the 3D ones): Sources → + → Browser Source, and \
+                                             paste one of these addresses as its URL. OBS Next serves and feeds them \
+                                             itself; the AimTrainerKbmOverlay companion app isn't needed (close it \
+                                             if it's running).",
+                                        )
+                                        .color(TEXT),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                            ui.add_space(8.0);
+                            let port = crate::core::overlay_server::port()
+                                .unwrap_or(crate::core::overlay_server::PORTS[0]);
+                            for (path, what) in [
+                                ("overlay", "Controller"),
+                                ("overlay3d", "Controller, 3D"),
+                                ("overlaykbm", "Keyboard & mouse"),
+                                ("overlaykbm3d", "Keyboard & mouse, 3D"),
+                            ] {
+                                let url = format!("http://127.0.0.1:{port}/{path}");
+                                ui.horizontal(|ui| {
+                                    ui.add_sized(
+                                        [150.0, 20.0],
+                                        egui::Label::new(RichText::new(what).color(TEXT_DIM)),
+                                    );
+                                    ui.label(RichText::new(&url).monospace().color(TEXT));
+                                    if ui.small_button("Copy").clicked() {
+                                        ui.ctx().copy_text(url.clone());
+                                    }
+                                });
+                            }
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(
+                                    "Options go after the address like on the website, e.g. ?scale=2, ?layout=ps or \
+                                     ?layout=compact, ?accent=ff4d8d, and ?user=YourName for personal-best alerts. \
+                                     Size the Browser Source to the overlay (the page's ?help=1 shows the recommended \
+                                     size).",
+                                )
+                                .font(font(12.0))
+                                .color(MUTED),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                let running = crate::core::overlay_server::port().is_some();
+                                ui.label(
+                                    RichText::new(if running {
+                                        "The overlay server is running."
+                                    } else {
+                                        "The overlay server starts by itself when a scene has one of these Browser \
+                                         Sources."
+                                    })
+                                    .font(font(12.0))
+                                    .color(MUTED),
+                                );
+                                if !running && ui.small_button("Start it now").clicked() {
+                                    crate::core::overlay_server::ensure_started();
+                                }
+                            });
                         });
                         ui.add_space(16.0);
                         settings_card(ui, "Twitch chat: sign in to type and moderate", |ui| {
@@ -2022,6 +2118,47 @@ impl ObsNextApp {
             self.reconnect = rc;
             self.save_settings_quietly();
         }
+        ui.add_space(16.0);
+        let mut delay = self.stream_delay;
+        let live = self.is_streaming();
+        settings_card(ui, "Stream delay", |ui| {
+            ui.label(
+                RichText::new(
+                    "Viewers see your stream this many seconds late, so nobody can use it to find you \
+                     in a game. Recordings aren't delayed. When you stop, the stream keeps going until \
+                     the last seconds have gone out (press Stop again to end it at once).",
+                )
+                .color(TEXT_DIM),
+            );
+            ui.add_space(8.0);
+            ui.add_enabled_ui(!live, |ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut delay.enabled, "Delay streams by");
+                    if delay.seconds == 0 {
+                        delay.seconds = 20;
+                    }
+                    ui.add_enabled(
+                        delay.enabled,
+                        egui::DragValue::new(&mut delay.seconds)
+                            .range(1..=crate::core::stream_delay::MAX_SECONDS)
+                            .speed(0.3)
+                            .suffix(" s"),
+                    );
+                });
+            });
+            if live {
+                ui.label(
+                    RichText::new("Changes apply to the next stream.")
+                        .font(font(12.0))
+                        .color(MUTED),
+                );
+            }
+        });
+        if delay != self.stream_delay {
+            self.stream_delay = delay;
+            crate::core::stream_delay::set_seconds(delay.effective());
+            self.save_settings_quietly();
+        }
         if let Some(i) = toggle_reveal {
             self.reveal_key = if reveal == Some(i) { None } else { Some(i) };
         }
@@ -2054,12 +2191,45 @@ impl ObsNextApp {
         let mut add = None;
         let mut refresh = false;
         let devices = self.audio_devices.clone();
+        let mut rate = self.sample_rate;
+        let busy = self.any_output_running();
         settings_card(ui, "Format", |ui| {
             ui.label(
-                RichText::new("48 kHz, stereo. Every channel is converted to this; streams and recordings use it.")
-                    .color(TEXT_DIM),
+                RichText::new(
+                    "Stereo. Channels are mixed at 48 kHz; streams and recordings are encoded at the \
+                     sample rate below.",
+                )
+                .color(TEXT_DIM),
             );
+            ui.add_space(8.0);
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Sample rate").color(TEXT_DIM));
+                    egui::ComboBox::from_id_salt("settings_sample_rate")
+                        .selected_text(format!("{:.1} kHz", rate as f32 / 1000.0))
+                        .show_ui(ui, |ui| {
+                            for r in crate::core::audio_bus::OUTPUT_RATES {
+                                ui.selectable_value(
+                                    &mut rate,
+                                    r,
+                                    format!("{:.1} kHz", r as f32 / 1000.0),
+                                );
+                            }
+                        });
+                });
+            });
+            if busy {
+                ui.label(
+                    RichText::new("Stop streaming, recording and the replay buffer to change it.")
+                        .font(font(12.0))
+                        .color(MUTED),
+                );
+            }
         });
+        if rate != self.sample_rate {
+            self.set_sample_rate(rate);
+            self.save_settings_quietly();
+        }
         ui.add_space(16.0);
         settings_card(ui, "Mixer channels", |ui| {
             ui.label(

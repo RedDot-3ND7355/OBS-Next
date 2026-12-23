@@ -169,15 +169,18 @@ impl ObsNextApp {
                     .flatten()
                     .map(|(tex, _)| tex)
             } else {
-                self.scene_thumbnail(&name).or_else(|| {
-                    if is_program {
-                        self.canvas_texture(Canvas::Program)
-                    } else if is_preview {
-                        self.canvas_texture(Canvas::Preview)
-                    } else {
-                        None
-                    }
-                })
+                self.scene_thumbnail(&name)
+                    .or_else(|| {
+                        if is_program {
+                            self.canvas_texture_quiet(Canvas::Program)
+                        } else if is_preview {
+                            self.canvas_texture_quiet(Canvas::Preview)
+                        } else {
+                            None
+                        }
+                    })
+                    // Not shown yet this run: the frame saved last run.
+                    .or_else(|| self.saved_thumbnail(&name))
             };
             match live {
                 Some(tex) => {
@@ -282,30 +285,31 @@ impl ObsNextApp {
         let keep_on = self.compositor.scenes[i].keep_loaded;
         let rename_buf = &mut self.rename_buf;
         resp.context_menu(|ui| {
-            ui.set_min_width(220.0);
-            ui.label(RichText::new("Rename").font(font(11.5)).color(MUTED));
-            let edit = ui.add(
-                egui::TextEdit::singleline(rename_buf)
-                    .hint_text(name.as_str())
-                    .desired_width(200.0),
-            );
-            let enter = edit.lost_focus() && ui.input(|inp| inp.key_pressed(egui::Key::Enter));
-            if (ui.button("Apply name").clicked() || enter) && !rename_buf.trim().is_empty() {
-                *action = Some(SceneAction::Rename(i, rename_buf.trim().to_string()));
-                rename_buf.clear();
-                ui.close_menu();
-            }
-            ui.separator();
-            if ui.button("Filters…").clicked() {
-                *action = Some(SceneAction::Filters(i));
-                ui.close_menu();
-            }
-            if ui.button("Duplicate").clicked() {
-                *action = Some(SceneAction::Duplicate(i));
-                ui.close_menu();
-            }
-            let mut keep = keep_on;
-            if ui
+            widgets::menu_scroll(ui, |ui| {
+                ui.set_min_width(220.0);
+                ui.label(RichText::new("Rename").font(font(11.5)).color(MUTED));
+                let edit = ui.add(
+                    egui::TextEdit::singleline(rename_buf)
+                        .hint_text(name.as_str())
+                        .desired_width(200.0),
+                );
+                let enter = edit.lost_focus() && ui.input(|inp| inp.key_pressed(egui::Key::Enter));
+                if (ui.button("Apply name").clicked() || enter) && !rename_buf.trim().is_empty() {
+                    *action = Some(SceneAction::Rename(i, rename_buf.trim().to_string()));
+                    rename_buf.clear();
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Filters…").clicked() {
+                    *action = Some(SceneAction::Filters(i));
+                    ui.close_menu();
+                }
+                if ui.button("Duplicate").clicked() {
+                    *action = Some(SceneAction::Duplicate(i));
+                    ui.close_menu();
+                }
+                let mut keep = keep_on;
+                if ui
                 .checkbox(&mut keep, "Keep in memory")
                 .on_hover_text(
                     "Its sources keep running while it's off screen: instant switch, videos and \
@@ -316,8 +320,8 @@ impl ObsNextApp {
                 *action = Some(SceneAction::ToggleKeep(i));
                 ui.close_menu();
             }
-            let mut vertical = vertical_on;
-            if ui
+                let mut vertical = vertical_on;
+                if ui
                 .checkbox(&mut vertical, "Vertical canvas (9:16)")
                 .on_hover_text(
                     "Lay it out on the portrait canvas (Vertical panel) instead of the main one",
@@ -327,40 +331,41 @@ impl ObsNextApp {
                 *action = Some(SceneAction::ToggleVertical(i));
                 ui.close_menu();
             }
-            let mut iso = iso_on;
-            if ui
-                .checkbox(&mut iso, "Record separately (ISO)")
-                .on_hover_text(
-                    "While recording, this scene is also saved to its own file (video only), \
+                let mut iso = iso_on;
+                if ui
+                    .checkbox(&mut iso, "Record separately (ISO)")
+                    .on_hover_text(
+                        "While recording, this scene is also saved to its own file (video only), \
                      whatever is on Program",
-                )
-                .clicked()
-            {
-                *action = Some(SceneAction::ToggleIso(i));
-                ui.close_menu();
-            }
-            if ui
-                .add_enabled(i > 0, egui::Button::new("Move up"))
-                .clicked()
-            {
-                *action = Some(SceneAction::MoveUp(i));
-                ui.close_menu();
-            }
-            if ui
-                .add_enabled(i < last, egui::Button::new("Move down"))
-                .clicked()
-            {
-                *action = Some(SceneAction::MoveDown(i));
-                ui.close_menu();
-            }
-            ui.separator();
-            if ui
-                .button(RichText::new("Delete scene").color(REC))
-                .clicked()
-            {
-                *action = Some(SceneAction::Delete(i));
-                ui.close_menu();
-            }
+                    )
+                    .clicked()
+                {
+                    *action = Some(SceneAction::ToggleIso(i));
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(i > 0, egui::Button::new("Move up"))
+                    .clicked()
+                {
+                    *action = Some(SceneAction::MoveUp(i));
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(i < last, egui::Button::new("Move down"))
+                    .clicked()
+                {
+                    *action = Some(SceneAction::MoveDown(i));
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui
+                    .button(RichText::new("Delete scene").color(REC))
+                    .clicked()
+                {
+                    *action = Some(SceneAction::Delete(i));
+                    ui.close_menu();
+                }
+            });
         });
     }
 

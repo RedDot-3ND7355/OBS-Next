@@ -17,15 +17,17 @@ enum NewSource {
     Camera,
     Browser,
     Image,
+    InputOverlay,
 }
 
 impl NewSource {
-    const ALL: [NewSource; 5] = [
+    const ALL: [NewSource; 6] = [
         NewSource::Display,
         NewSource::Window,
         NewSource::Camera,
         NewSource::Browser,
         NewSource::Image,
+        NewSource::InputOverlay,
     ];
 
     fn label(self) -> &'static str {
@@ -35,6 +37,7 @@ impl NewSource {
             NewSource::Camera => "Video Capture Device",
             NewSource::Browser => "Browser Source",
             NewSource::Image => "Image",
+            NewSource::InputOverlay => "Input Overlay",
         }
     }
 
@@ -45,6 +48,7 @@ impl NewSource {
             NewSource::Camera => Icon::Camera,
             NewSource::Browser => Icon::Globe,
             NewSource::Image => Icon::Image,
+            NewSource::InputOverlay => Icon::Gamepad,
         }
     }
 }
@@ -153,6 +157,7 @@ fn kind_style(kind: &CaptureKind) -> (Icon, Color32) {
         },
         CaptureKind::Scene { .. } => (Icon::Layout, ACCENT),
         CaptureKind::Group { .. } => (Icon::Folder, ACCENT),
+        CaptureKind::InputOverlay { .. } => (Icon::Gamepad, TEAL),
     }
 }
 
@@ -593,20 +598,22 @@ impl ObsNextApp {
         });
         // Right-click the row: same menu.
         resp.context_menu(|ui| {
-            if row_menu(
-                ui,
-                j,
-                visible,
-                locked,
-                is_plugin,
-                interactive,
-                last,
-                clip,
-                keep,
-                action,
-            ) {
-                ui.close_menu();
-            }
+            widgets::menu_scroll(ui, |ui| {
+                if row_menu(
+                    ui,
+                    j,
+                    visible,
+                    locked,
+                    is_plugin,
+                    interactive,
+                    last,
+                    clip,
+                    keep,
+                    action,
+                ) {
+                    ui.close_menu();
+                }
+            });
         });
 
         if is_plugin && resp.double_clicked() {
@@ -802,10 +809,12 @@ impl ObsNextApp {
                 menu(ui, &mut picked)
             });
             resp.context_menu(|ui| {
-                menu(ui, &mut picked);
-                if picked.is_some() {
-                    ui.close_menu();
-                }
+                widgets::menu_scroll(ui, |ui| {
+                    menu(ui, &mut picked);
+                    if picked.is_some() {
+                        ui.close_menu();
+                    }
+                });
             });
             if resp.double_clicked() {
                 picked = Some(GroupAction::Properties(k));
@@ -937,6 +946,7 @@ impl ObsNextApp {
                 let visible = scene.items[j].visible;
                 let transform = scene.items[j].transform;
                 let blend = scene.items[j].blend;
+                let scale_filter = scene.items[j].scale_filter;
                 scene.items.insert(
                     j + 1,
                     crate::core::composite::SceneItem {
@@ -945,6 +955,7 @@ impl ObsNextApp {
                         locked: false,
                         transform,
                         blend,
+                        scale_filter,
                         keep_loaded: false,
                     },
                 );
@@ -977,12 +988,14 @@ impl ObsNextApp {
                     NewSource::Camera => CaptureSource::camera(name, "default"),
                     NewSource::Browser => CaptureSource::browser(name, "about:blank"),
                     NewSource::Image => CaptureSource::image(name, ""),
+                    NewSource::InputOverlay => CaptureSource::input_overlay(name),
                 };
                 let id = source.id;
-                if matches!(kind, NewSource::Display) {
+                if source.kind.is_local() {
                     let _ = source.start();
-                } else {
-                    // Pick the window / camera / URL / file right away.
+                }
+                if !matches!(kind, NewSource::Display) {
+                    // Pick the window / camera / URL / file / layout right away.
                     self.props_window = Some(super::properties::PropsWindow::new(id));
                 }
                 scene.add_item(source);

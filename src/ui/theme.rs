@@ -45,6 +45,16 @@ pub const BLUE: Color32 = Color32::from_rgb(59, 130, 246);
 pub const TEAL: Color32 = Color32::from_rgb(20, 184, 166);
 pub const SLATE: Color32 = Color32::from_rgb(100, 116, 139);
 
+/// The wordmark's font ("OBS Next" in the title bar and splash): Chakra
+/// Petch Bold, shipped in the app (assets/fonts, SIL Open Font License).
+pub fn brand() -> FontFamily {
+    FontFamily::Name("brand".into())
+}
+
+pub fn font_brand(size: f32) -> FontId {
+    FontId::new(size, brand())
+}
+
 /// Semibold family (Segoe UI Semibold on Windows, falls back to the default font).
 pub fn semibold() -> FontFamily {
     FontFamily::Name("semibold".into())
@@ -164,6 +174,16 @@ fn install_fonts(ctx: &Context) {
             bold.insert(0, "segoe_sb".into());
         }
     }
+
+    fonts.font_data.insert(
+        "chakra_bold".into(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+            "../../assets/fonts/ChakraPetch-Bold.ttf"
+        ))),
+    );
+    let mut brand_fonts = vec!["chakra_bold".to_string()];
+    brand_fonts.extend(bold.iter().cloned());
+    fonts.families.insert(brand(), brand_fonts);
 
     fonts.families.insert(FontFamily::Proportional, regular);
     fonts.families.insert(semibold(), bold);

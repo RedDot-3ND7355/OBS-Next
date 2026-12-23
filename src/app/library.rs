@@ -26,13 +26,13 @@ impl LibKind {
             LibKind::Collection => "scene collection",
         }
     }
-    fn dir(self) -> PathBuf {
+    pub(super) fn dir(self) -> PathBuf {
         crate::app_config_dir().join(match self {
             LibKind::Profile => "profiles",
             LibKind::Collection => "collections",
         })
     }
-    fn path(self, name: &str) -> PathBuf {
+    pub(super) fn path(self, name: &str) -> PathBuf {
         self.dir().join(format!("{}.json", file_safe(name)))
     }
 }
@@ -87,7 +87,7 @@ pub(super) fn list(kind: LibKind) -> Vec<String> {
     names
 }
 
-fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+pub(super) fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
@@ -267,7 +267,7 @@ impl ObsNextApp {
     }
 
     /// Empty collection: one blank scene, default mixer.
-    fn reset_scenes(&mut self) {
+    pub(super) fn reset_scenes(&mut self) {
         self.compositor.clear();
         self.compositor.add_scene(Scene::new("Scene"));
         self.compositor.set_program(0);

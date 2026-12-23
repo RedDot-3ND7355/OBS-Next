@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>3D controller overlay – Controller Aim Trainer</title>
+<meta name="description" content="Transparent OBS Browser Source overlay with a live 3D DualShock 4 / Xbox controller. Sticks tilt, buttons press and triggers pull as you play.">
+<meta name="robots" content="noindex,follow">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="canonical" href="https://aim.bnsbuddy.com/overlay3d">
+<link rel="modulepreload" href="/vendor/three.module.min.js">
+<style>
+:root{--acc:#4fd1c5;--text:#e6ebf5;--mute:#8b96ad;--bg-help:#0b0e14;--panel:#141925;--line:#283146}
+*{box-sizing:border-box}
+html,body{margin:0;width:100%;height:100%;background:transparent;color:var(--text);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;overflow:hidden}
+body.solid{background:var(--page-bg,#0b0e14)}
+body.help{background:var(--bg-help);overflow:visible;height:auto;min-height:100%}
+html.help{overflow:auto;height:auto}
+#stage{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:16px}
+#ov3Cv{display:block;pointer-events:none}
+#hint{margin:0;font-size:13px;letter-spacing:.04em;color:rgba(230,235,245,.72);text-shadow:0 1px 2px rgba(0,0,0,.55);opacity:0;transition:opacity .25s;user-select:none;pointer-events:none;text-align:center}
+#hint.on{opacity:1}
+#glErr{display:none;max-width:420px;margin:0;padding:12px 14px;border-radius:10px;background:rgba(11,14,20,.85);border:1px solid #3a4150;font-size:13px;color:#c3cbdb;text-align:center}
+#glErr.on{display:block}
+#help{display:none;max-width:760px;margin:0 auto;padding:32px 22px 64px}
+body.help #help{display:block}
+body.help #stage{min-height:0;padding:28px 16px 8px}
+h1{font-size:28px;letter-spacing:-.4px;margin:0 0 6px}
+h1 span{color:var(--acc)}
+h2{font-size:13px;letter-spacing:1.4px;text-transform:uppercase;color:var(--mute);margin:28px 0 10px}
+p,li{color:#c3cbdb}
+.sub{color:var(--mute);margin:0 0 18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin:0 0 14px}
+.card p:last-child,.card ol:last-child{margin-bottom:0}
+ol,ul{margin:8px 0 0;padding-left:22px}
+li{margin:6px 0}
+code,.url{font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#1b2232;border:1px solid var(--line);border-radius:6px;padding:1px 6px;color:#e6ebf5}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:8px 10px;border-top:1px solid var(--line);vertical-align:top}
+th{color:var(--mute);font-weight:600;font-size:12px;letter-spacing:.04em;text-transform:uppercase}
+td:first-child{white-space:nowrap}
+a{color:var(--acc)}
+.rec{display:inline-block;color:var(--acc);font-weight:700}
+</style>
+</head>
+<body>
+<main id="stage">
+  <canvas id="ov3Cv" width="480" height="330" aria-label="Live 3D controller overlay"></canvas>
+  <p id="glErr">This 3D overlay needs WebGL. In OBS, turn on <b>Enable Browser Source Hardware Acceleration</b> (Settings → Advanced) and restart OBS, or use the 2D overlay at <code>/overlay</code>.</p>
+  <p id="hint">Press any button on your controller</p>
+</main>
+<article id="help">
+  <h1>3D controller <span>overlay</span> for OBS</h1>
+  <p class="sub">A live 3D DualShock 4 or Xbox controller on a transparent page. Sticks tilt, buttons press and triggers pull in real time. Free, no account needed. Prefer the flat look? Use the <a href="/overlay?help=1">2D overlay</a>.</p>
+
+  <div class="card">
+    <h2 style="margin-top:0">Add it in OBS</h2>
+    <ol>
+      <li>In OBS, add a <b>Browser Source</b> (Sources → + → Browser).</li>
+      <li>Set the URL to:<br><code class="url" id="helpUrl">https://aim.bnsbuddy.com/overlay3d</code></li>
+      <li>Set the size to <span class="rec" id="helpSize">520 × 400</span> (width × height). That fits the default scale with a little padding for the hint.</li>
+      <li>Leave <b>Shutdown source when not visible</b> unchecked, so the controller stays connected when you switch scenes.</li>
+      <li>Press a button on your pad once after the source loads. The model switches to Xbox or PlayStation by itself.</li>
+      <li>After an update, right-click the source → <b>Refresh cache of current page</b>.</li>
+    </ol>
+    <p>The 3D view uses your GPU. If it stays blank, check that <b>Enable Browser Source Hardware Acceleration</b> is on in OBS (Settings → Advanced).</p>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">URL options</h2>
+    <p>Add these after <code>?</code>, joined with <code>&amp;</code>. Example:<br>
+    <code id="helpEx">https://aim.bnsbuddy.com/overlay3d?angle=tilt&amp;scale=1</code></p>
+    <table>
+      <thead><tr><th>Option</th><th>Default</th><th>What it does</th></tr></thead>
+      <tbody>
+        <tr><td><code>angle</code></td><td>tilt</td><td>Camera view: <code>tilt</code> (3/4 view from behind the pad), <code>top</code> (straight down, like the 2D overlay), <code>front</code> (low, player’s-eye view), <code>back</code> (straight from behind: bumpers, triggers and light bar) or <code>rear</code> (raised 3/4 view from behind).</td></tr>
+        <tr><td><code>scale</code></td><td>1</td><td>Size from 0.4 to 3. Scale 1 is 480 × 330 CSS pixels.</td></tr>
+        <tr><td><code>opacity</code></td><td>1</td><td>Overall fade from 0.3 to 1.</td></tr>
+        <tr><td><code>sway</code></td><td>1</td><td><code>sway=0</code> keeps the controller still. By default it leans slightly with your sticks.</td></tr>
+        <tr><td><code>spin</code></td><td>0</td><td><code>spin=1</code> slowly turns the controller when you haven’t touched it for a few seconds (uses a bit more GPU while idle).</td></tr>
+        <tr><td><code>pad</code></td><td>auto</td><td>Gamepad index (0, 1, …). By default the first connected pad is used.</td></tr>
+        <tr><td><code>layout</code></td><td>auto</td><td><code>ps</code> or <code>xbox</code>. Auto-detects from the pad name; DualShock 4 if none is connected yet.</td></tr>
+        <tr><td><code>accent</code></td><td>4fd1c5</td><td>Highlight colour for pressed controls, stick rings and the light bar (hex, with or without <code>#</code>). <code>theme</code> is accepted as an alias.</td></tr>
+        <tr><td><code>hint</code></td><td>1</td><td><code>hint=0</code> hides the “Press any button” prompt.</td></tr>
+        <tr><td><code>bg</code></td><td>transparent</td><td>Solid page background for Window Capture / chroma key, e.g. <code>bg=00ff00</code> (green) or <code>bg=0b0e14</code> (the trainer’s dark).</td></tr>
+        <tr><td><code>user</code></td><td>off</td><td>Your trainer username, e.g. <code>user=YourName</code>. Pops a short <b>NEW PB!</b> / <b>RANK UP!</b> / warm-up streak banner on stream when you set a personal best or rank up in the trainer (signed in, and “Stream PB alerts” on in Settings → Controller display). Works in OBS and any other app; off unless you add it.</td></tr>
+        <tr><td><code>pb</code></td><td>0</td><td><code>pb=1</code> shows the same pops without a username, but only when the overlay is open in the same browser as the trainer (not in OBS).</td></tr>
+        <tr><td><code>pbtime</code></td><td>5</td><td>How long each pop stays up, in seconds (2–15).</td></tr>
+        <tr><td><code>help</code></td><td>0</td><td><code>help=1</code> shows this setup page.</td></tr>
+      </tbody>
+    </table>
+    <p style="margin-top:12px">Sticks use raw Gamepad API values (no deadzone). The overlay only redraws when something moves, so it is light on CPU, and it never takes input from the pad.</p>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">PB &amp; rank-up pops</h2>
+    <p>Add <code>&amp;user=YourName</code> (your trainer username) to the URL and the overlay celebrates on stream: a short banner when you beat a personal best on a drill or level, rank up, or finish your daily warm-up. Sign in to the trainer and keep <b>Stream PB alerts</b> on (Settings → Controller display). Example:<br><code id="helpPb">https://aim.bnsbuddy.com/overlay3d?user=YourName</code></p>
+    <p>Nothing else changes: without <code>user</code> the overlay never connects to the server.</p>
+  </div>
+  <div class="card">
+    <h2 style="margin-top:0">If the pad doesn’t show in OBS</h2>
+    <p>OBS’s built-in browser sometimes doesn’t see controllers. Use a Chrome window instead:</p>
+    <ol>
+      <li>Open <code id="helpChrome">https://aim.bnsbuddy.com/overlay3d?bg=00ff00</code> in a regular Chrome (or Edge) window. Resize the window to about the recommended size.</li>
+      <li>In OBS, add a <b>Window Capture</b> of that Chrome window.</li>
+      <li>Right-click the source → Filters → + → <b>Color Key</b>. Key colour <code>#00FF00</code>, then raise Similarity / Smoothness until the green is gone.</li>
+      <li>Or skip the key and use a solid backdrop that matches your scene, e.g. <code>?bg=0b0e14</code>.</li>
+    </ol>
+    <p>This page is also at <code>/overlay3d.html</code>. The flat version is at <a href="/overlay?help=1">/overlay</a>, and the trainer itself is at <a href="/">aim.bnsbuddy.com</a>.</p>
+  </div>
+</article>
+<script>
+/* Controller Aim Trainer — 3D OBS overlay (three.js r170, vendored at /vendor/three.module.min.js).
+   Query options: angle, scale, opacity, sway, spin, pad, layout, accent|theme, hint, bg, help, user, pb, pbtime.
+   Layout proportions match the 2D overlay (340 x 232 units, DS4 measured from a top-down photo). */
+const Q=new URLSearchParams(location.search);
+const num=(k,d,lo,hi)=>{const v=parseFloat(Q.get(k));return Number.isFinite(v)?Math.min(hi,Math.max(lo,v)):d};
+function parseHex(s){if(!s)return"#4fd1c5";s=s.trim().replace(/^#/,"");if(/^([0-9a-f]{3})$/i.test(s))s=s.split("").map(c=>c+c).join("");return/^[0-9a-f]{6}$/i.test(s)?"#"+s.toLowerCase():"#4fd1c5"}
+function parseBg(s){if(!s||/^(transparent|none|0)$/i.test(s))return"transparent";s=s.trim();if(/^(rgb|hsl|#)/i.test(s))return s;if(/^([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(s))return"#"+s;return"transparent"}
+const ANGLES={tilt:{el:60,az:-16},top:{el:89.5,az:0},front:{el:24,az:-8},back:{el:16,az:180},rear:{el:28,az:138},side:{el:6,az:90}};
+const OPT={
+  scale:num("scale",1,0.4,3),
+  opacity:num("opacity",1,0.3,1),
+  pad:Q.has("pad")&&Number.isFinite(+Q.get("pad"))?Math.max(0,Math.floor(+Q.get("pad"))):null,
+  layout:(Q.get("layout")||"").toLowerCase(),
+  accent:parseHex(Q.get("accent")||Q.get("theme")),
+  hint:Q.get("hint")!=="0",
+  help:Q.get("help")==="1",
+  bg:parseBg(Q.get("bg")),
+  angle:ANGLES[(Q.get("angle")||"").toLowerCase()]?(Q.get("angle")||"").toLowerCase():"tilt",
+  sway:Q.get("sway")!=="0",
+  spin:Q.get("spin")==="1"
+};
+const CW=480,CH=330;
+const pad={idx:null,name:"",btn:[],axes:[0,0,0,0],gp:null};
+function padKind(){if(OPT.layout==="ps"||OPT.layout==="xbox")return OPT.layout;if(pad.idx==null)return"ps";const s=(pad.name||"").toLowerCase();
+  return/045e|xbox|xinput/.test(s)?"xbox":/054c|dualsense|dualshock|playstation|wireless controller/.test(s)?"ps":"generic"}
+function readPad(){
+  const list=navigator.getGamepads?navigator.getGamepads():[];
+  let gp=null;
+  if(OPT.pad!=null){const g=list[OPT.pad];if(g&&g.connected!==false)gp=g}
+  else{
+    if(pad.idx!=null)gp=list[pad.idx];
+    if(!gp||gp.connected===false){gp=null;for(const g of list){if(g&&g.connected!==false){gp=g;break}}}
+  }
+  if(!gp){if(pad.idx!=null){pad.idx=null;pad.gp=null;pad.name="";pad.btn=[];pad.axes=[0,0,0,0]}return null}
+  pad.idx=gp.index;pad.name=gp.id;pad.gp=gp;
+  pad.btn=gp.buttons.map(b=>typeof b==="object"?b.value:b);
+  pad.axes=[...gp.axes];while(pad.axes.length<4)pad.axes.push(0);
+  return gp;
+}
+function recSize(){const w=Math.round(CW*OPT.scale)+40,h=Math.round(CH*OPT.scale)+(OPT.hint?70:40);return{w,h}}
+function setupPage(){
+  document.documentElement.style.setProperty("--acc",OPT.accent);
+  if(OPT.help){document.body.classList.add("help","solid");document.documentElement.classList.add("help")}
+  else if(OPT.bg!=="transparent"){document.body.classList.add("solid");document.body.style.setProperty("--page-bg",OPT.bg);document.body.style.background=OPT.bg}
+  const {w,h}=recSize();
+  const set=(id,t)=>{const el=document.getElementById(id);if(el)el.textContent=t};
+  const base=location.origin+"/overlay3d";
+  set("helpSize",w+" × "+h);set("helpUrl",base);
+  set("helpEx",base+"?angle="+OPT.angle+"&scale="+OPT.scale);
+  {const pe=document.getElementById("helpPb");if(pe)pe.textContent=base+"?user=YourName"}set("helpChrome",base+"?bg=00ff00&scale="+OPT.scale);
+  const cv=document.getElementById("ov3Cv");
+  cv.style.width=Math.round(CW*OPT.scale)+"px";cv.style.height=Math.round(CH*OPT.scale)+"px";cv.style.opacity=OPT.opacity;
+}
+window.OV3={ready:false,renders:0,kind:null,model:null,err:null,angle:OPT.angle,ms:0};
+setupPage();
+</script>
+<script type="module">
+let THREE;
+try{THREE=await import("/vendor/three.module.min.js")}catch(e){OV3.err="three.js failed to load: "+e.message;document.getElementById("glErr").classList.add("on");throw e}
+const cv=document.getElementById("ov3Cv");
+let renderer;
+try{renderer=new THREE.WebGLRenderer({canvas:cv,antialias:true,alpha:true,premultipliedAlpha:true,powerPreference:"low-power",preserveDrawingBuffer:false})}
+catch(e){OV3.err="WebGL unavailable: "+e.message;document.getElementById("glErr").classList.add("on");cv.style.display="none";throw e}
+const DPR=Math.min(2.5,Math.max(1.5,devicePixelRatio||1));
+renderer.setPixelRatio(DPR);
+renderer.setSize(Math.round(CW*OPT.scale),Math.round(CH*OPT.scale),false);
+renderer.setClearColor(0x000000,0);
+renderer.outputColorSpace=THREE.SRGBColorSpace;
+renderer.toneMapping=THREE.ACESFilmicToneMapping;renderer.toneMappingExposure=1.05;
+cv.addEventListener("webglcontextlost",e=>{e.preventDefault()});
+cv.addEventListener("webglcontextrestored",()=>location.reload());
+
+const scene=new THREE.Scene();
+const ACC=new THREE.Color(OPT.accent);
+// ---- studio environment (soft boxes) for subtle reflections on the dark plastic ----
+{
+  const pm=new THREE.PMREMGenerator(renderer),env=new THREE.Scene();
+  env.add(new THREE.Mesh(new THREE.BoxGeometry(20,20,20),new THREE.MeshBasicMaterial({color:0x14171f,side:THREE.BackSide})));
+  const soft=(w,h,pos,c,s)=>{const m=new THREE.Mesh(new THREE.PlaneGeometry(w,h),new THREE.MeshBasicMaterial({color:new THREE.Color(c).multiplyScalar(s),side:THREE.DoubleSide}));m.position.set(...pos);m.lookAt(0,0,0);env.add(m)};
+  soft(8,3,[-3,8,4],0xffffff,3.2);soft(3,8,[9,3,-2],0xbfd4ff,1.6);soft(10,2,[0,4,-9],ACC.getHex(),1.3);soft(6,6,[0,-9,0],0x0a0c10,1);
+  scene.environment=pm.fromScene(env,0.035).texture;scene.environmentIntensity=0.8;pm.dispose();
+}
+scene.add(new THREE.HemisphereLight(0x9fb2d8,0x0b0d12,0.55));
+const rig=new THREE.Group();scene.add(rig); // light rig turns with the camera so back views are lit like the front
+const key=new THREE.DirectionalLight(0xfff4e8,2.4);key.position.set(-2.5,5,3.2);rig.add(key);
+const fill=new THREE.DirectionalLight(0xa9c4ff,0.55);fill.position.set(4,1.5,1.5);rig.add(fill);
+const rim=new THREE.DirectionalLight(new THREE.Color(0xffffff).lerp(ACC,0.45),2.2);rim.position.set(0.6,2.2,-5);rig.add(rim);
+const camera=new THREE.PerspectiveCamera(28,CW/CH,0.1,100);
+
+// ================= geometry helpers (layout units: 340 x 232, model scale 0.01) =================
+const U0=170,V0=130;
+const SH=(u,v)=>new THREE.Vector2(u-U0,-(v-V0)); // shape space; extrusions are rotated so shape y = -z
+function pathShape(cmds){const s=new THREE.Shape();for(const [op,...a] of cmds){const p=[];for(let i=0;i<a.length;i+=2){const q=SH(a[i],a[i+1]);p.push(q.x,q.y)}
+  if(op==="M")s.moveTo(...p);else if(op==="L")s.lineTo(...p);else if(op==="C")s.bezierCurveTo(...p)}return s}
+function rrShape(w,h,r){const s=new THREE.Shape(),x=-w/2,y=-h/2;s.moveTo(x+r,y);s.lineTo(x+w-r,y);s.quadraticCurveTo(x+w,y,x+w,y+r);s.lineTo(x+w,y+h-r);s.quadraticCurveTo(x+w,y+h,x+w-r,y+h);s.lineTo(x+r,y+h);s.quadraticCurveTo(x,y+h,x,y+h-r);s.lineTo(x,y+r);s.quadraticCurveTo(x,y,x+r,y);return s}
+function flatExtrude(shape,depth,bevel,segs=3,curve=12){const g=new THREE.ExtrudeGeometry(shape,{depth,bevelEnabled:bevel>0,bevelThickness:bevel,bevelSize:bevel,bevelOffset:-bevel*0.5,bevelSegments:segs,curveSegments:curve});g.rotateX(-Math.PI/2);g.computeVertexNormals();return g}
+// weld + conforming midpoint refinement so the body can be bent smoothly (grips droop)
+function weldRefine(geo,maxLen){
+  const P=geo.attributes.position.array,map=new Map(),pos=[],idx=[];
+  for(let i=0;i<P.length;i+=3){const k=Math.round(P[i]*200)+","+Math.round(P[i+1]*200)+","+Math.round(P[i+2]*200);let j=map.get(k);if(j===undefined){j=pos.length/3;pos.push(P[i],P[i+1],P[i+2]);map.set(k,j)}idx.push(j)}
+  const L2=maxLen*maxLen,len2=(a,b)=>{const dx=pos[a*3]-pos[b*3],dy=pos[a*3+1]-pos[b*3+1],dz=pos[a*3+2]-pos[b*3+2];return dx*dx+dy*dy+dz*dz};
+  let tris=idx;
+  for(let pass=0;pass<8;pass++){
+    const mids=new Map(),ek=(a,b)=>a<b?a+"_"+b:b+"_"+a;
+    for(let t=0;t<tris.length;t+=3)for(let e=0;e<3;e++){const a=tris[t+e],b=tris[t+(e+1)%3];if(len2(a,b)>L2){const k=ek(a,b);if(!mids.has(k)){const m=pos.length/3;pos.push((pos[a*3]+pos[b*3])/2,(pos[a*3+1]+pos[b*3+1])/2,(pos[a*3+2]+pos[b*3+2])/2);mids.set(k,m)}}}
+    if(!mids.size)break;
+    const out=[],M=(a,b)=>mids.get(ek(a,b));
+    for(let t=0;t<tris.length;t+=3){
+      let v=[tris[t],tris[t+1],tris[t+2]],done=false;
+      for(let r=0;r<3&&!done;r++){
+        const [a,b,c]=v,mab=M(a,b),mbc=M(b,c),mca=M(c,a),n=(mab!=null)+(mbc!=null)+(mca!=null);
+        if(n===0){out.push(a,b,c);done=true}
+        else if(n===3){out.push(a,mab,mca, mab,b,mbc, mca,mbc,c, mab,mbc,mca);done=true}
+        else if(n===1&&mab!=null){out.push(a,mab,c, mab,b,c);done=true}
+        else if(n===2&&mab!=null&&mbc!=null){out.push(mab,b,mbc, a,mab,mbc, a,mbc,c);done=true}
+        v=[v[1],v[2],v[0]];
+      }
+    }
+    tris=out;
+  }
+  const g=new THREE.BufferGeometry();g.setAttribute("position",new THREE.Float32BufferAttribute(pos,3));g.setIndex(tris);return g;
+}
+const mat=(o)=>new THREE.MeshPhysicalMaterial(Object.assign({color:0x1a1d24,roughness:0.6,metalness:0,clearcoat:0.12,clearcoatRoughness:0.55},o));
+const MAT={
+  body:mat({color:0x1b1e25,roughness:0.62}),
+  bodyTop:mat({color:0x16191f,roughness:0.5,clearcoat:0.25}),
+  rubber:mat({color:0x111318,roughness:0.85,clearcoat:0}),
+  well:mat({color:0x07080b,roughness:0.9,clearcoat:0}),
+  touch:mat({color:0x121519,roughness:0.5,clearcoat:0.25,clearcoatRoughness:0.45}),
+  btn:mat({color:0x22262e,roughness:0.42,clearcoat:0.45,clearcoatRoughness:0.25}),
+  light:new THREE.MeshStandardMaterial({color:0x000000,emissive:ACC,emissiveIntensity:1.6,roughness:0.4}),
+};
+const live=m=>{const c=m.clone();c.emissive=new THREE.Color(0);c.emissiveIntensity=1;return c};
+// sticks / buttons: lathe profiles (r, y)
+const lathe=(pts,seg=48)=>{const g=new THREE.LatheGeometry(pts.map(([r,y])=>new THREE.Vector2(r,y)).reverse(),seg);g.computeVertexNormals();return g};
+const STICK_PROFILE=[[0,22.6],[4,22.8],[7.5,23.4],[10,24.4],[11.8,25.2],[12.9,24.6],[13.2,23.2],[12.8,21.4],[11.4,20.2],[9,19.6],[6.3,19.2],[6.1,16],[6.3,0]];
+const BTN_PROFILE=r=>[[0,5.2],[r*0.55,5.2],[r*0.75,5.05],[r*0.9,4.6],[r*0.99,3.6],[r,1.5],[r*0.98,-4]];
+function symTex(kind,sym,col,ink){
+  const c=document.createElement("canvas");c.width=c.height=128;const g=c.getContext("2d");g.translate(64,64);
+  g.strokeStyle=g.fillStyle=ink||col;g.lineWidth=11;g.lineCap="round";g.lineJoin="round";
+  if(kind==="ps"){g.beginPath();if(sym==="x"){g.moveTo(-26,-26);g.lineTo(26,26);g.moveTo(26,-26);g.lineTo(-26,26)}else if(sym==="o")g.arc(0,0,28,0,7);else if(sym==="s")g.rect(-25,-25,50,50);else{g.moveTo(0,-30);g.lineTo(28,20);g.lineTo(-28,20);g.closePath()}g.stroke()}
+  else if(kind==="xbox"){g.font="900 76px system-ui,Segoe UI,Arial,sans-serif";g.textAlign="center";g.textBaseline="middle";g.fillText(sym,0,5)}
+  else if(kind==="view"){g.lineWidth=8;g.strokeRect(-26,-20,32,28);g.strokeRect(-6,-8,32,28)}
+  else if(kind==="menu"){g.lineWidth=9;for(const y of[-18,0,18]){g.beginPath();g.moveTo(-26,y);g.lineTo(26,y);g.stroke()}}
+  else if(kind==="guide"){g.lineWidth=8;g.beginPath();g.arc(0,0,44,0,7);g.stroke();g.lineWidth=11;g.beginPath();g.moveTo(-27,-30);g.quadraticCurveTo(0,-4,27,30);g.moveTo(27,-30);g.quadraticCurveTo(0,-4,-27,30);g.stroke()}
+  else if(kind==="psb"){g.font="italic 900 52px system-ui,Arial,sans-serif";g.textAlign="center";g.textBaseline="middle";g.fillText("PS",0,4)}
+  else{g.beginPath();g.arc(0,0,14,0,7);g.fill()}
+  const t=new THREE.CanvasTexture(c);t.colorSpace=THREE.SRGBColorSpace;t.anisotropy=4;return t;
+}
+const decal=(tex,r)=>{const m=new THREE.Mesh(new THREE.CircleGeometry(r,40),new THREE.MeshBasicMaterial({map:tex,transparent:true,depthWrite:false,toneMapped:false}));m.rotation.x=-Math.PI/2;m.renderOrder=2;return m};
+
+// ================= model definitions =================
+const LAYOUT={
+  ps:{dp:[62,90],face:[280,92],ls:[111,137],rs:[229,137],sel:[103,58],sta:[237,58],home:[170,141],touch:[114,46,112,56]},
+  xbox:{ls:[88,96],dp:[128,137],face:[252,96],rs:[212,137],sel:[146,98],sta:[194,98],home:[170,66]}
+};
+const BODY={
+  ps:[["M",96,40],["L",244,40],["C",284,40,304,56,317,96],["C",331,141,337,192,321,213],["C",304,233,274,226,261,201],["C",249,179,239,170,214,170],["L",126,170],["C",101,170,91,179,79,201],["C",66,226,36,233,19,213],["C",3,192,9,141,23,96],["C",36,56,56,40,96,40]],
+  xbox:[["M",170,46],["C",200,46,222,34,254,34],["C",294,34,318,58,327,100],["C",337,150,341,198,320,219],["C",298,238,266,228,252,202],["C",244,188,234,180,214,180],["L",126,180],["C",106,180,96,188,88,202],["C",74,228,42,238,20,219],["C",-1,198,3,150,13,100],["C",22,58,46,34,86,34],["C",118,34,140,46,170,46]]
+};
+const H=34; // body thickness before shaping
+function deform(kind,u,v,h){ // h: 0 = underside, H = top face
+  const gs=kind==="xbox"?146:140,g0=Math.min(1,Math.max(0,(v-gs)/(232-gs))),g=g0*g0*(3-2*g0)*0.55+g0*0.45,t=h/H;
+  const drop=(kind==="xbox"?34:40)*g*g, thick=(kind==="xbox"?10:13)*g;
+  const dx=(u-170)/178,dome=6*Math.max(0,1-dx*dx)*(1-g*0.6);
+  const ss=x=>{x=Math.min(1,Math.max(0,x));return x*x*(3-2*x)},front=ss((52-v)/14)*3; // front edge curls down a little
+  const rear=18*ss((96-v)/52)*Math.max(0,1-dx*dx*0.8); // taller back wall for bumpers/triggers
+  const under=-3*Math.max(0,1-dx*dx*1.6)*(1-g)*(1-t); // underside bulge
+  return h + dome*t - drop - thick*(1-t) - front*t + under - rear*(1-t);
+}
+const surf=(kind,u,v)=>deform(kind,u,v,H);
+function bodyGeo(kind){
+  const e=new THREE.ExtrudeGeometry(pathShape(BODY[kind]),{depth:H-18,bevelEnabled:true,bevelThickness:9,bevelSize:11,bevelOffset:-11,bevelSegments:12,curveSegments:18});
+  e.computeBoundingBox();const z0=e.boundingBox.min.z,z1=e.boundingBox.max.z;
+  const g=weldRefine(e,7),P=g.attributes.position;
+  for(let i=0;i<P.count;i++){const sx=P.getX(i),sy=P.getY(i),sz=P.getZ(i),u=sx+U0,v=V0-sy,h=(sz-z0)/(z1-z0)*H;P.setXYZ(i,sx,deform(kind,u,v,h),v-V0)}
+  g.computeVertexNormals();return g;
+}
+function place(o,kind,u,v,dy=0){o.position.set(u-U0,surf(kind,u,v)+dy,v-V0);return o}
+
+function buildModel(kind){
+  const L=LAYOUT[kind],root=new THREE.Group(),parts={kind,sticks:[],face:[],dpad:null,bump:[],trig:[],small:[],home:null,touch:null};
+  const body=new THREE.Mesh(bodyGeo(kind),MAT.body);root.add(body);
+  // ---- sticks ----
+  for(const [i,ax,ay,[u,v]] of [[10,0,1,L.ls],[11,2,3,L.rs]]){
+    const well=place(new THREE.Mesh(new THREE.CylinderGeometry(17,17,1.2,48),MAT.well),kind,u,v,0.1);root.add(well);
+    const bez=place(new THREE.Mesh(new THREE.TorusGeometry(18.3,2.4,14,56),MAT.body),kind,u,v,0.2);bez.rotation.x=Math.PI/2;root.add(bez);
+    const pivot=place(new THREE.Group(),kind,u,v,-5);root.add(pivot);
+    const capMat=live(MAT.rubber),cap=new THREE.Mesh(lathe(STICK_PROFILE),capMat);pivot.add(cap);
+    const ringMat=new THREE.MeshStandardMaterial({color:0x1d2129,roughness:0.4,emissive:ACC.clone(),emissiveIntensity:0});
+    const ring=new THREE.Mesh(new THREE.TorusGeometry(12.4,0.85,10,48),ringMat);ring.rotation.x=Math.PI/2;ring.position.y=24.9;pivot.add(ring);
+    // grip texture: concentric ridge on the cap top
+    const ridge=new THREE.Mesh(new THREE.TorusGeometry(7.8,0.45,8,40),MAT.well);ridge.rotation.x=Math.PI/2;ridge.position.y=23.25;pivot.add(ridge);
+    parts.sticks.push({i,ax,ay,pivot,capMat,ringMat,y0:pivot.position.y});
+  }
+  // ---- face buttons ----
+  const FACE={ps:[["#6fa8ff","x"],["#ff6b6b","o"],["#ec8fd0","s"],["#38d39f","t"]],xbox:[["#5ee07a","A"],["#ff5a5a","B"],["#4fa3ff","X"],["#ffcf3a","Y"]]}[kind];
+  const [fu,fv]=L.face,R=kind==="xbox"?8.4:8.6;
+  [[0,0,19],[1,19,0],[2,-19,0],[3,0,-19]].forEach(([i,ou,ov])=>{
+    const u=fu+ou,v=fv+ov,[col,sym]=FACE[i];
+    const ring=place(new THREE.Mesh(new THREE.TorusGeometry(R+1.3,1.1,10,40),MAT.well),kind,u,v,0.2);ring.rotation.x=Math.PI/2;root.add(ring);
+    const g=place(new THREE.Group(),kind,u,v,0);root.add(g);
+    const m=live(kind==="xbox"?mat({color:0x1c2027,roughness:0.25,clearcoat:0.8,clearcoatRoughness:0.15}):MAT.btn);
+    g.add(new THREE.Mesh(lathe(BTN_PROFILE(R)),m));
+    const tOn=symTex(kind,sym,col),tPress=symTex(kind,sym,col,"#07090d"),d=decal(tOn,R*0.66);d.position.y=5.25;g.add(d);
+    parts.face.push({i,g,m,d,tOn,tPress,col:new THREE.Color(col),y0:g.position.y});
+  });
+  // ---- d-pad ----
+  {
+    const [du,dv]=L.dp,grp=place(new THREE.Group(),kind,du,dv,0);root.add(grp);const btns=[];
+    if(kind==="ps"){
+      const rec=place(new THREE.Mesh(lathe([[26.6,-3.5],[26.7,0.5],[26,1.5],[24.8,1.8],[24,1.4],[23.4,0.9],[12,0.8],[0,0.8]],64),MAT.well),kind,du,dv,0);root.add(rec); // recess cup: rim sits above the domed shell everywhere, floor at +0.8
+      const s=new THREE.Shape();s.moveTo(0,4.5);s.lineTo(5.6,9.5);s.lineTo(5.6,19.5);s.quadraticCurveTo(5.6,21.5,3.6,21.5);s.lineTo(-3.6,21.5);s.quadraticCurveTo(-5.6,21.5,-5.6,19.5);s.lineTo(-5.6,9.5);s.closePath();
+      const geo=flatExtrude(s,3.2,1.2,3,8);
+      for(const [i,ang] of [[12,0],[13,Math.PI],[14,Math.PI/2],[15,-Math.PI/2]]){
+        const holder=new THREE.Group();holder.rotation.y=ang;grp.add(holder);
+        const m=live(MAT.btn),b=new THREE.Mesh(geo,m);b.position.y=2.5;holder.add(b);
+        const arrow=new THREE.Mesh(new THREE.CircleGeometry(2.2,3),new THREE.MeshBasicMaterial({color:0x5a6273,toneMapped:false,polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2}));arrow.rotation.x=-Math.PI/2;arrow.rotation.z=Math.PI/2;arrow.position.set(0,4.42,-16);b.add(arrow);
+        btns.push({i,b,m,y0:2.5});
+      }
+    }else{
+      const ring=new THREE.Mesh(new THREE.TorusGeometry(19,1.6,10,48),MAT.well);ring.rotation.x=Math.PI/2;ring.position.y=0.2;grp.add(ring);
+      const s=new THREE.Shape(),w=6.2,l=19,r=2.5;
+      s.moveTo(-w,l-r);s.quadraticCurveTo(-w,l,-w+r,l);s.lineTo(w-r,l);s.quadraticCurveTo(w,l,w,l-r);s.lineTo(w,w);s.lineTo(l-r,w);s.quadraticCurveTo(l,w,l,w-r);s.lineTo(l,-w+r);s.quadraticCurveTo(l,-w,l-r,-w);s.lineTo(w,-w);s.lineTo(w,-l+r);s.quadraticCurveTo(w,-l,w-r,-l);s.lineTo(-w+r,-l);s.quadraticCurveTo(-w,-l,-w,-l+r);s.lineTo(-w,-w);s.lineTo(-l+r,-w);s.quadraticCurveTo(-l,-w,-l,-w+r);s.lineTo(-l,w-r);s.quadraticCurveTo(-l,w,-l+r,w);s.lineTo(-w,w);s.closePath();
+      const m=live(mat({color:0x2a2f38,roughness:0.34,metalness:0.12,clearcoat:0.5})),b=new THREE.Mesh(flatExtrude(s,3.4,1.3,3,8),m);b.position.y=0.6;grp.add(b);
+      const dish=new THREE.Mesh(new THREE.CircleGeometry(4.2,32),new THREE.MeshPhysicalMaterial({color:0x07080b,roughness:0.9,polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2}));dish.rotation.x=-Math.PI/2;dish.position.y=4.72;b.add(dish);
+      const armGeo=new THREE.ShapeGeometry(rrShape(9.4,10.4,2.4),6);armGeo.translate(0,12.4,0);
+      const arms={};
+      for(const [i,ang] of [[12,0],[13,Math.PI],[14,Math.PI/2],[15,-Math.PI/2]]){ // glow only on the pressed arm
+        const gm=new THREE.MeshBasicMaterial({color:ACC.clone(),transparent:true,opacity:0,depthWrite:false,toneMapped:false,polygonOffset:true,polygonOffsetFactor:-2,polygonOffsetUnits:-2});
+        const h=new THREE.Group();h.rotation.y=ang;b.add(h);const o=new THREE.Mesh(armGeo,gm);o.rotation.x=-Math.PI/2;o.position.y=4.72;o.renderOrder=3;h.add(o);arms[i]=gm;
+      }
+      btns.push({i:-1,b,m,y0:0.6,arms});
+    }
+    parts.dpad={grp,btns};
+  }
+  // ---- touchpad + light bar (PS) ----
+  if(L.touch){
+    const [x,y,w,h]=L.touch,u=x+w/2,v=y+h/2;
+    const rec=place(new THREE.Mesh(flatExtrude(rrShape(w+4,h+4,10),1,0.6),MAT.well),kind,u,v,-1.4);root.add(rec);
+    const m=live(MAT.touch),t=place(new THREE.Mesh(flatExtrude(rrShape(w,h,8),1.6,1.2,4),m),kind,u,v,-0.6);root.add(t);
+    parts.touch={t,m,y0:t.position.y};
+    const lb=place(new THREE.Mesh(flatExtrude(rrShape(w-10,2.6,1.3),1.2,0.5),MAT.light),kind,u,y-2.4,-0.9);root.add(lb);
+    const lbf=new THREE.Mesh(new THREE.BoxGeometry(84,4,8),MAT.light);lbf.position.set(0,deform(kind,170,40,H*0.74),40-V0+3.4);root.add(lbf);
+    const usb=new THREE.Mesh(new THREE.BoxGeometry(13,3.4,1.4),mat({color:0x050608,roughness:0.9,clearcoat:0}));usb.position.set(0,deform(kind,170,40,H*0.28),40-V0-0.3);root.add(usb);
+  }
+  // ---- share / options / view / menu / home ----
+  for(const [i,[u,v]] of [[8,L.sel],[9,L.sta]]){
+    const m=live(MAT.btn);let o;
+    if(kind==="ps"){o=new THREE.Mesh(new THREE.CapsuleGeometry(2.6,6.5,6,18),m);o.rotation.x=Math.PI/2;o.scale.set(1,1,0.7);o.rotation.z=(i===8?1:-1)*0.32;place(o,kind,u,v,0.8)}
+    else{o=new THREE.Group();o.add(new THREE.Mesh(lathe(BTN_PROFILE(4.8).map(([r,y])=>[r,y*0.6])),m));const d=decal(symTex(i===8?"view":"menu","","#c9d1e0"),3.2);d.position.y=3.2;o.add(d);place(o,kind,u,v,0)}
+    root.add(o);parts.small.push({i,o,m,y0:o.position.y});
+  }
+  {
+    const [u,v]=L.home,r=kind==="xbox"?10.5:5.6,g=place(new THREE.Group(),kind,u,v,kind==="xbox"?-1:0);root.add(g);
+    const m=live(kind==="xbox"?mat({color:0x262a33,roughness:0.25,clearcoat:0.9}):MAT.btn);g.add(new THREE.Mesh(lathe(BTN_PROFILE(r).map(([a,y])=>[a,y*0.75])),m));
+    const d=decal(symTex(kind==="xbox"?"guide":"psb","","#e9eef8"),r*0.78);d.position.y=3.95;g.add(d);
+    const ring=place(new THREE.Mesh(new THREE.TorusGeometry(r+1.2,0.9,10,40),MAT.well),kind,u,v,0.2);ring.rotation.x=Math.PI/2;root.add(ring);
+    parts.home={g,m,d,y0:g.position.y,xbox:kind==="xbox"};
+  }
+  // ---- bumpers + triggers: bumpers are curved bars swept along the body's shoulder outline ----
+  const outline=pathShape(BODY[kind]).getSpacedPoints(900).map(p=>({u:p.x+U0,v:V0-p.y}));
+  const BS=kind==="xbox"?{uA:42,uB:128,vMax:100,w:5,inset:8,depth:7,peak:0.32}:{uA:48,uB:120,vMax:86,w:4,inset:7,depth:6.5,peak:0.42};
+  for(const [side,bi,ti] of [[-1,4,6],[1,5,7]]){
+    const lo=side<0?BS.uA:340-BS.uB,hi=side<0?BS.uB:340-BS.uA;
+    const pts=outline.filter(p=>p.u>=lo&&p.u<=hi&&p.v<BS.vMax).sort((a,b)=>side<0?a.u-b.u:b.u-a.u); // outer corner first
+    const n=pts.length,nor=pts.map((p,i)=>{const a=pts[Math.max(0,i-1)],b=pts[Math.min(n-1,i+1)];let tu=b.u-a.u,tv=b.v-a.v,l=Math.hypot(tu,tv)||1;let nu=tv/l,nv=-tu/l;if(nu*(p.u-170)+nv*(p.v-130)<0){nu=-nu;nv=-nv}return[nu,nv]});
+    // width profile: widest near the corner, tapering toward the middle of the pad
+    const wid=t=>Math.max(1.2,BS.w*Math.pow(Math.sin(Math.PI*Math.min(1,0.08+t*0.92)),0.55)*(t<BS.peak?1:1-0.45*(t-BS.peak)/(1-BS.peak)));
+    const sh=new THREE.Shape(),outer=[],inner=[];
+    pts.forEach((p,i)=>{const t=i/(n-1),[nu,nv]=nor[i],w=wid(t);outer.push(SH(p.u+nu*w,p.v+nv*w));inner.push(SH(p.u-nu*BS.inset,p.v-nv*BS.inset))});
+    sh.moveTo(outer[0].x,outer[0].y);for(const q of outer.slice(1))sh.lineTo(q.x,q.y);for(const q of inner.reverse())sh.lineTo(q.x,q.y);sh.closePath();
+    const mid=pts[Math.round(n*0.4)],baseY=deform(kind,mid.u,mid.v+8,H)-BS.depth-2.2+(kind==="xbox"?2.2:1.4);
+    const bm=live(mat({color:kind==="xbox"?0x23272f:0x1f232a,roughness:0.24,clearcoat:0.85,clearcoatRoughness:0.18})),bg=new THREE.Group();
+    const geo=new THREE.ExtrudeGeometry(sh,{depth:BS.depth,bevelEnabled:true,bevelThickness:2.2,bevelSize:2.2,bevelOffset:-1.6,bevelSegments:4,curveSegments:4});geo.rotateX(-Math.PI/2);geo.translate(U0-U0,0,0);geo.computeVertexNormals();
+    // shape was built in absolute layout space -> mesh sits at the origin of the root (only lifted to baseY)
+    const bmp=new THREE.Mesh(geo,bm);bg.add(bmp);bg.position.y=baseY;root.add(bg);
+    parts.bump.push({i:bi,g:bg,m:bm,y0:baseY,z0:0});
+    // trigger: finger-shaped paddle hinged at its top under the bumper, sitting in a dark well cut into the back wall.
+    // Side profile (p = outward from the hinge, y = up): concave finger face outside, convex body side, rounded tip.
+    const ti0=Math.round(n*BS.peak),tp=pts[ti0],[tnu,tnv]=nor[ti0],XB=kind==="xbox",V=(x,y)=>new THREE.Vector2(x,y);
+    const OUT=XB?[V(4,2),V(9.5,2.2),V(13.5,-1.2),V(15.4,-6.5),V(14.6,-12.5),V(14.6,-18.5),V(16.2,-24.2)]:[V(4,1.6),V(8.8,1.4),V(11.8,-1.8),V(12.9,-6.5),V(12.2,-11.5),V(12.9,-16.5),V(15.2,-20.6)];
+    const TIP=XB?[V(15.6,-27.4),V(12.6,-28.6)]:[V(14.6,-23.2),V(11.6,-24)];
+    const INN=XB?[V(9.8,-24.6),V(7.4,-18),V(6,-11),V(4.1,-5),V(1.4,-1.3)]:[V(8.8,-20.6),V(6.4,-14.5),V(5.1,-9),V(3.4,-4),V(1.1,-1)];
+    const s=new THREE.Shape();s.moveTo(0,0.6);s.splineThru([...OUT,...TIP,...INN]);s.closePath();
+    const tw=XB?34:27,TH=XB?28.6:24,tg=new THREE.ExtrudeGeometry(s,{depth:tw,bevelEnabled:true,bevelThickness:3.2,bevelSize:2,bevelSegments:6,curveSegments:16});
+    tg.translate(0,0,-tw/2);
+    {const P=tg.attributes.position;for(let k=0;k<P.count;k++){let x=P.getX(k),y=P.getY(k),z=P.getZ(k),f=Math.min(1,Math.max(0,-y/TH));
+      z*=XB?1-0.08*f:1+0.2*f*f;            // DS4 flares wider at the tip, Xbox narrows slightly
+      x+=(XB?0.011:0.009)*z*z;             // curved across the width: finger face dished
+      P.setXYZ(k,x,y,z)}}
+    tg.rotateY(Math.PI/2);tg.computeVertexNormals();
+    const tm=live(mat({color:XB?0x1c1f26:0x1a1d23,roughness:XB?0.5:0.4,clearcoat:XB?0.25:0.45})),tmesh=new THREE.Mesh(tg,tm);
+    const piv=new THREE.Group(),inner2=new THREE.Group();inner2.add(tmesh);piv.add(inner2);
+    if(XB){ // grippy dot texture on the finger face
+      const curve=new THREE.CatmullRomCurve3(OUT.concat(TIP.slice(0,1)).map(q=>new THREE.Vector3(q.x,q.y,0))),dots=[];
+      for(let a=0.38;a<=0.86;a+=0.06)for(let w=-11;w<=11.01;w+=3.2){const q=curve.getPointAt(a),f=Math.min(1,Math.max(0,-q.y/TH)),z=w*(1-0.08*f)+((Math.round((a-0.38)/0.06))%2?1.6:0);if(Math.abs(z)>12.5)continue;dots.push([z,q.y,-(q.x+2+0.011*z*z+0.15)])}
+      const im=new THREE.InstancedMesh(new THREE.SphereGeometry(0.62,10,8),tm,dots.length),m4=new THREE.Matrix4();
+      dots.forEach((d,k)=>{m4.makeTranslation(d[0],d[1],d[2]);im.setMatrixAt(k,m4)});inner2.add(im);
+    }
+    // dark trigger well in the back wall (the paddle swings into it)
+    const wTop=baseY-1.5,wBot=deform(kind,tp.u,tp.v,H*0.3),wH=Math.max(10,wTop-wBot);
+    const well=new THREE.Mesh(new THREE.ExtrudeGeometry(rrShape(tw+9,wH,Math.min(6,wH/2-0.5)),{depth:10,bevelEnabled:true,bevelThickness:0.6,bevelSize:0.6,bevelSegments:2,curveSegments:8}),mat({color:0x030405,roughness:0.95,clearcoat:0}));
+    well.geometry.translate(0,0,-10);well.rotation.y=Math.PI;well.position.set(0,(wTop+wBot)/2-(baseY-3),-2.3);well.position.z=-0.2;piv.add(well); // front face on the wall, body of the well goes into the shell
+    {const ow=tw+9,oh=wH,rim=rrShape(ow+5,oh+4,Math.min(8,oh/2+1.5)),hole=rrShape(ow,oh,Math.min(6,oh/2-0.5));rim.holes.push(new THREE.Path(hole.getPoints(24)));
+      const rg=new THREE.ExtrudeGeometry(rim,{depth:1.4,bevelEnabled:true,bevelThickness:0.7,bevelSize:0.7,bevelSegments:3,curveSegments:10});rg.translate(0,0,-1.4);
+      const rm=new THREE.Mesh(rg,mat({color:0x2a2e37,roughness:0.3,clearcoat:0.7,clearcoatRoughness:0.2}));rm.rotation.y=Math.PI;rm.position.copy(well.position);rm.position.z=0;piv.add(rm)} // glossy lip around the slot
+    piv.position.set(tp.u+tnu*0.5-U0,baseY-3,tp.v+tnv*0.5-V0);piv.rotation.y=Math.atan2(-tnu,-tnv);root.add(piv);
+    parts.trig.push({i:ti,piv:inner2,m:tm,mesh:tmesh});
+  }
+  root.scale.setScalar(0.01);
+  // center
+  const box=new THREE.Box3().setFromObject(root),c=box.getCenter(new THREE.Vector3());
+  const wrap=new THREE.Group();root.position.sub(c);wrap.add(root);
+  parts.root=wrap;parts.size=box.getSize(new THREE.Vector3());
+  return parts;
+}
+const models={ps:buildModel("ps"),xbox:buildModel("xbox")};
+const sway=new THREE.Group();scene.add(sway);
+for(const k in models){models[k].root.visible=false;sway.add(models[k].root)}
+
+// ================= camera fit =================
+function fitCamera(){
+  const a=ANGLES[OPT.angle],el=a.el*Math.PI/180,az=a.az*Math.PI/180;
+  rig.rotation.y=az;if(scene.environmentRotation)scene.environmentRotation.set(0,az,0);
+  const dir=new THREE.Vector3(Math.sin(az)*Math.cos(el),Math.sin(el),Math.cos(az)*Math.cos(el)).normalize();
+  const pts=[];for(const k in models){const r=models[k].root;r.visible=true;r.updateMatrixWorld(true);r.traverse(o=>{if(!o.isMesh||o.material===MAT.light&&false)return;const P=o.geometry.attributes.position,st=Math.max(1,Math.floor(P.count/400));for(let i=0;i<P.count;i+=st)pts.push(new THREE.Vector3().fromBufferAttribute(P,i).applyMatrix4(o.matrixWorld))});r.visible=false}
+  const target=new THREE.Vector3(0,OPT.angle==="top"?0:-0.04,0),margin=OPT.spin?0.8:0.94;let d=8;
+  for(let it=0;it<6;it++){
+    camera.position.copy(target).addScaledVector(dir,d);camera.up.set(0,1,0);if(OPT.angle==="top")camera.up.set(0,0,-1);camera.lookAt(target);camera.updateMatrixWorld();camera.updateProjectionMatrix();
+    let m=0;for(const p of pts){const q=p.clone().project(camera);m=Math.max(m,Math.abs(q.x),Math.abs(q.y))}
+    d*=m/margin;
+  }
+  camera.position.copy(target).addScaledVector(dir,d);camera.lookAt(target);
+}
+fitCamera();
+
+// ================= animation state =================
+const AN=new Map();
+function ease(key,target,rate,dt){let c=AN.get(key);if(c===undefined)c=target;const n=c+(target-c)*(1-Math.exp(-rate*dt));const v=Math.abs(n-target)<4e-4?target:n;AN.set(key,v);return v}
+let active=null,last=performance.now(),lastInput=performance.now(),lastSig="",spinA=0,needs=true;
+const clamp=(x,a=-1,b=1)=>Math.max(a,Math.min(b,x));
+function apply(M,b,a,dt){
+  const v=i=>clamp(b[i]||0,0,1),P=i=>v(i)>0.5;let moving=false;
+  const E=(k,t,r)=>{const prev=AN.get(k),n=ease(k,t,r,dt);if(prev===undefined||Math.abs(n-t)>1e-4||prev!==n)moving=moving||n!==t;return n};
+  const pre=M.kind+":";
+  for(const s of M.sticks){
+    const sx=E(pre+"sx"+s.i,clamp(a[s.ax]||0),28),sy=E(pre+"sy"+s.i,clamp(a[s.ay]||0),28),pr=E(pre+"sp"+s.i,P(s.i)?1:0,30);
+    s.pivot.rotation.set(sy*0.42,0,-sx*0.42);s.pivot.position.y=s.y0-pr*3;
+    const mag=Math.min(1,Math.hypot(sx,sy));
+    s.ringMat.emissiveIntensity=0.06+mag*1.6+pr*1.2;s.ringMat.color.setHex(mag>0.08||pr>0.1?0x2a3a3a:0x1d2129);
+    s.capMat.emissive.copy(ACC);s.capMat.emissiveIntensity=pr*0.55;
+  }
+  for(const f of M.face){const p=E(pre+"f"+f.i,P(f.i)?1:0,32);f.g.position.y=f.y0-p*2.6;f.m.emissive.copy(f.col);f.m.emissiveIntensity=p*1.15;f.d.material.map=p>0.5?f.tPress:f.tOn}
+  {const D=M.dpad,up=E(pre+"du",P(12)?1:0,30),dn=E(pre+"dd",P(13)?1:0,30),lf=E(pre+"dl",P(14)?1:0,30),rt=E(pre+"dr",P(15)?1:0,30);
+    const tilt=M.kind==="xbox"?0.17:0.08;D.grp.rotation.set(tilt*(dn-up),0,tilt*(lf-rt));
+    const DP={12:up,13:dn,14:lf,15:rt};
+    for(const bt of D.btns){if(bt.i<0){const any=Math.max(up,dn,lf,rt);bt.b.position.y=bt.y0-any*0.8;bt.m.emissiveIntensity=0;for(const k in bt.arms)bt.arms[k].opacity=DP[k]*0.92}
+      else{const p=DP[bt.i];bt.b.position.y=bt.y0-p*1.5;bt.m.emissive.copy(ACC);bt.m.emissiveIntensity=p*1.1}}}
+  for(const bm of M.bump){const p=E(pre+"b"+bm.i,P(bm.i)?1:0,32);bm.g.position.y=bm.y0-p*2;bm.m.emissive.copy(ACC);bm.m.emissiveIntensity=p*1.0}
+  for(const t of M.trig){const p=E(pre+"t"+t.i,v(t.i),18);t.piv.rotation.x=-p*0.52;t.m.emissive.copy(ACC);t.m.emissiveIntensity=p*0.42}
+  for(const s of M.small){const p=E(pre+"s"+s.i,P(s.i)?1:0,32);s.o.position.y=s.y0-p*1.4;s.m.emissive.copy(ACC);s.m.emissiveIntensity=p*1.2}
+  {const h=M.home,p=E(pre+"h",P(16)?1:0,30);h.g.position.y=h.y0-p*1.4;h.m.emissive.copy(ACC);h.m.emissiveIntensity=p*1.1;h.d.material.color.setScalar(h.xbox?(pad.gp?1:0.75)+p*0.4:1)}
+  if(M.touch){const p=E(pre+"tp",P(17)?1:0,30);M.touch.t.position.y=M.touch.y0-p*1.6;M.touch.m.emissive.copy(ACC);M.touch.m.emissiveIntensity=p*0.3}
+  // whole-pad sway / idle spin
+  const lx=clamp(a[0]||0),ly=clamp(a[1]||0),rx=clamp(a[2]||0),ry=clamp(a[3]||0),k=OPT.sway?1:0;
+  const rz=E("swz",k*(-lx*0.07-rx*0.035),6),rxx=E("swx",k*(ly*0.06+ry*0.03),6),ryy=E("swy",k*(-rx*0.09-lx*0.03),6);
+  let spinOn=OPT.spin&&performance.now()-lastInput>4000;
+  if(spinOn){spinA+=dt*0.35;moving=true}else if(Math.abs(spinA)>1e-3){spinA=Math.atan2(Math.sin(spinA),Math.cos(spinA));spinA+=(0-spinA)*(1-Math.exp(-4*dt));if(Math.abs(spinA)<1e-3)spinA=0;moving=true}
+  sway.rotation.set(rxx,ryy+spinA,rz);
+  return moving;
+}
+function frame(now){
+  const dt=Math.min(0.1,(now-last)/1000);last=now;
+  const gp=readPad(),k=padKind(),lay=k==="xbox"?"xbox":"ps";
+  const b=gp?pad.btn:[],a=gp?pad.axes:[0,0,0,0];
+  const sig=lay+(gp?"1":"0")+b.map(v=>Math.round((v||0)*100)).join(",")+"|"+a.slice(0,4).map(v=>Math.round(v*200)).join(",");
+  if(sig!==lastSig){if(lastSig&&gp)lastInput=now;lastSig=sig;needs=true}
+  if(active!==models[lay]){if(active)active.root.visible=false;active=models[lay];active.root.visible=true;OV3.model=lay;needs=true}
+  OV3.kind=k;
+  const hint=document.getElementById("hint");if(hint)hint.classList.toggle("on",OPT.hint&&!gp);
+  if(needs||OPT.spin){
+    const t0=performance.now();needs=apply(active,b,a,dt);renderer.render(scene,camera);OV3.renders++;OV3.ms=performance.now()-t0;
+  }
+  requestAnimationFrame(frame);
+}
+window.addEventListener("gamepadconnected",()=>{needs=true;lastInput=performance.now()});
+window.addEventListener("gamepaddisconnected",()=>{pad.idx=null;pad.gp=null;needs=true});
+// test/debug hooks (read-only): pixel probe of the last frame and current sway rotation
+OV3.probe=()=>{renderer.render(scene,camera);const gl=renderer.getContext(),w=gl.drawingBufferWidth,h=gl.drawingBufferHeight,px=new Uint8Array(4),c=new Uint8Array(4);gl.readPixels(1,1,1,1,gl.RGBA,gl.UNSIGNED_BYTE,px);gl.readPixels(w>>1,h>>1,1,1,gl.RGBA,gl.UNSIGNED_BYTE,c);return{corner:[...px],center:[...c],w,h,premultipliedAlpha:gl.getContextAttributes().premultipliedAlpha,alpha:gl.getContextAttributes().alpha}};
+OV3.sway=()=>[sway.rotation.x,sway.rotation.y,sway.rotation.z];
+OV3.dpadScreen=()=>{if(!active)return null;const c=new THREE.Vector3();active.dpad.grp.getWorldPosition(c);c.project(camera);const r=cv.getBoundingClientRect();return{x:r.left+(c.x+1)/2*r.width,y:r.top+(1-c.y)/2*r.height}};
+OV3.dpadGlow=()=>{if(!active)return null;const x=active.dpad.btns.find(b=>b.arms);return x?{body:x.m.emissiveIntensity,arms:Object.fromEntries(Object.entries(x.arms).map(([k,m])=>[k,+m.opacity.toFixed(2)]))}:active.dpad.btns.map(b=>+b.m.emissiveIntensity.toFixed(2))};
+OV3.trigScreen=i=>{const t=active&&active.trig.find(t=>t.i===i);if(!t)return null;t.mesh.geometry.computeBoundingSphere();const c=t.mesh.geometry.boundingSphere.center.clone();t.mesh.updateMatrixWorld(true);c.applyMatrix4(t.mesh.matrixWorld).project(camera);const r=cv.getBoundingClientRect();return{x:r.left+(c.x+1)/2*r.width,y:r.top+(1-c.y)/2*r.height,rot:t.piv.rotation.x}};
+OV3.ready=true;OV3.three=THREE.REVISION;
+requestAnimationFrame(t=>{last=t;frame(t)});
+</script>
+<!-- v26: personal-best / rank-up pops (opt-in: ?user=NAME across apps via the server, ?pb=1 same browser only) -->
+<style>
+#pbPop{position:fixed;left:50%;top:10px;z-index:60;transform:translate(-50%,-24px) scale(.86);opacity:0;pointer-events:none;
+  padding:9px 18px 10px;border-radius:14px;background:linear-gradient(135deg,rgba(18,23,35,.94),rgba(24,31,48,.9));border:2px solid var(--acc,#4fd1c5);
+  box-shadow:0 0 0 1px rgba(0,0,0,.4),0 0 26px color-mix(in srgb,var(--acc,#4fd1c5) 55%,transparent);text-align:center;color:#fff;white-space:nowrap;
+  font:900 22px/1.1 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;letter-spacing:.02em;text-shadow:0 2px 6px rgba(0,0,0,.6);
+  transition:opacity .25s ease,transform .45s cubic-bezier(.2,1.5,.4,1)}
+#pbPop.on{opacity:1;transform:translate(-50%,0) scale(1)}
+#pbPop .pt{display:block;color:var(--acc,#4fd1c5);font-size:13px;letter-spacing:.22em;font-weight:800}
+#pbPop .pt.rank{color:#ffd23d}
+#pbPop small{display:block;margin-top:3px;font:600 12px/1.3 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#c3cbdb;letter-spacing:.02em}
+#pbPop.on .pv{animation:pbPulse .9s ease-out 1}
+@keyframes pbPulse{0%{transform:scale(.7)}45%{transform:scale(1.18)}100%{transform:scale(1)}}
+#pbPop .pv{display:inline-block}
+body.help #pbPop{position:fixed}
+</style>
+<div id="pbPop" role="status" aria-live="polite"></div>
+<script>
+(function(){
+  const Q=new URLSearchParams(location.search),user=(Q.get("user")||"").trim(),same=Q.get("pb")==="1"||!!user,dur=Math.max(2,Math.min(15,+Q.get("pbtime")||5))*1000;
+  const el=document.getElementById("pbPop"),seen=new Set(),queue=[];let busy=false;
+  const S=window.OVPB={user:user||null,mode:null,shown:0,last:null,seen:0,show:ev=>push(ev)};
+  const esc=s=>String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+  const fmt=n=>Number(n||0).toLocaleString("en-US");
+  function html(ev){const what=esc(ev.drillName||"")+(ev.diffName&&ev.diff!=="b"?" · "+esc(ev.diffName):"");
+    if(ev.type==="rank")return`<span class="pt rank">RANK UP!</span><span class="pv">${esc(ev.rank||"")}</span><small>${ev.scope==="overall"?"Overall rank":what}${ev.prevRank?" · was "+esc(ev.prevRank):""}</small>`;
+    if(ev.type==="warmup")return`<span class="pt">WARM-UP DONE</span><span class="pv">🔥 ${fmt(ev.streak)}-day streak</span><small>Daily warm-up complete</small>`;
+    return`<span class="pt">NEW PB!</span><span class="pv">${fmt(ev.score)}</span><small>${what}${ev.prev!=null?" · +"+fmt(ev.score-ev.prev):""}</small>`}
+  function next(){if(busy||!queue.length)return;busy=true;const ev=queue.shift();el.innerHTML=html(ev);void el.offsetWidth;el.classList.add("on");S.shown++;S.last=ev;
+    setTimeout(()=>{el.classList.remove("on");setTimeout(()=>{busy=false;next()},450)},dur)}
+  function push(ev){if(!ev||!ev.type)return;const key=ev.cid||ev.id;if(key!=null){if(seen.has(key))return;seen.add(key)}
+    if(user&&ev.user&&String(ev.user).toLowerCase()!==user.toLowerCase())return;S.seen++;queue.push(ev);if(queue.length>4)queue.shift();next()}
+  if(!same)return;
+  // same browser (game and overlay open in one Chrome): BroadcastChannel, no account needed
+  try{const bc=new BroadcastChannel("cat-overlay");bc.onmessage=e=>push(e.data);S.mode="local"}catch(e){}
+  if(!/^[A-Za-z0-9_]{3,16}$/.test(user))return;
+  // across apps (OBS): server-sent events, falling back to polling if the stream is blocked or buffered by a proxy
+  const U=encodeURIComponent(user);let es=null,hello=false,pollT=null,since=0;
+  function poll(){fetch("/api/overlay/events?user="+U+(since?"&since="+since:""),{cache:"no-store"}).then(r=>r.json()).then(j=>{
+      for(const ev of j.events||[])push(ev);if(j.last)since=Math.max(since,j.last)}).catch(()=>{}).finally(()=>{pollT=setTimeout(poll,4000)})}
+  function startPoll(){if(pollT)return;if(es){try{es.close()}catch(e){}es=null}S.mode="poll";poll()}
+  if(typeof EventSource==="function"){
+    try{es=new EventSource("/api/overlay/stream?user="+U);S.mode="sse-connecting";
+      es.addEventListener("hello",()=>{hello=true;S.mode="sse"});
+      es.onmessage=e=>{try{push(JSON.parse(e.data))}catch(er){}};
+      es.onerror=()=>{if(!hello)startPoll()};
+      setTimeout(()=>{if(!hello)startPoll()},8000)}catch(e){startPoll()}
+  }else startPoll();
+})();
+</script>
+</body>
+</html>

@@ -237,6 +237,9 @@ impl ObsNextApp {
             out_h: w.size.1,
             fps_num: w.fps,
             fps_den: 1,
+            downscale: crate::core::video::downscale(),
+            color_space: crate::core::video::color_space(),
+            color_range: crate::core::video::color_range(),
         };
         if let Err(e) = self.apply_video(video) {
             self.notify(format!("Couldn't apply the video settings: {e}"));

@@ -175,9 +175,33 @@ pub struct ProfileSettings {
     pub output_resolution: Option<(u32, u32)>,
     /// Frame rate as (numerator, denominator).
     pub fps: Option<(u32, u32)>,
+    /// Settings → Video → Downscale Filter (`ScaleType`).
+    pub downscale: Option<super::video::ScaleFilter>,
+    /// Advanced → Video: colour space and range.
+    pub color_space: Option<super::video::ColorSpace>,
+    pub color_range: Option<super::video::ColorRange>,
     /// Frontend hotkeys (`[Hotkeys]`): OBS action id (`OBSBasic.StartStreaming`…)
     /// → its bindings (`[{"key": "OBS_KEY_F9", "shift": true}, …]`).
     pub hotkeys: Vec<(String, Vec<serde_json::Value>)>,
+    /// Recording file format (OBS's `RecFormat2`, mapped to ours).
+    pub rec_format: Option<super::output::RecFormat>,
+    /// Automatic file splitting: (every N minutes, at N MB); 0 = not that way.
+    pub split: Option<(u32, u32)>,
+    /// "Automatically remux to MP4".
+    pub auto_remux: Option<bool>,
+    /// Replay buffer on, keeping this many seconds.
+    pub replay_seconds: Option<u32>,
+    /// Stream reconnect: on/off, wait before retrying (s), tries. Only the
+    /// keys the profile actually has.
+    pub reconnect: Option<bool>,
+    pub retry_delay_s: Option<u32>,
+    pub max_retries: Option<u32>,
+    /// Stream delay, seconds (Some(0): the profile has it off).
+    pub stream_delay: Option<u32>,
+    /// Audio sample rate (Hz) when the profile sets one we support.
+    pub sample_rate: Option<u32>,
+    /// Recording split "Manual" (split with the hotkey / button only).
+    pub manual_split: bool,
     /// Profile settings OBS Next can't use yet, for the import report.
     pub not_imported: Vec<String>,
 }
@@ -196,9 +220,51 @@ impl ProfileSettings {
                 out_h,
                 fps_num,
                 fps_den,
+                downscale: self.downscale.unwrap_or(super::video::ScaleFilter::Bicubic),
+                color_space: self.color_space.unwrap_or_default(),
+                color_range: self.color_range.unwrap_or_default(),
             }
             .sanitized(),
         )
+    }
+}
+
+/// A `true`/`false` ini value (OBS writes them lowercase).
+fn ini_bool(
+    ini: &HashMap<String, HashMap<String, String>>,
+    section: &str,
+    key: &str,
+) -> Option<bool> {
+    match ini_get(ini, section, key)?.trim() {
+        v if v.eq_ignore_ascii_case("true") || v == "1" => Some(true),
+        v if v.eq_ignore_ascii_case("false") || v == "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// OBS's recording format (`RecFormat2`) → ours, with a report note when
+/// it doesn't come over exactly.
+fn map_rec_format(f: &str) -> (super::output::RecFormat, Option<String>) {
+    use super::output::RecFormat;
+    match f.trim().to_ascii_lowercase().as_str() {
+        "mkv" => (RecFormat::Mkv, None),
+        "mp4" => (RecFormat::Mp4, None),
+        "mov" => (RecFormat::Mov, None),
+        // Hybrid MP4 is OBS's crash-safe MP4; fragmented MP4 is ours.
+        "fragmented_mp4" | "hybrid_mp4" => (RecFormat::FragmentedMp4, None),
+        "fragmented_mov" | "hybrid_mov" => (
+            RecFormat::Mov,
+            Some(format!(
+                "Recording format \"{f}\": recording plain MOV (lost on a crash); \
+                 pick Fragmented MP4 in Settings → Output to keep it crash-safe"
+            )),
+        ),
+        other => (
+            RecFormat::Mkv,
+            Some(format!(
+                "Recording format \"{other}\": recording MKV instead (OBS Next records MKV, MP4, fragmented MP4 or MOV)"
+            )),
+        ),
     }
 }
 
@@ -296,6 +362,28 @@ pub fn read_profile(entry: &ProfileEntry) -> ProfileSettings {
     let oy = ini_get(&ini, "Video", "OutputCY").and_then(|v| v.parse().ok());
     p.output_resolution = ox.zip(oy);
     p.fps = read_fps(&ini);
+    p.downscale = ini_get(&ini, "Video", "ScaleType").and_then(super::video::ScaleFilter::from_obs);
+    // Advanced → Video. OBS Next encodes 8-bit 4:2:0 (NV12): other formats
+    // and HDR (Rec. 2100) are reported.
+    if let Some(cs) = ini_get(&ini, "Video", "ColorSpace") {
+        p.color_space = super::video::ColorSpace::from_obs(cs);
+        if p.color_space.is_none() {
+            p.not_imported.push(format!(
+                "Color space {} (HDR needs 10-bit video, which OBS Next doesn't do yet)",
+                cs.trim()
+            ));
+        }
+    }
+    p.color_range =
+        ini_get(&ini, "Video", "ColorRange").and_then(super::video::ColorRange::from_obs);
+    if let Some(f) = ini_get(&ini, "Video", "ColorFormat") {
+        let f = f.trim();
+        if !matches!(f, "NV12" | "I420") {
+            p.not_imported.push(format!(
+                "Color format {f} (OBS Next encodes NV12, 8-bit 4:2:0)"
+            ));
+        }
+    }
 
     if let Some(section) = ini.get("Hotkeys") {
         let mut keys: Vec<&String> = section.keys().collect();
@@ -315,28 +403,67 @@ pub fn read_profile(entry: &ProfileEntry) -> ProfileSettings {
         }
     }
 
-    // Settings OBS Next doesn't have yet (reported, not silently dropped).
-    let rec_format = if advanced {
-        ini_get(&ini, "AdvOut", "RecFormat2").or_else(|| ini_get(&ini, "AdvOut", "RecFormat"))
-    } else {
-        ini_get(&ini, "SimpleOutput", "RecFormat2")
-            .or_else(|| ini_get(&ini, "SimpleOutput", "RecFormat"))
-    };
-    if let Some(f) = rec_format.filter(|f| !f.eq_ignore_ascii_case("mkv")) {
-        p.not_imported.push(format!(
-            "Recording format \"{f}\" (OBS Next records MKV for now)"
-        ));
+    // Recording: format, file splitting (Advanced mode only), MP4 copies.
+    let out_section = if advanced { "AdvOut" } else { "SimpleOutput" };
+    let rec_format = ini_get(&ini, out_section, "RecFormat2")
+        .or_else(|| ini_get(&ini, out_section, "RecFormat"));
+    if let Some(f) = rec_format {
+        let (format, note) = map_rec_format(f);
+        p.rec_format = Some(format);
+        if let Some(note) = note {
+            p.not_imported.push(note);
+        }
     }
-    if let Some(rate) = ini_get(&ini, "Audio", "SampleRate").filter(|r| *r != "48000") {
-        p.not_imported.push(format!(
-            "Audio sample rate {rate} Hz (OBS Next runs at 48000 Hz)"
-        ));
+    if advanced && ini_bool(&ini, "AdvOut", "RecSplitFile") == Some(true) {
+        let num = |k: &str| ini_get(&ini, "AdvOut", k).and_then(|v| v.trim().parse::<u32>().ok());
+        let kind = ini_get(&ini, "AdvOut", "RecSplitFileType").unwrap_or("Time");
+        if kind.eq_ignore_ascii_case("Time") {
+            // Minutes (OBS multiplies by 60 for the output).
+            p.split = Some((num("RecSplitFileTime").unwrap_or(15).clamp(1, 24 * 60), 0));
+        } else if kind.eq_ignore_ascii_case("Size") {
+            p.split = Some((
+                0,
+                num("RecSplitFileSize").unwrap_or(2048).clamp(10, 1_000_000),
+            ));
+        } else {
+            p.manual_split = true;
+        }
     }
-    if ini_get(&ini, "Output", "DelayEnable") == Some("true") {
-        p.not_imported.push("Stream delay".into());
+    p.auto_remux = ini_bool(&ini, "Video", "AutoRemux");
+
+    // Replay buffer (seconds; OBS's default is 20).
+    if ini_bool(&ini, out_section, "RecRB") == Some(true) {
+        let secs = ini_get(&ini, out_section, "RecRBTime")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(20);
+        p.replay_seconds = Some(secs);
     }
-    if ini_get(&ini, "Output", "Reconnect") == Some("false") {
-        p.not_imported.push("\"Don't reconnect\" setting".into());
+
+    // Stream reconnecting.
+    p.reconnect = ini_bool(&ini, "Output", "Reconnect");
+    p.retry_delay_s = ini_get(&ini, "Output", "RetryDelay").and_then(|v| v.trim().parse().ok());
+    p.max_retries = ini_get(&ini, "Output", "MaxRetries").and_then(|v| v.trim().parse().ok());
+
+    // Audio sample rate: 44.1 or 48 kHz (what OBS offers).
+    if let Some(rate) = ini_get(&ini, "Audio", "SampleRate") {
+        match rate.trim().parse::<u32>() {
+            Ok(r @ (44_100 | 48_000)) => p.sample_rate = Some(r),
+            _ => p.not_imported.push(format!(
+                "Audio sample rate {} Hz (OBS Next offers 44.1 and 48 kHz)",
+                rate.trim()
+            )),
+        }
+    }
+    // Stream delay (OBS's default is 20 s when turned on).
+    match ini_bool(&ini, "Output", "DelayEnable") {
+        Some(true) => {
+            let secs = ini_get(&ini, "Output", "DelaySec")
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(20);
+            p.stream_delay = Some(secs.clamp(1, super::stream_delay::MAX_SECONDS));
+        }
+        Some(false) => p.stream_delay = Some(0),
+        None => {}
     }
     p
 }

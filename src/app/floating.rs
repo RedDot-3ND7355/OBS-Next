@@ -67,6 +67,20 @@ fn workspace_path() -> PathBuf {
 
 /// Turn egui_dock's in-window floating surfaces into (tabs, desktop rect),
 /// removing them from `dock`. Waits until the user lets go of the window.
+/// Remove every copy of `tab` from `dock`, leaving the rest of the layout.
+fn remove_all(dock: &mut DockState<Panel>, tab: &Panel) {
+    while let Some(loc) = dock.find_tab(tab) {
+        if dock.remove_tab(loc).is_none() {
+            break;
+        }
+    }
+}
+
+/// The layout still holds at least one panel.
+pub(super) fn has_tabs(dock: &DockState<Panel>) -> bool {
+    dock.iter_all_tabs().next().is_some()
+}
+
 fn take_torn_off(
     dock: &mut DockState<Panel>,
     origin: Pos2,
@@ -344,8 +358,10 @@ impl ObsNextApp {
             return None; // dropped inside: egui_dock handled it
         }
         let tab = dock.find_active_focused().map(|(_, t)| t.clone())?;
-        // Also removes a floating surface egui_dock may have made for it.
-        dock.retain_tabs(|t| *t != tab);
+        // Just this tab (its leaf and an emptied floating surface go too).
+        // Not `retain_tabs`: it treats every split node as an empty leaf
+        // and removes it, which emptied the whole main window.
+        remove_all(dock, &tab);
         Some((tab, at))
     }
 
@@ -499,11 +515,28 @@ impl ObsNextApp {
 
     fn dock_back(&mut self, f: FloatingPanel) {
         let tabs: Vec<Panel> = f.dock.iter_all_tabs().map(|(_, t)| t.clone()).collect();
-        if let Some(main) = self.dock_state.as_mut() {
-            for t in tabs {
-                if main.find_tab(&t).is_none() {
-                    main.push_to_focused_leaf(t);
-                }
+        let Some(main) = self.dock_state.as_mut() else {
+            return;
+        };
+        let tabs: Vec<Panel> = tabs
+            .into_iter()
+            .filter(|t| main.find_tab(t).is_none())
+            .collect();
+        if tabs.is_empty() {
+            return;
+        }
+        // Every panel was out (or the layout was emptied): start the main
+        // window's layout again from these.
+        if !has_tabs(main) {
+            *main = DockState::new(tabs);
+            return;
+        }
+        for t in tabs {
+            if main.find_active_focused().is_some() {
+                main.push_to_focused_leaf(t);
+            } else {
+                // No focused tab (e.g. after a layout change): the first leaf.
+                main.push_to_first_leaf(t);
             }
         }
     }
@@ -732,7 +765,22 @@ impl ObsNextApp {
             return;
         };
         self.next_float_id = ws.floating.iter().map(|f| f.id).max().unwrap_or(0);
-        self.dock_state = Some(ws.main);
+        // A layout saved with no panels in the main window (an older
+        // version could empty it): the default layout, minus what's open in
+        // floating windows.
+        let mut main = ws.main;
+        if !has_tabs(&main) {
+            main = Self::default_dock();
+            for f in &ws.floating {
+                for (_, t) in f.dock.iter_all_tabs() {
+                    remove_all(&mut main, t);
+                }
+            }
+            if !has_tabs(&main) {
+                main = Self::default_dock();
+            }
+        }
+        self.dock_state = Some(main);
         self.floating = ws.floating;
         self.workspace_saved = text;
     }

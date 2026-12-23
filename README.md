@@ -24,11 +24,20 @@ Multi-output is treated as a primary feature rather than an afterthought or exte
 
 ## Getting Started
 
+**Install:** download `OBS-Next-Setup-<version>.exe` from
+[Releases](https://github.com/RedDot-3ND7355/OBS-Next/releases) and run it.
+OBS Next keeps itself up to date from there (Settings → General).
+
+**Build from source** (Rust stable, Windows 10/11):
+
 ```bash
-cargo run
+cargo run --release
 ```
 
-This launches the UI prototype built with egui + egui_dock. You can already dock, undock, and rearrange panels.
+OBS plugin sources and OBS encoders need OBS Studio installed (the
+plugin host loads its libobs); recording and streaming need FFmpeg next to
+the app or on `PATH` (the installer includes it). Releases are made by
+pushing a version tag: see [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Status
 

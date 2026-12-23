@@ -220,6 +220,10 @@ pub enum HostCmd {
     OutputSave {
         id: u64,
     },
+    /// Recording output: continue in a new file (manual split).
+    OutputSplit {
+        id: u64,
+    },
 }
 
 /// An output run by libobs in the plugin host.
@@ -245,6 +249,9 @@ pub struct OutputSpec {
     /// turns it off. None: libobs's defaults.
     #[serde(default)]
     pub reconnect: Option<(u32, u32)>,
+    /// Streams: Settings → Stream → Stream delay, seconds (0: off).
+    #[serde(default)]
+    pub delay_sec: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

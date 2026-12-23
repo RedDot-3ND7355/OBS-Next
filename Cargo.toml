@@ -1,6 +1,6 @@
 [package]
 name = "obs-next"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 # Two binaries (app + plugin host): `cargo run` starts the app.
 default-run = "obs-next"
@@ -20,6 +20,8 @@ serde_json = "1.0"
 rfd = "0.15"
 # Plugin host: loads libobs (from the user's OBS install) at runtime.
 libloading = "0.8"
+# Input Overlay labels (same crate egui draws text with).
+ab_glyph = "0.2"
 # Screenshots (PNG).
 png = "0.18"
 # Chat emote images (Twitch PNG; Kick PNG / GIF / WebP, first frame).
@@ -30,6 +32,10 @@ native-tls = "0.2"
 # Kick sign-in (OAuth 2.1 + PKCE: random verifier, SHA-256 challenge).
 sha2 = "0.10"
 getrandom = "0.2"
+
+[build-dependencies]
+# The .exe's icon and version details in Explorer (Windows resources).
+winresource = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 windows-capture = "1.5"

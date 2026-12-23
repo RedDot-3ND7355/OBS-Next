@@ -1347,6 +1347,8 @@ impl ObsNextApp {
         );
         let blend_before = item.blend;
         let mut blend = blend_before;
+        let scale_before = item.scale_filter;
+        let mut scale_filter = scale_before;
         let before = t;
         let mut open = true;
         let mut reset = false;
@@ -1507,6 +1509,22 @@ impl ObsNextApp {
                                     }
                                 });
                             ui.end_row();
+
+                            label(ui, "Scale filtering");
+                            egui::ComboBox::from_id_salt(("scale_filter", id))
+                                .selected_text(scale_filter.label())
+                                .show_ui(ui, |ui| {
+                                    for f in crate::core::video::ScaleFilter::ALL {
+                                        ui.selectable_value(&mut scale_filter, f, f.label());
+                                    }
+                                })
+                                .response
+                                .on_hover_text(
+                                    "How it's resampled when scaled: Point keeps hard pixels \
+                                     (pixel art), Bicubic and Lanczos are sharper, Area is best \
+                                     when shrinking a lot",
+                                );
+                            ui.end_row();
                         });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -1530,6 +1548,11 @@ impl ObsNextApp {
         if blend != blend_before && !locked {
             if let Some(item) = self.compositor.scenes[scene].items.get_mut(j) {
                 item.blend = blend;
+            }
+        }
+        if scale_filter != scale_before && !locked {
+            if let Some(item) = self.compositor.scenes[scene].items.get_mut(j) {
+                item.scale_filter = scale_filter;
             }
         }
         if reset {

@@ -319,6 +319,11 @@ impl ObsNextApp {
                 } else {
                     (0, 1)
                 }),
+                delay_sec: if kind == SessionKind::Stream {
+                    self.stream_delay.effective()
+                } else {
+                    0
+                },
                 target,
             };
             plugin_runtime::start_output(id, spec);
@@ -348,6 +353,21 @@ impl ObsNextApp {
                 }
             }
         }
+    }
+
+    /// Recordings with OBS encoders: continue in new files. How many.
+    pub(super) fn split_obs_recordings(&mut self) -> usize {
+        let ids: Vec<u64> = self.obs_pipeline.as_ref().map_or(Vec::new(), |p| {
+            p.running
+                .iter()
+                .filter(|(_, _, k)| *k == SessionKind::Record)
+                .map(|(id, _, _)| *id)
+                .collect()
+        });
+        for id in &ids {
+            plugin_runtime::split_output(*id);
+        }
+        ids.len()
     }
 
     /// Replay buffers with OBS encoders: save what they hold.

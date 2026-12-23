@@ -1,0 +1,50 @@
+<!-- v26: personal-best / rank-up pops (opt-in: ?user=NAME across apps via the server, ?pb=1 same browser only) -->
+<style>
+#pbPop{position:fixed;left:50%;top:10px;z-index:60;transform:translate(-50%,-24px) scale(.86);opacity:0;pointer-events:none;
+  padding:9px 18px 10px;border-radius:14px;background:linear-gradient(135deg,rgba(18,23,35,.94),rgba(24,31,48,.9));border:2px solid var(--acc,#4fd1c5);
+  box-shadow:0 0 0 1px rgba(0,0,0,.4),0 0 26px color-mix(in srgb,var(--acc,#4fd1c5) 55%,transparent);text-align:center;color:#fff;white-space:nowrap;
+  font:900 22px/1.1 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;letter-spacing:.02em;text-shadow:0 2px 6px rgba(0,0,0,.6);
+  transition:opacity .25s ease,transform .45s cubic-bezier(.2,1.5,.4,1)}
+#pbPop.on{opacity:1;transform:translate(-50%,0) scale(1)}
+#pbPop .pt{display:block;color:var(--acc,#4fd1c5);font-size:13px;letter-spacing:.22em;font-weight:800}
+#pbPop .pt.rank{color:#ffd23d}
+#pbPop small{display:block;margin-top:3px;font:600 12px/1.3 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#c3cbdb;letter-spacing:.02em}
+#pbPop.on .pv{animation:pbPulse .9s ease-out 1}
+@keyframes pbPulse{0%{transform:scale(.7)}45%{transform:scale(1.18)}100%{transform:scale(1)}}
+#pbPop .pv{display:inline-block}
+body.help #pbPop{position:fixed}
+</style>
+<div id="pbPop" role="status" aria-live="polite"></div>
+<script>
+(function(){
+  const Q=new URLSearchParams(location.search),user=(Q.get("user")||"").trim(),same=Q.get("pb")==="1"||!!user,dur=Math.max(2,Math.min(15,+Q.get("pbtime")||5))*1000;
+  const el=document.getElementById("pbPop"),seen=new Set(),queue=[];let busy=false;
+  const S=window.OVPB={user:user||null,mode:null,shown:0,last:null,seen:0,show:ev=>push(ev)};
+  const esc=s=>String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+  const fmt=n=>Number(n||0).toLocaleString("en-US");
+  function html(ev){const what=esc(ev.drillName||"")+(ev.diffName&&ev.diff!=="b"?" · "+esc(ev.diffName):"");
+    if(ev.type==="rank")return`<span class="pt rank">RANK UP!</span><span class="pv">${esc(ev.rank||"")}</span><small>${ev.scope==="overall"?"Overall rank":what}${ev.prevRank?" · was "+esc(ev.prevRank):""}</small>`;
+    if(ev.type==="warmup")return`<span class="pt">WARM-UP DONE</span><span class="pv">🔥 ${fmt(ev.streak)}-day streak</span><small>Daily warm-up complete</small>`;
+    return`<span class="pt">NEW PB!</span><span class="pv">${fmt(ev.score)}</span><small>${what}${ev.prev!=null?" · +"+fmt(ev.score-ev.prev):""}</small>`}
+  function next(){if(busy||!queue.length)return;busy=true;const ev=queue.shift();el.innerHTML=html(ev);void el.offsetWidth;el.classList.add("on");S.shown++;S.last=ev;
+    setTimeout(()=>{el.classList.remove("on");setTimeout(()=>{busy=false;next()},450)},dur)}
+  function push(ev){if(!ev||!ev.type)return;const key=ev.cid||ev.id;if(key!=null){if(seen.has(key))return;seen.add(key)}
+    if(user&&ev.user&&String(ev.user).toLowerCase()!==user.toLowerCase())return;S.seen++;queue.push(ev);if(queue.length>4)queue.shift();next()}
+  if(!same)return;
+  // same browser (game and overlay open in one Chrome): BroadcastChannel, no account needed
+  try{const bc=new BroadcastChannel("cat-overlay");bc.onmessage=e=>push(e.data);S.mode="local"}catch(e){}
+  if(!/^[A-Za-z0-9_]{3,16}$/.test(user))return;
+  // across apps (OBS): server-sent events, falling back to polling if the stream is blocked or buffered by a proxy
+  const U=encodeURIComponent(user);let es=null,hello=false,pollT=null,since=0;
+  function poll(){fetch("/api/overlay/events?user="+U+(since?"&since="+since:""),{cache:"no-store"}).then(r=>r.json()).then(j=>{
+      for(const ev of j.events||[])push(ev);if(j.last)since=Math.max(since,j.last)}).catch(()=>{}).finally(()=>{pollT=setTimeout(poll,4000)})}
+  function startPoll(){if(pollT)return;if(es){try{es.close()}catch(e){}es=null}S.mode="poll";poll()}
+  if(typeof EventSource==="function"){
+    try{es=new EventSource("/api/overlay/stream?user="+U);S.mode="sse-connecting";
+      es.addEventListener("hello",()=>{hello=true;S.mode="sse"});
+      es.onmessage=e=>{try{push(JSON.parse(e.data))}catch(er){}};
+      es.onerror=()=>{if(!hello)startPoll()};
+      setTimeout(()=>{if(!hello)startPoll()},8000)}catch(e){startPoll()}
+  }else startPoll();
+})();
+</script>

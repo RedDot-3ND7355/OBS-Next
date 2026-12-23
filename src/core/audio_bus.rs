@@ -18,7 +18,28 @@ use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+/// The mixer's rate (everything is mixed at 48 kHz).
 pub const SAMPLE_RATE: u32 = 48_000;
+
+/// Sample rates streams and recordings can use (Settings → Audio).
+pub const OUTPUT_RATES: [u32; 2] = [48_000, 44_100];
+
+static OUTPUT_RATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(SAMPLE_RATE);
+
+/// The rate streams and recordings are encoded at (the mix is converted
+/// when it differs from `SAMPLE_RATE`).
+pub fn output_rate() -> u32 {
+    OUTPUT_RATE.load(Ordering::Relaxed)
+}
+
+pub fn set_output_rate(rate: u32) {
+    let rate = if OUTPUT_RATES.contains(&rate) {
+        rate
+    } else {
+        SAMPLE_RATE
+    };
+    OUTPUT_RATE.store(rate, Ordering::Relaxed);
+}
 /// 10 ms.
 const BLOCK_FRAMES: usize = 480;
 

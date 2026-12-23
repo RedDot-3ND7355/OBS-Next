@@ -14,6 +14,8 @@ pub(crate) enum HotkeyAction {
     StopRecord,
     PauseRecord,
     UnpauseRecord,
+    /// Continue the recording in a new file.
+    SplitRecord,
     StartReplay,
     StopReplay,
     SaveReplay,
@@ -47,6 +49,7 @@ impl HotkeyAction {
             HotkeyAction::StopRecord => "Stop recording".into(),
             HotkeyAction::PauseRecord => "Pause recording".into(),
             HotkeyAction::UnpauseRecord => "Resume recording".into(),
+            HotkeyAction::SplitRecord => "Split recording file".into(),
             HotkeyAction::StartReplay => "Start replay buffer".into(),
             HotkeyAction::StopReplay => "Stop replay buffer".into(),
             HotkeyAction::SaveReplay => "Save replay".into(),
@@ -132,6 +135,7 @@ impl ObsNextApp {
                 self.toggle_record_pause()
             }
             HotkeyAction::UnpauseRecord if self.is_record_paused() => self.toggle_record_pause(),
+            HotkeyAction::SplitRecord if busy_record => self.split_recording(),
             HotkeyAction::StartReplay if self.replay_started.is_none() => {
                 self.toggle_replay_buffer()
             }
@@ -325,6 +329,7 @@ impl ObsNextApp {
                     HotkeyAction::StopRecord,
                     HotkeyAction::PauseRecord,
                     HotkeyAction::UnpauseRecord,
+                    HotkeyAction::SplitRecord,
                     HotkeyAction::StartReplay,
                     HotkeyAction::StopReplay,
                     HotkeyAction::SaveReplay,

@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Keyboard &amp; mouse overlay – Controller Aim Trainer</title>
+<meta name="description" content="Transparent OBS Browser Source overlay of your keyboard and mouse in the Controller Aim Trainer. WASD and your bound keys, mouse buttons, scroll wheel and a live mouse-movement trail light up as you play.">
+<meta name="robots" content="noindex,follow">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="canonical" href="https://aim.bnsbuddy.com/overlaykbm">
+<style>
+:root{--acc:#4fd1c5;--text:#e6ebf5;--mute:#8b96ad;--bg-help:#0b0e14;--panel:#141925;--line:#283146}
+*{box-sizing:border-box}
+html,body{margin:0;width:100%;height:100%;background:transparent;color:var(--text);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;overflow:hidden}
+body.solid{background:var(--page-bg,#0b0e14)}
+body.help{background:var(--bg-help);overflow:auto}
+#stage{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:16px}
+#ovCv{display:block;pointer-events:none}
+#hint{margin:0;font-size:13px;letter-spacing:.04em;color:rgba(230,235,245,.72);text-shadow:0 1px 2px rgba(0,0,0,.55);opacity:0;transition:opacity .25s;user-select:none;pointer-events:none;text-align:center}
+#hint.on{opacity:1}
+#help{display:none;max-width:760px;margin:0 auto;padding:32px 22px 64px}
+body.help #help{display:block}
+body.help #stage{min-height:0;padding:28px 16px 8px}
+h1{font-size:28px;letter-spacing:-.4px;margin:0 0 6px}
+h1 span{color:var(--acc)}
+h2{font-size:13px;letter-spacing:1.4px;text-transform:uppercase;color:var(--mute);margin:28px 0 10px}
+p,li{color:#c3cbdb}
+.sub{color:var(--mute);margin:0 0 18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin:0 0 14px}
+.card p:last-child,.card ol:last-child{margin-bottom:0}
+ol,ul{margin:8px 0 0;padding-left:22px}
+li{margin:6px 0}
+code,.url{font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#1b2232;border:1px solid var(--line);border-radius:6px;padding:1px 6px;color:#e6ebf5}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:8px 10px;border-top:1px solid var(--line);vertical-align:top}
+th{color:var(--mute);font-weight:600;font-size:12px;letter-spacing:.04em;text-transform:uppercase}
+td:first-child{white-space:nowrap}
+a{color:var(--acc)}
+.rec{display:inline-block;color:var(--acc);font-weight:700}
+#hint{max-width:420px}#hint[hidden]{display:none!important}body.debug #hint{display:block!important;opacity:1}
+</style>
+</head>
+<body>
+<main id="stage">
+  <canvas id="ovCv" width="400" height="184" aria-label="Live keyboard and mouse overlay"></canvas>
+  <p id="hint" hidden></p>
+</main>
+<article id="help">
+  <h1>Keyboard &amp; mouse <span>overlay</span> for OBS</h1>
+  <p class="sub">Your WASD and bound keys, mouse buttons, scroll wheel and a live mouse-movement trail, as their own transparent page. Same look as the <a href="/overlay?help=1">2D controller overlay</a>. Want it in 3D? Try the <a href="/overlaykbm3d?help=1">3D keyboard &amp; mouse overlay</a>.</p>
+
+  <div class="card">
+    <h2 style="margin-top:0">How it works</h2>
+    <p>A web page can’t see your keyboard or mouse while it isn’t the window you are using, and OBS Browser Sources never are. So the inputs have to be sent to the overlay. There are two ways:</p>
+    <ul>
+      <li><b>Companion app (works everywhere, including while you play another game):</b> download <b>AimTrainerKbmOverlay.exe</b> from the trainer (Settings → Mouse &amp; Keyboard → OBS overlays), run it, and point OBS at <code>http://127.0.0.1:17833/overlaykbm</code> (or <code>/overlaykbm3d</code>). It reads the keyboard and mouse for the whole PC and sends them only to the overlay on your own computer. Nothing is stored or uploaded.</li>
+      <li><b>The trainer tab:</b> while the trainer is open and focused, it sends your keys, mouse buttons and mouse movement to the overlay. Same browser: open the overlay, nothing to add. OBS or another app: add <code>?user=YourName</code> and stay signed in to the trainer. When the trainer isn’t focused it can’t see your input, so use the companion for gameplay in other apps.</li>
+    </ul>
+    <p>The overlay tries the companion first and falls back to the trainer. <code>?source=trainer</code> uses only the trainer, <code>?source=local</code> keeps looking for the companion.</p>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">Add it in OBS</h2>
+    <ol>
+      <li>In OBS, add a <b>Browser Source</b> (Sources → + → Browser).</li>
+      <li>Set the URL to:<br><code class="url" id="helpUrl">https://aim.bnsbuddy.com/overlaykbm?user=YourName</code></li>
+      <li>Set the size to <span class="rec" id="helpSize">460 × 300</span> (width × height). That fits the default scale with a little padding.</li>
+      <li>Leave <b>Shutdown source when not visible</b> unchecked, so it stays connected when you switch scenes.</li>
+      <li>Keep the trainer open and signed in, start a drill with keyboard &amp; mouse, and the overlay lights up.</li>
+      <li>After an update, right-click the source → <b>Refresh cache of current page</b>.</li>
+    </ol>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">URL options</h2>
+    <p>Add these after <code>?</code>, joined with <code>&amp;</code>. Example:<br>
+    <code id="helpEx">https://aim.bnsbuddy.com/overlaykbm?user=YourName&amp;scale=3&amp;layout=compact</code></p>
+    <table>
+      <thead><tr><th>Option</th><th>Default</th><th>What it does</th></tr></thead>
+      <tbody>
+        <tr><td><code>user</code></td><td>off</td><td>Your trainer username, e.g. <code>user=YourName</code>. Needed for OBS and other apps. Also pops the <b>NEW PB!</b> / <b>RANK UP!</b> banners (see below).</td></tr>
+        <tr><td><code>scale</code></td><td>3</td><td>Size, same units as the controller overlay (0.5–3). Scale 3 is the full drawing (400 × 184 CSS pixels with the full keyboard).</td></tr>
+        <tr><td><code>opacity</code></td><td>1</td><td>Overall fade from 0.3 to 1.</td></tr>
+        <tr><td><code>show</code></td><td>both</td><td><code>both</code>, <code>keys</code> (keyboard only) or <code>mouse</code> (mouse and movement trail only).</td></tr>
+        <tr><td><code>layout</code></td><td>full</td><td><code>full</code> (Esc, number row, Tab, Caps, Shift, Ctrl, Alt, Space) or <code>compact</code> (Q W E R / A S D F / Shift Z X C / Ctrl Alt Space).</td></tr>
+        <tr><td><code>labels</code></td><td>keys</td><td><code>keys</code> shows the letters, <code>actions</code> shows what each bound key does (FWD, JUMP, RUN, RELOAD…) and FIRE / ADS on the mouse, <code>none</code> hides labels.</td></tr>
+        <tr><td><code>trail</code></td><td>1</td><td><code>trail=0</code> hides the mouse-movement pad.</td></tr>
+        <tr><td><code>accent</code></td><td>4fd1c5</td><td>Highlight colour for pressed keys and buttons (hex, with or without <code>#</code>). <code>theme</code> is accepted as an alias.</td></tr>
+        <tr><td><code>hint</code></td><td>1</td><td>Kept for compatibility; the overlay shows no status text. <code>debug=1</code> shows a small status line.</td></tr>
+        <tr><td><code>bg</code></td><td>transparent</td><td>Solid page background for Window Capture / chroma key, e.g. <code>bg=00ff00</code> (green) or <code>bg=0b0e14</code> (the trainer’s dark).</td></tr>
+        <tr><td><code>local</code></td><td>1</td><td><code>local=0</code> ignores the same-browser link and only listens to the server (with <code>user</code>).</td></tr>
+        <tr><td><code>direct</code></td><td>0</td><td><code>direct=1</code> shows this page’s own keyboard and mouse (click the page first). For testing the look, or OBS “Interact”.</td></tr>
+        <tr><td><code>pb</code></td><td>0</td><td><code>pb=1</code> shows PB pops without a username, only when open in the same browser as the trainer.</td></tr>
+        <tr><td><code>pbtime</code></td><td>5</td><td>How long each pop stays up, in seconds (2–15).</td></tr>
+        <tr><td><code>help</code></td><td>0</td><td><code>help=1</code> shows this setup page.</td></tr>
+      </tbody>
+    </table>
+    <p style="margin-top:12px">Keys are drawn from your trainer key bindings (Settings → Mouse &amp; Keyboard), so a rebound key lights up on the right cap. Keys that aren’t on the drawing show as a small label under the keyboard. The mouse pad shows direction and speed of the raw mouse movement; it never takes input from your devices.</p>
+  </div>
+
+  <div class="card">
+    <h2 style="margin-top:0">PB &amp; rank-up pops</h2>
+    <p>With <code>user=YourName</code> in the URL the overlay also celebrates on stream: a short banner when you beat a personal best, rank up, or finish your daily warm-up (keep <b>Stream PB alerts</b> on in Settings → Controller display).</p>
+  </div>
+  <div class="card">
+    <h2 style="margin-top:0">Window Capture instead of a Browser Source</h2>
+    <ol>
+      <li>Open <code id="helpChrome">https://aim.bnsbuddy.com/overlaykbm?bg=00ff00</code> in a regular Chrome (or Edge) window, in the same browser profile as the trainer. Resize it to about the recommended size.</li>
+      <li>In OBS, add a <b>Window Capture</b> of that window, then right-click the source → Filters → + → <b>Color Key</b> (key colour <code>#00FF00</code>).</li>
+      <li>Or skip the key and use a solid backdrop that matches your scene, e.g. <code>?bg=0b0e14</code>.</li>
+    </ol>
+    <p>This page is also at <code>/overlaykbm.html</code>. The 3D version is at <a href="/overlaykbm3d?help=1">/overlaykbm3d</a>, the controller overlays are <a href="/overlay?help=1">/overlay</a> and <a href="/overlay3d?help=1">/overlay3d</a>, and the trainer is at <a href="/">aim.bnsbuddy.com</a>.</p>
+  </div>
+</article>
+<script>
+/* Controller Aim Trainer — keyboard & mouse OBS overlay (2D). Same look and options as /overlay.
+   Query options: user, scale, opacity, show, layout, labels, trail, accent|theme, hint, bg, help, local, direct, pb, pbtime. */
+const Q=new URLSearchParams(location.search);
+const num=(k,d,lo,hi)=>{const v=parseFloat(Q.get(k));return Number.isFinite(v)?Math.min(hi,Math.max(lo,v)):d};
+const pick=(k,list,d)=>{const v=(Q.get(k)||"").toLowerCase();return list.includes(v)?v:d};
+function parseHex(s){if(!s)return"#4fd1c5";s=s.trim().replace(/^#/,"");if(/^([0-9a-f]{3})$/i.test(s))s=s.split("").map(c=>c+c).join("");return/^[0-9a-f]{6}$/i.test(s)?"#"+s.toLowerCase():"#4fd1c5"}
+function parseBg(s){if(!s||/^(transparent|none|0)$/i.test(s))return"transparent";s=s.trim();if(/^(rgb|hsl|#)/i.test(s))return s;if(/^([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(s))return"#"+s;return"transparent"}
+const OPT={
+  scale:num("scale",3,0.5,3),opacity:num("opacity",1,0.3,1),
+  accent:parseHex(Q.get("accent")||Q.get("theme")),hint:Q.get("hint")!=="0",help:Q.get("help")==="1",debug:Q.get("debug")==="1",bg:parseBg(Q.get("bg")),
+  show:pick("show",["both","keys","mouse"],"both"),layout:pick("layout",["full","compact"],"full"),labels:pick("labels",["keys","actions","none"],"keys"),
+  trail:Q.get("trail")!=="0"
+};
+/* ---- live keyboard & mouse source (shared by /overlaykbm and /overlaykbm3d) ----
+   A page can't read keys or mouse movement while it isn't focused (OBS Browser Sources never are), so the trainer
+   sends them: BroadcastChannel "cat-kbm" (same browser) and, with ?user=NAME, the server (OBS / any app).
+   The trainer sends cumulative mouse counts + the set of held keys while its tab is focused, about once per frame.
+   v33.1: an optional local companion (AimTrainerKbmOverlay.exe) sends global input over ws://127.0.0.1 and wins while connected.
+   Mouse deltas are accumulated here and consumed once per animation frame, so a 4 kHz mouse costs nothing extra. */
+const KB=(function(){
+  const Q=new URLSearchParams(location.search);
+  const user=(Q.get("user")||"").trim(),direct=Q.get("direct")==="1",local=Q.get("local")!=="0";
+  const wantLocal=(Q.get("source")||"auto").toLowerCase(),debug=Q.get("debug")==="1";
+  const S={local:{state:"off",port:null,tries:0,msgs:0,err:null,perm:null},keys:new Set(),b:0,binds:null,connected:false,play:false,mode:direct?"direct":null,sid:null,n:-1,last:0,msgs:0,dup:0,rejected:0,
+    dx:0,dy:0,dw:0,tdx:0,tdy:0,tdw:0,pmx:null,pmy:null,pwh:null,user:user||null,changed:true,src:{bc:0,sse:0,poll:0,direct:0}};
+  const now=()=>performance.now();
+  function apply(m,via){
+    if(!m||m.type!=="kbm"||typeof m.sid!=="string"||!Number.isFinite(m.n)){S.rejected++;return}
+    if(via!=="local"&&S.local.state==="on"){S.local.ignored=(S.local.ignored||0)+1;return}   // the companion is live: it wins over the trainer relay
+    if(user&&m.user&&String(m.user).toLowerCase()!==user.toLowerCase())return;
+    if(m.sid===S.sid){if(m.n<=S.n){S.dup++;return}}else{S.sid=m.sid;S.pmx=S.pmy=S.pwh=null}   // new trainer session: no jump from the old counters
+    S.n=m.n;S.last=now();S.msgs++;if(via)S.src[via]++;
+    const ks=Array.isArray(m.keys)?m.keys.filter(k=>typeof k==="string").slice(0,32):[];
+    if(ks.length!==S.keys.size||ks.some(k=>!S.keys.has(k))){S.keys=new Set(ks);S.changed=true}
+    if((m.b|0)!==S.b){S.b=m.b|0;S.changed=true}
+    if(!!m.play!==S.play){S.play=!!m.play;S.changed=true}
+    if(m.binds&&typeof m.binds==="object"){const j=JSON.stringify(m.binds);if(j!==S.bj){S.bj=j;S.binds=m.binds;S.changed=true}}
+    if(!S.connected){S.connected=true;S.changed=true}
+    if(S.pmx!=null){const dx=m.mx-S.pmx,dy=m.my-S.pmy,dw=m.wh-S.pwh;
+      if(Math.abs(dx)<1e5&&Math.abs(dy)<1e5){S.dx+=dx;S.dy+=dy;S.tdx+=Math.abs(dx);S.tdy+=Math.abs(dy)}
+      if(Math.abs(dw)<1e3){S.dw+=dw;S.tdw+=Math.abs(dw)}}
+    S.pmx=+m.mx||0;S.pmy=+m.my||0;S.pwh=+m.wh||0;
+  }
+  // accumulated movement since the last call (one call per animation frame)
+  function consume(){const o={dx:S.dx,dy:S.dy,dw:S.dw};S.dx=S.dy=S.dw=0;return o}
+  // stuck-key safety: the trainer re-sends at least once a second while it is open and listening
+  function tick(){const t=now();if(S.mode==="direct"){if(!S.connected){S.connected=true;S.changed=true}return}
+    if(S.connected&&t-S.last>6500){S.connected=false;S.play=false;S.keys=new Set();S.b=0;S.changed=true}}
+  let bc=null,hello=null;
+  if(local&&!direct){try{bc=new BroadcastChannel("cat-kbm");bc.onmessage=e=>{const m=e.data;if(m&&m.type==="kbm"){S.mode=S.mode||"local";apply(m,"bc")}};
+    const hi=()=>{try{bc.postMessage({type:"kbm-hello",t:Date.now()})}catch(e){}};hi();hello=setInterval(hi,2500);S.mode=S.mode||"local-wait"}catch(e){}}
+  if(user&&!direct&&/^[A-Za-z0-9_]{3,16}$/.test(user)){
+    // v33.1: SSE is the fast path; polling is a safety net. Polling runs in parallel until SSE has delivered a "kbm" event, whenever SSE
+    // errors, and whenever SSE goes quiet for 1.5 s (a proxy that buffers the stream, a dropped connection). Duplicate states are ignored.
+    const U=encodeURIComponent(user);let es=null,pollT=null,sseKbmAt=-1e9,sseOpen=false;
+    const polling=()=>pollT!=null;
+    const poll=()=>{const gap=sseOpen&&now()-sseKbmAt<1e9?1000:150;   // 150 ms while SSE is not delivering, 1 s as a light safety net otherwise
+      fetch("/api/overlay/kbm?user="+U,{cache:"no-store"}).then(r=>r.json()).then(j=>{if(j&&j.kbm){S.lastPoll=now();apply(j.kbm,"poll")}}).catch(()=>{}).finally(()=>{if(polling())pollT=setTimeout(poll,gap)})};
+    const startPoll=()=>{if(polling())return;pollT=setTimeout(poll,0);if(S.mode!=="sse")S.mode="poll"};
+    const stopPoll=()=>{if(polling()){clearTimeout(pollT);pollT=null}};
+    const connect=()=>{
+      if(typeof EventSource!=="function"){startPoll();return}
+      try{es=new EventSource("/api/overlay/stream?user="+U+"&kbm=1");if(!S.mode)S.mode="sse-connecting";
+        es.addEventListener("hello",()=>{sseOpen=true;if(S.mode!=="poll"||!polling())S.mode=S.mode==="poll"?"poll":"sse"});
+        es.addEventListener("kbm",e=>{sseKbmAt=now();sseOpen=true;S.mode="sse";try{apply(JSON.parse(e.data),"sse")}catch(er){S.rejected++}});
+        es.onerror=()=>{sseOpen=false;startPoll()};
+      }catch(e){startPoll()}
+    };
+    connect();startPoll();
+    // keep polling until SSE proves it delivers; afterwards poll only if SSE goes quiet
+    setInterval(()=>{if(sseOpen&&now()-sseKbmAt<1500){if(polling()&&S.mode==="sse")stopPoll()}else startPoll()},500);
+  }
+  if(direct){   // ?direct=1: read this page's own keyboard & mouse (click the page first; handy for testing and OBS "Interact")
+    const set=(c,on)=>{if(on?!S.keys.has(c):S.keys.has(c)){if(on)S.keys.add(c);else S.keys.delete(c);S.changed=true}};
+    addEventListener("keydown",e=>{set(e.code,true);S.src.direct++;if(!/^F\d/.test(e.code))e.preventDefault()});addEventListener("keyup",e=>set(e.code,false));
+    addEventListener("mousedown",e=>{S.b=e.buttons&31;S.changed=true;S.play=true});addEventListener("mouseup",e=>{S.b=e.buttons&31;S.changed=true});
+    addEventListener("contextmenu",e=>e.preventDefault());
+    addEventListener("mousemove",e=>{S.dx+=e.movementX||0;S.dy+=e.movementY||0;S.tdx+=Math.abs(e.movementX||0);S.tdy+=Math.abs(e.movementY||0)});
+    addEventListener("wheel",e=>{S.dw+=e.deltaMode?Math.sign(e.deltaY):e.deltaY/100},{passive:true});
+    addEventListener("blur",()=>{S.keys=new Set();S.b=0;S.changed=true});
+    S.play=true;
+  }
+  // ---- v33.1: optional local companion (AimTrainerKbmOverlay.exe) on this PC: global keyboard + mouse over a localhost WebSocket ----
+  // Tried when the page is served by the companion itself (http://127.0.0.1:PORT/...), or with ?source=local / auto (default). ?source=trainer disables it.
+  // served by the companion itself: loopback host on one of its ports (or ?companion=1 for a custom -port). A local test/dev server on
+  // another loopback port is not the companion, so it still tries 17833-17835.
+  const loop=/^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname),cport=+(Q.get("port")||0);
+  const servedLocal=loop&&(Q.get("companion")==="1"||[17833,17834,17835].includes(+location.port));
+  const ports=servedLocal?[cport||+location.port||80]:(cport?[cport]:[17833,17834,17835]);
+  let ws=null,pi=0,retryT=null,fails=0;
+  function localWanted(){return servedLocal||wantLocal==="local"||wantLocal==="auto"}
+  function schedule(ms){clearTimeout(retryT);retryT=setTimeout(connectLocal,ms)}
+  function connectLocal(){
+    if(!localWanted()||direct||typeof WebSocket!=="function"){S.local.state="off";return}
+    if(ws&&(ws.readyState===0||ws.readyState===1))return;
+    const port=ports[pi%ports.length];S.local.state="connecting";S.local.port=port;S.local.tries++;
+    let sock;try{sock=new WebSocket("ws://127.0.0.1:"+port+"/ws")}catch(e){S.local.state="error";S.local.err=String(e&&e.message||e);schedule(5000);return}
+    ws=sock;let opened=false;
+    const to=setTimeout(()=>{if(!opened){try{sock.close()}catch(e){}}},2500);
+    sock.onopen=()=>{opened=true;clearTimeout(to);fails=0;S.local.state="on";S.local.err=null;S.changed=true;try{sock.send(JSON.stringify({type:"hello",page:location.pathname}))}catch(e){}};
+    sock.onmessage=e=>{let m;try{m=JSON.parse(e.data)}catch(er){S.rejected++;return}if(m&&m.type==="kbm"){S.local.msgs++;S.mode="companion";apply(m,"local")}};
+    sock.onerror=()=>{};
+    sock.onclose=()=>{clearTimeout(to);if(ws!==sock)return;ws=null;const was=S.local.state==="on";
+      if(was){S.local.state="lost";S.keys=new Set();S.b=0;S.connected=false;S.changed=true;S.sid=null;schedule(1000);return}
+      fails++;pi++;S.local.state="waiting";
+      // nothing answered: back off (0.6 s ... 5 s). With ?source=local keep trying at 2 s.
+      schedule(wantLocal==="local"?2000:Math.min(5000,600*Math.pow(1.6,Math.min(fails,6))))};
+  }
+  if(localWanted()&&!direct){connectLocal();
+    // a page that was hidden (OBS scene switch) retries at once when shown again
+    document.addEventListener("visibilitychange",()=>{if(!document.hidden&&S.local.state!=="on"){fails=0;schedule(50)}})}
+  S.debug=debug;
+  return {S,apply,consume,tick,user,direct,debug,servedLocal,connectLocal,
+    // a short, stable name for what each bound key does (action labels)
+    ACT:{forward:"FWD",back:"BACK",left:"LEFT",right:"RIGHT",jump:"JUMP",sprint:"RUN",reload:"RELOAD",pause:"PAUSE",fire:"FIRE",ads:"ADS",wepPrev:"WEP-",wepNext:"WEP+"},
+    DEF:{fire:"MouseLeft",ads:"MouseRight",jump:"Space",sprint:"ShiftLeft",pause:"Escape",reload:"KeyR",forward:"KeyW",back:"KeyS",left:"KeyA",right:"KeyD",wepPrev:"Digit1",wepNext:"Digit2"},
+    label(code){if(!code)return"";const M={Space:"Space",ShiftLeft:"Shift",ShiftRight:"RShift",ControlLeft:"Ctrl",ControlRight:"RCtrl",AltLeft:"Alt",AltRight:"RAlt",MetaLeft:"Win",Tab:"Tab",CapsLock:"Caps",Escape:"Esc",Backquote:"`",
+      Enter:"Enter",Backspace:"Bksp",ArrowUp:"↑",ArrowDown:"↓",ArrowLeft:"←",ArrowRight:"→",MouseLeft:"LMB",MouseRight:"RMB",MouseMiddle:"MMB"};if(M[code])return M[code];
+      if(/^Key[A-Z]$/.test(code))return code.slice(3);if(/^Digit\d$/.test(code))return code.slice(5);if(/^Numpad\d$/.test(code))return"N"+code.slice(6);if(/^F\d{1,2}$/.test(code))return code;return code.replace(/^(Left|Right)/,"")},
+    // key code -> action name (inverse of the trainer's bindings; falls back to the defaults until the first message arrives)
+    actions(){const b=Object.assign({},this.DEF,S.binds||{}),m={};for(const a in b)if(b[a]&&this.ACT[a])(m[b[a]]=m[b[a]]||[]).push(a);return m}};
+})();
+
+// ===== drawing (same palette and line weights as the controller overlay: OFF #262b36, EDGE #3a4150, accent for pressed) =====
+const P=27,KH=24;   // key pitch / height in drawing units
+const ROWS={
+  full:[[0,[["Escape","Esc",1]]],
+        [0,[["Backquote","`",1],["Digit1","1",1],["Digit2","2",1],["Digit3","3",1],["Digit4","4",1],["Digit5","5",1]]],
+        [0,[["Tab","Tab",1.5],["KeyQ","Q",1],["KeyW","W",1],["KeyE","E",1],["KeyR","R",1],["KeyT","T",1]]],
+        [0,[["CapsLock","Caps",1.75],["KeyA","A",1],["KeyS","S",1],["KeyD","D",1],["KeyF","F",1],["KeyG","G",1]]],
+        [0,[["ShiftLeft","Shift",2.25],["KeyZ","Z",1],["KeyX","X",1],["KeyC","C",1],["KeyV","V",1],["KeyB","B",1]]],
+        [0,[["ControlLeft","Ctrl",1.25],["MetaLeft","Win",1.25],["AltLeft","Alt",1.25],["Space","Space",4]]]],
+  compact:[[0.5,[["KeyQ","Q",1],["KeyW","W",1],["KeyE","E",1],["KeyR","R",1]]],
+        [0.75,[["KeyA","A",1],["KeyS","S",1],["KeyD","D",1],["KeyF","F",1]]],
+        [0,[["ShiftLeft","Shift",1.25],["KeyZ","Z",1],["KeyX","X",1],["KeyC","C",1]]],
+        [0,[["ControlLeft","Ctrl",1.25],["AltLeft","Alt",1.25],["Space","Space",3.5]]]]};
+const KEYSET=new Set();for(const l in ROWS)for(const [,r] of ROWS[l])for(const [c] of r)KEYSET.add(c);
+const showK=OPT.show!=="mouse",showM=OPT.show!=="keys";
+const KBW=OPT.layout==="full"?7.75*P:5.2*P,KBH=(OPT.layout==="full"?6:4)*P;
+const MW=70,MHt=118,PADW=96;
+const GAP=14;
+const bodyH=Math.max(showK?KBH:0,showM?(MHt+6):0);
+const OVW=Math.round((showK?KBW+6:0)+(showM?(MW+14+(OPT.trail?GAP+PADW:0)+6):0)+(showK&&showM?GAP:0)),OVH=Math.round(bodyH+22),OV_BASE=1/3;
+const KX=4,KY=4,MX=(showK?KBW+6+GAP:0)+10,MY=6,PX=MX+MW+GAP+8,PY=6;
+const ACC=OPT.accent,OFF="#262b36",DIM="#1b1f28",EDGE="#3a4150";
+const M={spd:0,vx:0,vy:0,px:0,py:0,wf:0,tr:[],last:performance.now(),sig:"",draws:0,anim:false,ms:0,dirty:true,hold:0};
+function rr(c,x,y,w,h,r){c.beginPath();c.moveTo(x+r,y);c.arcTo(x+w,y,x+w,y+h,r);c.arcTo(x+w,y+h,x,y+h,r);c.arcTo(x,y+h,x,y,r);c.arcTo(x,y,x+w,y,r);c.closePath()}
+function rrc(c,x,y,w,h,tl,tr,br,bl){c.beginPath();c.moveTo(x+tl,y);c.lineTo(x+w-tr,y);c.arcTo(x+w,y,x+w,y+tr,tr);c.lineTo(x+w,y+h-br);c.arcTo(x+w,y+h,x+w-br,y+h,br);c.lineTo(x+bl,y+h);c.arcTo(x,y+h,x,y+h-bl,bl);c.lineTo(x,y+tl);c.arcTo(x,y,x+tl,y,tl);c.closePath()}
+function actionLabel(code,acts){const a=acts[code];if(!a)return null;const n=a.map(x=>KB.ACT[x]);return n[0]}
+function draw(c,K,SMALL,t){
+  const LW=w=>Math.max(w,1.1/K),acts=KB.actions(),bound=new Set(Object.keys(acts)),keys=KB.S.keys,b=KB.S.b;
+  if(showK){
+    const rows=ROWS[OPT.layout];
+    rows.forEach(([off,row],ri)=>{let x=KX+off*P;const y=KY+ri*P;
+      for(const [code,lab,wu] of row){const w=wu*P-3,on=keys.has(code),isB=bound.has(code);
+        rr(c,x,y,w,KH,5);c.fillStyle=on?ACC:(isB?OFF:DIM);c.fill();c.strokeStyle=on?ACC:(isB?EDGE:"#2a303c");c.lineWidth=LW(isB?1.2:1);c.stroke();
+        if(!SMALL&&OPT.labels!=="none"){let txt=lab;if(OPT.labels==="actions"){const al=actionLabel(code,acts);if(al)txt=al}
+          c.font=(txt.length>3?"bold 9px":"bold 11px")+" system-ui,sans-serif";c.textAlign="center";c.textBaseline="middle";
+          c.fillStyle=on?"#06110f":(isB?"#c3cbdb":"#6c778c");c.fillText(txt,x+w/2,y+KH/2+0.5)}
+        x+=wu*P}});
+    // keys held that aren't drawn (arrows, F-keys, right-hand modifiers…)
+    const extra=[...keys].filter(k=>!KEYSET.has(k));
+    if(extra.length&&!SMALL){c.font="bold 11px system-ui,sans-serif";c.textAlign="left";c.textBaseline="middle";const txt="+ "+extra.slice(0,5).map(k=>KB.label(k)).join(" · ");
+      const tw=c.measureText(txt).width+14;rr(c,KX,OVH-19,tw,15,7);c.fillStyle=ACC;c.fill();c.fillStyle="#06110f";c.fillText(txt,KX+7,OVH-11.5)}
+    else if(extra.length){rr(c,KX,OVH-14,24,8,4);c.fillStyle=ACC;c.fill()}
+  }
+  if(showM){
+    // mouse body (top view): left / right button, wheel, two side buttons
+    const x=MX,y=MY,w=MW,h=MHt,sp=3.5,lw=(w-sp)/2,bh=50;
+    rrc(c,x,y,w,h,32,32,28,28);c.fillStyle="#050608";c.fill();c.strokeStyle="#1f2430";c.lineWidth=LW(2);c.stroke();
+    const btn=(bx,by,bw,bh2,tl,tr,br,bl,on,lab,sub)=>{rrc(c,bx,by,bw,bh2,tl,tr,br,bl);c.fillStyle=on?ACC:OFF;c.fill();c.strokeStyle=on?ACC:EDGE;c.lineWidth=LW(1.2);c.stroke();
+      if(!SMALL&&lab){c.font="bold 10px system-ui,sans-serif";c.textAlign="center";c.textBaseline="middle";c.fillStyle=on?"#06110f":"#9aa6bb";c.fillText(lab,bx+bw/2,by+bh2-13)}};
+    const actM=Object.assign({},KB.DEF,KB.S.binds||{});
+    const lab=(code,d)=>OPT.labels==="none"?"":(OPT.labels==="actions"?(()=>{const a=Object.keys(actM).find(k=>actM[k]===code&&KB.ACT[k]);return a?KB.ACT[a]:d})():d);
+    btn(x+2,y+2,lw-1,bh,30,2,2,2,!!(b&1),lab("MouseLeft","LMB"));
+    btn(x+w-lw-1,y+2,lw-1,bh,2,30,2,2,!!(b&2),lab("MouseRight","RMB"));
+    // wheel (lights on middle click; the arrow shows scroll direction)
+    const wf=Math.min(1,Math.abs(M.wf)),wOn=!!(b&4);
+    rr(c,x+w/2-5,y+12,10,24,4);c.fillStyle=wOn?ACC:"#0d0f14";c.fill();c.strokeStyle=wOn||wf>0.05?ACC:EDGE;c.lineWidth=LW(1.2);c.stroke();
+    if(wf>0.05&&!wOn){c.save();rr(c,x+w/2-5,y+12,10,24,4);c.clip();c.globalAlpha=Math.min(1,wf*1.2);c.fillStyle=ACC;const up=M.wf>0?0:1;c.fillRect(x+w/2-5,up?y+24:y+12,10,12);c.restore()}
+    if(!SMALL){c.strokeStyle=wOn?"#06110f":"#5b667c";c.lineWidth=LW(1.4);c.beginPath();for(const yy of [18,24,30]){c.moveTo(x+w/2-3,y+yy);c.lineTo(x+w/2+3,y+yy)}c.stroke()}
+    // side buttons: forward (upper), back (lower)
+    for(const [bit,yy,txt] of [[16,y+58,"F"],[8,y+74,"B"]]){const on=!!(b&bit);rr(c,x-5,yy,9,13,3);c.fillStyle=on?ACC:OFF;c.fill();c.strokeStyle=on?ACC:EDGE;c.lineWidth=LW(1.1);c.stroke()}
+    // palm / logo strip
+    rr(c,x+w/2-9,y+h-26,18,5,2.5);c.fillStyle=Math.min(1,M.spd/1500)>0.03?ACC:"#161a22";c.globalAlpha=Math.min(1,0.25+M.spd/2500);c.fill();c.globalAlpha=1;
+    // movement pad: dot + fading trail + velocity arrow, speed bar underneath
+    if(OPT.trail){
+      const R=PADW/2-4,cx=PX+PADW/2,cy=PY+PADW/2;
+      rr(c,PX,PY,PADW,PADW,10);c.fillStyle="#0c0e13";c.fill();c.strokeStyle=EDGE;c.lineWidth=LW(1.4);c.stroke();
+      c.strokeStyle="#1a1e27";c.lineWidth=LW(1);c.beginPath();c.arc(cx,cy,R*0.55,0,7);c.stroke();c.beginPath();c.arc(cx,cy,R,0,7);c.stroke();
+      c.beginPath();c.moveTo(cx-R,cy);c.lineTo(cx+R,cy);c.moveTo(cx,cy-R);c.lineTo(cx,cy+R);c.stroke();
+      const T=M.tr,age=a=>Math.max(0,1-(t-a)/650);
+      if(T.length>1){c.lineCap="round";for(let i=1;i<T.length;i++){const a=age(T[i].t);if(a<=0)continue;c.beginPath();c.moveTo(cx+T[i-1].x,cy+T[i-1].y);c.lineTo(cx+T[i].x,cy+T[i].y);c.strokeStyle=ACC;c.globalAlpha=a*0.85;c.lineWidth=LW(1+2.2*a);c.stroke()}c.globalAlpha=1;c.lineCap="butt"}
+      const d=disp(),mv=M.spd>8;
+      if(mv){const m=Math.hypot(M.vx,M.vy)||1,al=Math.min(R*0.5,6+M.spd/160);c.beginPath();c.moveTo(cx+d.x,cy+d.y);c.lineTo(cx+d.x+M.vx/m*al,cy+d.y+M.vy/m*al);c.strokeStyle=ACC;c.globalAlpha=0.55;c.lineWidth=LW(2);c.stroke();c.globalAlpha=1}
+      c.beginPath();c.arc(cx+d.x,cy+d.y,6,0,7);c.fillStyle=mv?ACC:"#2c323e";c.fill();c.strokeStyle=mv?ACC:"#495266";c.lineWidth=LW(1.5);c.stroke();
+      const sy=PY+PADW+8,f=Math.min(1,Math.log10(1+M.spd)/4);   // speed bar (log scale, counts per second)
+      rr(c,PX,sy,PADW,7,3.5);c.fillStyle="#0d0f14";c.fill();c.strokeStyle=EDGE;c.lineWidth=LW(1);c.stroke();
+      if(f>0.02){c.save();rr(c,PX,sy,PADW,7,3.5);c.clip();c.fillStyle=ACC;c.fillRect(PX,sy,PADW*f,7);c.restore()}
+      if(!SMALL){c.font="bold 9px system-ui,sans-serif";c.textAlign="right";c.textBaseline="top";c.fillStyle="#7d879a";c.fillText(M.spd<1?"idle":(Math.round(M.spd/10)*10)+" counts/s",PX+PADW,sy+10)}
+    }
+  }
+}
+function disp(){const R=PADW/2-8,m=Math.hypot(M.px,M.py);if(m<1e-3)return{x:0,y:0};const k=R*Math.tanh(m/R)/m;return{x:M.px*k,y:M.py*k}}
+const GAIN=0.11;   // pad pixels per mouse count before the soft limit
+function step(t){
+  const dt=Math.min(0.1,Math.max(0.001,(t-M.last)/1000));M.last=t;KB.tick();
+  const {dx,dy,dw}=KB.consume();
+  const ex=1-Math.exp(-dt*14);M.vx+=(dx/dt-M.vx)*ex;M.vy+=(dy/dt-M.vy)*ex;M.spd=Math.hypot(M.vx,M.vy);if(M.spd<2){M.spd=0;M.vx=M.vy=0}
+  M.px=(M.px+dx*GAIN)*Math.exp(-dt*4);M.py=(M.py+dy*GAIN)*Math.exp(-dt*4);
+  if(Math.abs(M.px)<0.25)M.px=0;if(Math.abs(M.py)<0.25)M.py=0;
+  M.wf+=dw*0.9;M.wf*=Math.exp(-dt*6);if(Math.abs(M.wf)<0.02)M.wf=0;
+  const d=disp();
+  if(dx||dy||M.px!==0||M.py!==0)M.tr.push({x:d.x,y:d.y,t});
+  while(M.tr.length&&t-M.tr[0].t>650)M.tr.shift();
+  if(M.tr.length>80)M.tr.splice(0,M.tr.length-80);
+  M.anim=M.spd>0||M.px!==0||M.py!==0||M.wf!==0||M.tr.length>0;
+  return {dx,dy,dw};
+}
+function frame(t){
+  const cv=document.getElementById("ovCv");if(!cv){requestAnimationFrame(frame);return}
+  step(t);
+  const S=KB.S,sig=[...S.keys].sort().join(",")+"|"+S.b+"|"+S.bj+"|"+S.connected+S.play;
+  if(!(S.changed||sig!==M.sig||M.anim||M.dirty)){requestAnimationFrame(frame);return}
+  M.sig=sig;S.changed=false;M.dirty=false;
+  const t0=performance.now(),sc=OPT.scale*OV_BASE,dpr=Math.min(3,Math.max(2,devicePixelRatio||1)),W=Math.round(OVW*sc),H=Math.round(OVH*sc);
+  if(cv.width!==Math.round(W*dpr)){cv.width=Math.round(W*dpr);cv.height=Math.round(H*dpr)}
+  cv.style.width=W+"px";cv.style.height=H+"px";cv.style.display="block";cv.style.opacity=OPT.opacity;
+  const c=cv.getContext("2d");c.setTransform(dpr*sc,0,0,dpr*sc,0,0);c.clearRect(0,0,OVW,OVH);
+  draw(c,sc,sc<0.55,t);M.draws++;M.ms=performance.now()-t0;
+  const hint=document.getElementById("hint");
+  if(hint&&OPT.debug){const L=S.local,msg="debug · source: "+(L.state==="on"?"companion (127.0.0.1:"+L.port+")":(KB.direct?"direct":(S.mode||"none")))+" · trainer: "+(S.connected?(S.play?"live":"idle"):"not connected")+" · companion: "+L.state+" · keys: "+([...S.keys].join(" ")||"-")+" · buttons: "+S.b;
+    if(hint.textContent!==msg)hint.textContent=msg;hint.hidden=false;document.body.classList.add("debug")}
+  requestAnimationFrame(frame);
+}
+function recSize(){const sc=OPT.scale*OV_BASE,w=Math.round(OVW*sc)+60,h=Math.round(OVH*sc)+48;return{w,h}}
+function setupPage(){
+  document.documentElement.style.setProperty("--acc",OPT.accent);
+  if(OPT.help){document.body.classList.add("help","solid")}
+  else if(OPT.bg!=="transparent"){document.body.classList.add("solid");document.body.style.setProperty("--page-bg",OPT.bg);document.body.style.background=OPT.bg}
+  const {w,h}=recSize(),set=(id,t)=>{const el=document.getElementById(id);if(el)el.textContent=t},base=location.origin+"/overlaykbm";
+  set("helpSize",w+" × "+h);set("helpUrl",base+"?user=YourName");set("helpEx",base+"?user=YourName&scale="+OPT.scale+"&layout=compact");set("helpChrome",base+"?bg=00ff00&scale="+OPT.scale);
+}
+function keyCenter(code){if(!showK)return null;const rows=ROWS[OPT.layout];for(let ri=0;ri<rows.length;ri++){let x=KX+rows[ri][0]*P;for(const [c,,wu] of rows[ri][1]){if(c===code)return[x+(wu*P-3)/2,KY+ri*P+KH/2];x+=wu*P}}return null}
+const PTS=showM?{lmb:[MX+2+((MW-3.5)/2-1)/2,MY+18],rmb:[MX+MW-2-((MW-3.5)/2-1)/2,MY+18],wheel:[MX+MW/2+3.5,MY+15],fwd:[MX-0.5,MY+64.5],back:[MX-0.5,MY+80.5],pad:[PX+PADW/2,PY+PADW/2]}:{};
+function sample(x,y){const cv=document.getElementById("ovCv"),k=cv.width/OVW;return[...cv.getContext("2d").getImageData(Math.round(x*k),Math.round(y*k),1,1).data]}
+window.OVK={keyCenter,PTS,sample,KB,OPT,M,draw,get draws(){return M.draws},get ms(){return M.ms},size:{w:OVW,h:OVH},ready:true,redraw(){M.dirty=true}};
+setupPage();requestAnimationFrame(t=>{M.last=t;frame(t)});
+</script>
+<!-- v26: personal-best / rank-up pops (opt-in: ?user=NAME across apps via the server, ?pb=1 same browser only) -->
+<style>
+#pbPop{position:fixed;left:50%;top:10px;z-index:60;transform:translate(-50%,-24px) scale(.86);opacity:0;pointer-events:none;
+  padding:9px 18px 10px;border-radius:14px;background:linear-gradient(135deg,rgba(18,23,35,.94),rgba(24,31,48,.9));border:2px solid var(--acc,#4fd1c5);
+  box-shadow:0 0 0 1px rgba(0,0,0,.4),0 0 26px color-mix(in srgb,var(--acc,#4fd1c5) 55%,transparent);text-align:center;color:#fff;white-space:nowrap;
+  font:900 22px/1.1 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;letter-spacing:.02em;text-shadow:0 2px 6px rgba(0,0,0,.6);
+  transition:opacity .25s ease,transform .45s cubic-bezier(.2,1.5,.4,1)}
+#pbPop.on{opacity:1;transform:translate(-50%,0) scale(1)}
+#pbPop .pt{display:block;color:var(--acc,#4fd1c5);font-size:13px;letter-spacing:.22em;font-weight:800}
+#pbPop .pt.rank{color:#ffd23d}
+#pbPop small{display:block;margin-top:3px;font:600 12px/1.3 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#c3cbdb;letter-spacing:.02em}
+#pbPop.on .pv{animation:pbPulse .9s ease-out 1}
+@keyframes pbPulse{0%{transform:scale(.7)}45%{transform:scale(1.18)}100%{transform:scale(1)}}
+#pbPop .pv{display:inline-block}
+body.help #pbPop{position:fixed}
+</style>
+<div id="pbPop" role="status" aria-live="polite"></div>
+<script>
+(function(){
+  const Q=new URLSearchParams(location.search),user=(Q.get("user")||"").trim(),same=Q.get("pb")==="1"||!!user,dur=Math.max(2,Math.min(15,+Q.get("pbtime")||5))*1000;
+  const el=document.getElementById("pbPop"),seen=new Set(),queue=[];let busy=false;
+  const S=window.OVPB={user:user||null,mode:null,shown:0,last:null,seen:0,show:ev=>push(ev)};
+  const esc=s=>String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+  const fmt=n=>Number(n||0).toLocaleString("en-US");
+  function html(ev){const what=esc(ev.drillName||"")+(ev.diffName&&ev.diff!=="b"?" · "+esc(ev.diffName):"");
+    if(ev.type==="rank")return`<span class="pt rank">RANK UP!</span><span class="pv">${esc(ev.rank||"")}</span><small>${ev.scope==="overall"?"Overall rank":what}${ev.prevRank?" · was "+esc(ev.prevRank):""}</small>`;
+    if(ev.type==="warmup")return`<span class="pt">WARM-UP DONE</span><span class="pv">🔥 ${fmt(ev.streak)}-day streak</span><small>Daily warm-up complete</small>`;
+    return`<span class="pt">NEW PB!</span><span class="pv">${fmt(ev.score)}</span><small>${what}${ev.prev!=null?" · +"+fmt(ev.score-ev.prev):""}</small>`}
+  function next(){if(busy||!queue.length)return;busy=true;const ev=queue.shift();el.innerHTML=html(ev);void el.offsetWidth;el.classList.add("on");S.shown++;S.last=ev;
+    setTimeout(()=>{el.classList.remove("on");setTimeout(()=>{busy=false;next()},450)},dur)}
+  function push(ev){if(!ev||!ev.type)return;const key=ev.cid||ev.id;if(key!=null){if(seen.has(key))return;seen.add(key)}
+    if(user&&ev.user&&String(ev.user).toLowerCase()!==user.toLowerCase())return;S.seen++;queue.push(ev);if(queue.length>4)queue.shift();next()}
+  if(!same)return;
+  // same browser (game and overlay open in one Chrome): BroadcastChannel, no account needed
+  try{const bc=new BroadcastChannel("cat-overlay");bc.onmessage=e=>push(e.data);S.mode="local"}catch(e){}
+  if(!/^[A-Za-z0-9_]{3,16}$/.test(user))return;
+  // across apps (OBS): server-sent events, falling back to polling if the stream is blocked or buffered by a proxy
+  const U=encodeURIComponent(user);let es=null,hello=false,pollT=null,since=0;
+  function poll(){fetch("/api/overlay/events?user="+U+(since?"&since="+since:""),{cache:"no-store"}).then(r=>r.json()).then(j=>{
+      for(const ev of j.events||[])push(ev);if(j.last)since=Math.max(since,j.last)}).catch(()=>{}).finally(()=>{pollT=setTimeout(poll,4000)})}
+  function startPoll(){if(pollT)return;if(es){try{es.close()}catch(e){}es=null}S.mode="poll";poll()}
+  if(typeof EventSource==="function"){
+    try{es=new EventSource("/api/overlay/stream?user="+U);S.mode="sse-connecting";
+      es.addEventListener("hello",()=>{hello=true;S.mode="sse"});
+      es.onmessage=e=>{try{push(JSON.parse(e.data))}catch(er){}};
+      es.onerror=()=>{if(!hello)startPoll()};
+      setTimeout(()=>{if(!hello)startPoll()},8000)}catch(e){startPoll()}
+  }else startPoll();
+})();
+</script>
+</body>
+</html>
