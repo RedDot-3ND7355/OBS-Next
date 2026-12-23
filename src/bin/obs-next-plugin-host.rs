@@ -438,26 +438,77 @@ fn plugin_config_dir() -> PathBuf {
     };
     let config = appdata.join("OBS-Next").join("plugin_config");
     let browser = config.join("obs-browser");
+    let from_obs = appdata
+        .join("obs-studio")
+        .join("plugin_config")
+        .join("obs-browser");
+    // Before: a throwaway profile in the temp folder.
+    let from_temp = std::env::temp_dir()
+        .join("obs-next-plugin-host")
+        .join("obs-browser");
+    let source = [from_obs, from_temp].into_iter().find(|d| d.is_dir());
+    // Files OBS Studio had open during the copy (one relative path a line):
+    // copied at a later start, while it's closed.
+    let pending = config.join("obs-browser-pending.txt");
+    let Some(source) = source else {
+        return config;
+    };
     if !browser.exists() {
-        let from_obs = appdata
-            .join("obs-studio")
-            .join("plugin_config")
-            .join("obs-browser");
-        // Before: a throwaway profile in the temp folder.
-        let from_temp = std::env::temp_dir()
-            .join("obs-next-plugin-host")
-            .join("obs-browser");
-        let source = [from_obs, from_temp].into_iter().find(|d| d.is_dir());
-        if let Some(source) = source {
-            let (mut copied, mut failed) = (0usize, 0usize);
-            copy_profile(&source, &browser, &mut copied, &mut failed);
+        let mut copied = 0usize;
+        let mut skipped = Vec::new();
+        copy_profile(&source, &browser, Path::new(""), &mut copied, &mut skipped);
+        log_line(&format!(
+            "obs-next: browser profile copied from {} ({copied} files{})",
+            source.display(),
+            if skipped.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ", {} in use and skipped: they're copied at a later start while OBS \
+                     Studio is closed",
+                    skipped.len()
+                )
+            }
+        ));
+        if !skipped.is_empty() {
+            let list: Vec<String> = skipped.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            let _ = std::fs::write(&pending, list.join("\n"));
+        }
+    } else if let Ok(list) = std::fs::read_to_string(&pending) {
+        let (mut copied, mut left) = (0usize, Vec::new());
+        for rel in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let (from, to) = (source.join(rel), browser.join(rel));
+            // Already there (made since), gone from OBS Studio, or a
+            // database journal (one from later than the database copied
+            // then would corrupt it): nothing to do.
+            let lower = rel.to_ascii_lowercase();
+            if to.exists()
+                || !from.is_file()
+                || [".obs-next", "-journal", "-wal", "-shm"].iter().any(|s| lower.ends_with(s))
+            {
+                continue;
+            }
+            if let Some(dir) = to.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            match std::fs::copy(&from, &to) {
+                Ok(_) => copied += 1,
+                Err(_) => left.push(rel.to_string()),
+            }
+        }
+        if left.is_empty() {
+            let _ = std::fs::remove_file(&pending);
+        } else {
+            let _ = std::fs::write(&pending, left.join("\n"));
+        }
+        if copied > 0 || !left.is_empty() {
             log_line(&format!(
-                "obs-next: browser profile copied from {} ({copied} files{})",
+                "obs-next: browser profile completed from {} ({copied} files{})",
                 source.display(),
-                if failed > 0 {
-                    format!(", {failed} in use and skipped: close OBS Studio the first time for a full copy")
-                } else {
+                if left.is_empty() {
                     String::new()
+                } else {
+                    format!(", {} still in use: close OBS Studio", left.len())
                 }
             ));
         }
@@ -465,8 +516,10 @@ fn plugin_config_dir() -> PathBuf {
     config
 }
 
-/// Copy a Chromium profile folder, skipping caches and lock files.
-fn copy_profile(from: &Path, to: &Path, copied: &mut usize, failed: &mut usize) {
+/// Copy a Chromium profile folder, skipping caches and lock files. `rel`:
+/// where `from` is inside the profile; files that couldn't be read (in use)
+/// go into `skipped` by their path inside the profile.
+fn copy_profile(from: &Path, to: &Path, rel: &Path, copied: &mut usize, skipped: &mut Vec<PathBuf>) {
     const SKIP: &[&str] = &[
         "cache",
         "code cache",
@@ -484,11 +537,9 @@ fn copy_profile(from: &Path, to: &Path, copied: &mut usize, failed: &mut usize) 
         "singletonsocket",
     ];
     let Ok(entries) = std::fs::read_dir(from) else {
-        *failed += 1;
         return;
     };
     if std::fs::create_dir_all(to).is_err() {
-        *failed += 1;
         return;
     }
     for entry in entries.flatten() {
@@ -498,11 +549,12 @@ fn copy_profile(from: &Path, to: &Path, copied: &mut usize, failed: &mut usize) 
         }
         let path = entry.path();
         let target = to.join(entry.file_name());
+        let inside = rel.join(entry.file_name());
         match entry.file_type() {
-            Ok(t) if t.is_dir() => copy_profile(&path, &target, copied, failed),
+            Ok(t) if t.is_dir() => copy_profile(&path, &target, &inside, copied, skipped),
             Ok(t) if t.is_file() => match std::fs::copy(&path, &target) {
                 Ok(_) => *copied += 1,
-                Err(_) => *failed += 1,
+                Err(_) => skipped.push(inside),
             },
             _ => {}
         }

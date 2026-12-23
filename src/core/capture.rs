@@ -223,6 +223,9 @@ pub struct CaptureSource {
     stop_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Window capture with filters (see `WindowFx`).
     window_fx: Option<WindowFx>,
+    /// Input Overlay: the settings its running thread draws with (changes
+    /// apply on its next frame, without restarting it).
+    overlay_config: Option<Arc<Mutex<super::input_overlay::InputOverlayConfig>>>,
 }
 
 impl CaptureSource {
@@ -239,6 +242,7 @@ impl CaptureSource {
             showing: false,
             stop_flag: None,
             window_fx: None,
+            overlay_config: None,
         }
     }
 
@@ -382,10 +386,15 @@ impl CaptureSource {
         if *c == config {
             return;
         }
-        *c = config;
+        *c = config.clone();
+        // Running: hand it the new settings (a slider drag changes them every
+        // frame; restarting the thread each time would reload its fonts).
         if self.active {
-            self.stop();
-            let _ = self.start();
+            if let Some(shared) = &self.overlay_config {
+                if let Ok(mut current) = shared.lock() {
+                    *current = config;
+                }
+            }
         }
     }
 
@@ -467,7 +476,8 @@ impl CaptureSource {
                 let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 self.latest_pixels = Some(pixels.clone());
                 self.stop_flag = Some(stop.clone());
-                let config = config.clone();
+                let config = Arc::new(Mutex::new(config.clone()));
+                self.overlay_config = Some(config.clone());
                 thread::Builder::new()
                     .name("input-overlay".into())
                     .spawn(move || super::input_overlay::run(config, pixels, stop))

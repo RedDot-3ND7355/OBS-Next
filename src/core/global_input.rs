@@ -192,6 +192,24 @@ fn state() -> &'static Mutex<State> {
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 
+/// When something last read the input (ms since `clock()` started): with
+/// no reader for a while, the reader thread stops polling (see `win::run`).
+static LAST_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn clock() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+fn mark_read() {
+    LAST_READ.store(clock(), Ordering::Relaxed);
+}
+
+/// Nothing has read the input for a couple of seconds.
+fn unread() -> bool {
+    clock().saturating_sub(LAST_READ.load(Ordering::Relaxed)) > 2000
+}
+
 /// Start reading (once; later calls do nothing).
 pub fn start() {
     if STARTED.swap(true, Ordering::SeqCst) {
@@ -207,12 +225,14 @@ pub fn start() {
 
 /// What's held right now (starts the reader if needed).
 pub fn snapshot() -> Snapshot {
+    mark_read();
     start();
     state().lock().map(|s| s.snap.clone()).unwrap_or_default()
 }
 
 /// Current change counter (cheap check before taking a snapshot).
 pub fn seq() -> u64 {
+    mark_read();
     state().lock().map(|s| s.snap.seq).unwrap_or(0)
 }
 
@@ -654,9 +674,20 @@ mod win {
         }
         let mut last_pads = Instant::now() - Duration::from_secs(1);
         let mut last_resync = Instant::now();
+        let mut xpads = XPads::default();
         loop {
+            // Nobody reading (overlay sources removed, web overlays closed):
+            // only Raw Input messages wake the thread (they keep held keys
+            // right for when a reader comes back); no polling every 4 ms.
+            let idle = super::unread();
             unsafe {
-                MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 4, QS_ALLINPUT);
+                MsgWaitForMultipleObjects(
+                    0,
+                    std::ptr::null(),
+                    0,
+                    if idle { 250 } else { 4 },
+                    QS_ALLINPUT,
+                );
                 let mut msg: Msg = std::mem::zeroed();
                 while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
                     match msg.message {
@@ -668,9 +699,12 @@ mod win {
                 }
             }
             let now = Instant::now();
-            if now.duration_since(last_pads) >= Duration::from_millis(8) {
+            if !idle && now.duration_since(last_pads) >= Duration::from_millis(8) {
                 last_pads = now;
-                let mut pads: Vec<Pad> = xinput.as_ref().map(|x| x.pads()).unwrap_or_default();
+                let mut pads: Vec<Pad> = xinput
+                    .as_ref()
+                    .map(|x| x.pads(&mut xpads, now))
+                    .unwrap_or_default();
                 pads.extend(reader.hid_pads.iter().map(|(_, p)| p.clone()));
                 if let Ok(mut s) = state().lock() {
                     s.set_pads(pads);
@@ -1249,6 +1283,12 @@ mod win {
     }
 
     /// XInput, loaded at run time (xinput1_4 ships with Windows 8+).
+    /// Which XInput slots were empty, and since when they were last asked.
+    #[derive(Default)]
+    struct XPads {
+        empty_since: [Option<Instant>; 4],
+    }
+
     struct XInput {
         _lib: libloading::Library,
         get_state: GetState,
@@ -1276,13 +1316,21 @@ mod win {
 
         /// Connected XInput pads (XINPUT_STATE: packet u32, then
         /// XINPUT_GAMEPAD: buttons u16, LT u8, RT u8, LX LY RX RY i16).
-        fn pads(&self) -> Vec<Pad> {
+        /// Empty slots are asked again only once a second: XInputGetState
+        /// is slow for them (Microsoft advises against polling them often).
+        fn pads(&self, slots: &mut XPads, now: Instant) -> Vec<Pad> {
             let mut out = Vec::new();
             for i in 0..4 {
-                let mut s = [0u8; 16];
-                if unsafe { (self.get_state)(i, &mut s) } != 0 {
+                let slot = i as usize;
+                if slots.empty_since[slot].is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
                     continue;
                 }
+                let mut s = [0u8; 16];
+                if unsafe { (self.get_state)(i, &mut s) } != 0 {
+                    slots.empty_since[slot] = Some(now);
+                    continue;
+                }
+                slots.empty_since[slot] = None;
                 let r16 = |o: usize| i16::from_le_bytes([s[o], s[o + 1]]);
                 out.push(map_xinput(
                     u16::from_le_bytes([s[4], s[5]]),

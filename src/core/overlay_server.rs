@@ -430,11 +430,13 @@ fn broadcaster() {
     let mut last_pads = String::new();
     let mut n = 0u64;
     loop {
-        std::thread::sleep(Duration::from_millis(8));
         let empty = clients().lock().map(|c| c.is_empty()).unwrap_or(true);
         if empty {
+            // No page connected: look again a few times a second.
+            std::thread::sleep(Duration::from_millis(250));
             continue;
         }
+        std::thread::sleep(Duration::from_millis(8));
         let seq = global_input::seq();
         let force = last_sent.elapsed() >= Duration::from_secs(1);
         if seq == last_seq && !force {

@@ -169,7 +169,10 @@ var (
 
 func originOK(r *http.Request, port int) bool {
 	o := r.Header.Get("Origin")
-	if o == "" || o == "null" {
+	// No Origin: a program, not a web page (browsers always send one).
+	// "null" is refused: any website can send it (from a sandboxed iframe),
+	// and this socket carries every key pressed on the PC.
+	if o == "" || strings.EqualFold(o, "file://") {
 		return true
 	}
 	if strings.EqualFold(o, "https://aim.bnsbuddy.com") {

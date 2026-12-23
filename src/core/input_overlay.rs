@@ -766,7 +766,7 @@ fn shape_center(shape: Shape) -> (f32, f32, f32, f32) {
 pub(crate) struct Font(ab_glyph::FontArc);
 
 impl Font {
-    fn load() -> Option<Self> {
+    pub(crate) fn load() -> Option<Self> {
         #[cfg(windows)]
         {
             let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
@@ -1081,24 +1081,62 @@ fn contrast(bg: [u8; 4], text: [u8; 4]) -> [u8; 4] {
     }
 }
 
-/// Run an Input Overlay until `stop`: read input ~120 times a second, and
-/// redraw into `frame` whenever something changed.
-pub fn run(config: InputOverlayConfig, frame: Arc<Mutex<CapturedFrame>>, stop: Arc<AtomicBool>) {
-    if config.style == OverlayStyle::Trainer {
-        return super::trainer_overlay::run(config, frame, stop);
-    }
-    let layout = layout(config.layout);
-    let font = Font::load();
+/// Run an Input Overlay until `stop`. `shared` holds its settings: when they
+/// change, the drawing starts over with them (same thread, fonts kept).
+pub fn run(
+    shared: Arc<Mutex<InputOverlayConfig>>,
+    frame: Arc<Mutex<CapturedFrame>>,
+    stop: Arc<AtomicBool>,
+) {
     global_input::start();
+    let mut font: Option<Option<Font>> = None;
+    let mut trainer_font: Option<Option<super::trainer_overlay::Font>> = None;
+    while !stop.load(Ordering::Relaxed) {
+        let Some(config) = current(&shared) else {
+            return;
+        };
+        if config.style == OverlayStyle::Trainer {
+            let font = trainer_font.get_or_insert_with(super::trainer_overlay::Font::load);
+            super::trainer_overlay::run(config, &shared, &frame, &stop, font.as_ref());
+        } else {
+            let font = font.get_or_insert_with(Font::load);
+            run_native(config, &shared, &frame, &stop, font.as_ref());
+        }
+    }
+}
+
+fn current(shared: &Mutex<InputOverlayConfig>) -> Option<InputOverlayConfig> {
+    shared.lock().ok().map(|c| c.clone())
+}
+
+/// Still drawing with `config`: not stopped, settings unchanged.
+pub(crate) fn keep_going(
+    config: &InputOverlayConfig,
+    shared: &Mutex<InputOverlayConfig>,
+    stop: &AtomicBool,
+) -> bool {
+    !stop.load(Ordering::Relaxed) && shared.lock().is_ok_and(|c| *c == *config)
+}
+
+/// The default style: read input ~120 times a second, and redraw into
+/// `frame` whenever something changed.
+fn run_native(
+    config: InputOverlayConfig,
+    shared: &Mutex<InputOverlayConfig>,
+    frame: &Mutex<CapturedFrame>,
+    stop: &AtomicBool,
+    font: Option<&Font>,
+) {
+    let layout = layout(config.layout);
     let mut tracker = Tracker::new(&config);
     let mut last: Option<InputState> = None;
     let mut pacer = Pacer::new();
-    while !stop.load(Ordering::Relaxed) {
+    while keep_going(&config, shared, stop) {
         let (tick, dt) = pacer.wait();
         let state = tracker.read(tick, dt);
         if last.as_ref() != Some(&state) {
             let started = Instant::now();
-            let (w, h, data) = render(&layout, &config, &state, font.as_ref());
+            let (w, h, data) = render(&layout, &config, &state, font);
             pacer.rendered(started.elapsed());
             if let Ok(mut f) = frame.lock() {
                 f.width = w;

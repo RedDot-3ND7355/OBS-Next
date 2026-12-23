@@ -319,12 +319,14 @@ impl ObsNextApp {
             }
             Ok(())
         })();
-        if let Err(e) = result {
-            self.notify(format!(
+        // Reloaded either way (part of it may be written), but a failure is
+        // what's reported: the success message mustn't replace it.
+        let failure = result.err().map(|e| {
+            format!(
                 "Restore stopped part way ({e}). Your previous setup is in {}",
                 safety.display()
-            ));
-        }
+            )
+        });
 
         // Reload, like at startup.
         let rate = self.sample_rate;
@@ -341,10 +343,12 @@ impl ObsNextApp {
         if self.sample_rate != rate {
             crate::core::plugin_runtime::restart();
         }
-        self.notify(format!(
-            "Backup restored. Your previous setup was saved in {}",
-            safety.display()
-        ));
+        self.notify(failure.unwrap_or_else(|| {
+            format!(
+                "Backup restored. Your previous setup was saved in {}",
+                safety.display()
+            )
+        }));
     }
 
     /// Settings → General → Backup.

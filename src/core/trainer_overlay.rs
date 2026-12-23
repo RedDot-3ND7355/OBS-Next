@@ -9,8 +9,8 @@
 use super::capture::CapturedFrame;
 use super::global_input::{self, std_pad, Snapshot};
 use super::input_overlay::{InputOverlayConfig, OverlayLayout};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicBool;
+use std::sync::Mutex;
 use std::time::Instant;
 
 type Rgba = [u8; 4];
@@ -572,7 +572,7 @@ fn font(f: ab_glyph::FontArc) -> Font {
 }
 
 impl Font {
-    fn load() -> Option<Self> {
+    pub(crate) fn load() -> Option<Self> {
         #[cfg(windows)]
         {
             let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
@@ -1554,14 +1554,19 @@ fn render(
 
 /// Run the Aim Trainer style until `stop` (~60 frames a second while
 /// something moves, nothing while idle).
-pub fn run(config: InputOverlayConfig, frame: Arc<Mutex<CapturedFrame>>, stop: Arc<AtomicBool>) {
+/// Returns when `stop` is set or the settings in `shared` change.
+pub(crate) fn run(
+    config: InputOverlayConfig,
+    shared: &Mutex<InputOverlayConfig>,
+    frame: &Mutex<CapturedFrame>,
+    stop: &AtomicBool,
+    font: Option<&Font>,
+) {
     let design = match config.layout {
         OverlayLayout::Xbox => Design::Pad { ps: false },
         OverlayLayout::PlayStation => Design::Pad { ps: true },
         l => Design::Kbm(Kbm::new(l, config.trail)),
     };
-    let font = Font::load();
-    global_input::start();
     let start = Instant::now();
     let mut motion = Motion::default();
     let mut last_in: Option<(f64, f64, f64)> = None;
@@ -1569,10 +1574,10 @@ pub fn run(config: InputOverlayConfig, frame: Arc<Mutex<CapturedFrame>>, stop: A
     let mut animating = true;
     let mut pacer = super::input_overlay::Pacer::new();
     let mut base = None;
-    while !stop.load(Ordering::Relaxed) {
+    while super::input_overlay::keep_going(&config, shared, stop) {
         // Drawn for the moment the frame is shown, on the output's frames.
         let (tick, dt) = pacer.wait();
-        if stop.load(Ordering::Relaxed) {
+        if !super::input_overlay::keep_going(&config, shared, stop) {
             break;
         }
         let snap = global_input::snapshot();
@@ -1595,7 +1600,7 @@ pub fn run(config: InputOverlayConfig, frame: Arc<Mutex<CapturedFrame>>, stop: A
                 &snap,
                 &motion,
                 t,
-                font.as_ref(),
+                font,
                 &mut base,
             );
             pacer.rendered(started.elapsed());
