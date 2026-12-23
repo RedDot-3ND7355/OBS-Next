@@ -30,10 +30,6 @@ struct Shared {
     /// Sessions that ended on their own, for the UI to report.
     ended: Mutex<Vec<SessionEnded>>,
     has_content: [AtomicBool; 2],
-    /// Frames rendered so far, and a signal when one is done (the UI times
-    /// its frames to them, see `wait_frame`).
-    frames: Mutex<u64>,
-    frame_done: std::sync::Condvar,
     stop: AtomicBool,
     /// Virtual camera output (Program as a webcam), while on.
     vcam: Mutex<Option<super::virtualcam::VirtualCam>>,
@@ -134,8 +130,6 @@ impl Engine {
             encoders: Mutex::new(encoders),
             ended: Mutex::new(Vec::new()),
             has_content: [AtomicBool::new(false), AtomicBool::new(false)],
-            frames: Mutex::new(0),
-            frame_done: std::sync::Condvar::new(),
             stop: AtomicBool::new(false),
             vcam: Mutex::new(None),
             thumbs: Mutex::new(HashMap::new()),
@@ -220,25 +214,6 @@ impl Engine {
     /// Channels to include in the encoded audio.
     pub fn set_audio_feeds(&self, feeds: Vec<Arc<ChannelFeed>>) {
         self.audio.set_feeds(feeds);
-    }
-
-    /// Wait (at most `timeout`) until a frame newer than `seen` is rendered;
-    /// returns the newest frame number. The UI draws right after each
-    /// rendered frame, so the preview keeps an even pace however often
-    /// input asks for a redraw.
-    pub fn wait_frame(&self, seen: u64, timeout: Duration) -> u64 {
-        let frames = lock(&self.shared.frames);
-        if *frames != seen {
-            return *frames;
-        }
-        match self
-            .shared
-            .frame_done
-            .wait_timeout_while(frames, timeout, |n| *n == seen)
-        {
-            Ok((n, _)) => *n,
-            Err(e) => *e.into_inner().0,
-        }
     }
 
     /// egui texture for a canvas, or `None` if nothing was drawn into it.
@@ -717,10 +692,11 @@ fn render_loop(mut compositor: GpuCompositor, shared: Arc<Shared>, ctx: egui::Co
             }
         }
 
-        // New canvas content: let the UI repaint (no-op while minimized).
-        *lock(&shared.frames) += 1;
-        shared.frame_done.notify_all();
-        ctx.request_repaint();
+        // New canvas content: let the UI repaint (no-op while minimized);
+        // it draws within one screen refresh. A (tiny) delay because egui
+        // answers an immediate request with two frames (the second to let
+        // layout settle); a new canvas texture needs just one.
+        ctx.request_repaint_after(Duration::from_micros(1));
 
         pacing.done(&compositor.chosen, &shared);
         {

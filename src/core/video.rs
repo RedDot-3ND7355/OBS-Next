@@ -160,11 +160,6 @@ pub fn fps() -> f64 {
     n as f64 / d as f64
 }
 
-/// Whole frames per second, rounded up (for APIs that only take integers).
-pub fn fps_ceil() -> u32 {
-    fps().ceil().max(1.0) as u32
-}
-
 /// Apply new settings. Only `Engine::set_video` (render thread stopped)
 /// and startup (before the engine exists) may call this.
 pub(crate) fn store(v: VideoSettings) {

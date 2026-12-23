@@ -314,8 +314,10 @@ pub struct ObsNextApp {
     startup_scan: bool,
     /// When the last UI frame started (frame cap, see `update`).
     last_frame: Option<Instant>,
-    /// Newest rendered canvas frame the UI has drawn.
-    canvas_seen: u64,
+    /// Refresh rate of the monitor the main window is on (UI frame cap),
+    /// checked about once a second.
+    refresh_hz: f64,
+    refresh_checked: Option<Instant>,
     /// Settings → Video edits not applied yet.
     video_draft: Option<crate::core::video::VideoSettings>,
     /// Program scene last frame (by name: indexes shift when scenes move).
@@ -543,7 +545,8 @@ impl ObsNextApp {
             tr_settings_dirty: None,
             startup_scan: false,
             last_frame: None,
-            canvas_seen: 0,
+            refresh_hz: 60.0,
+            refresh_checked: None,
             obs_tr_run: None,
             container_fx: std::collections::HashMap::new(),
             audio_fx: std::collections::HashMap::new(),
@@ -2353,26 +2356,28 @@ impl eframe::App for ObsNextApp {
         // Frame cap: windows present without vsync (see main.rs), so input
         // alone (a fast mouse sends ~1000 moves a second, window drags too)
         // could redraw every window hundreds of times a second and starve
-        // the compositor of GPU time. At most one UI frame per canvas frame
-        // (60 fps or more); events in between are handled in the next one.
-        // Each UI frame waits for the next rendered canvas frame (if it
-        // hasn't come yet), so the preview advances evenly. Without the
-        // engine: a plain cap.
-        let fps = (crate::core::video::fps_ceil() as f64).max(60.0);
-        let min_frame = Duration::from_secs_f64(1.0 / fps);
-        match &self.engine {
-            Some(engine) => {
-                // At most a bit over one frame (the render thread may lag).
-                self.canvas_seen =
-                    engine.wait_frame(self.canvas_seen, min_frame + Duration::from_millis(4));
-            }
-            None => {
-                if let Some(last) = self.last_frame {
-                    let since = last.elapsed();
-                    if since < min_frame {
-                        std::thread::sleep(min_frame - since);
-                    }
+        // the compositor of GPU time. At most one UI frame per refresh of
+        // the monitor the window is on (60, 144, 240 Hz…), so the interface
+        // moves as smoothly as the screen allows. The UI never waits for the
+        // canvas: the render thread asks for a repaint after each frame it
+        // draws, so the preview still shows every canvas frame.
+        if self.refresh_checked.map_or(true, |t| t.elapsed() >= Duration::from_secs(1)) {
+            self.refresh_checked = Some(Instant::now());
+            let (rect, ppp) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().native_pixels_per_point));
+            if let (Some(r), Some(ppp)) = (rect, ppp) {
+                let c = r.center() * ppp;
+                if let Some(hz) = crate::ui::display::refresh_hz(c.x, c.y) {
+                    self.refresh_hz = hz;
                 }
+            }
+        }
+        let min_frame = Duration::from_secs_f64(1.0 / self.refresh_hz.clamp(30.0, 500.0));
+        if let Some(last) = self.last_frame {
+            let since = last.elapsed();
+            // A little early is fine: the wake-up itself takes a moment.
+            let target = min_frame.saturating_sub(Duration::from_micros(300));
+            if since < target {
+                std::thread::sleep(target - since);
             }
         }
         self.last_frame = Some(Instant::now());
@@ -2423,8 +2428,12 @@ impl eframe::App for ObsNextApp {
         self.poll_recording_notes();
         self.poll_screenshots();
         self.sync_iso();
-        // ~30 fps keeps meters and timers smooth.
-        ctx.request_repaint_after(Duration::from_millis(33));
+        // ~30 fps keeps meters and timers smooth (also without new canvas
+        // frames). egui starts timed repaints one predicted frame early, so
+        // add that back, or this fires every ~16 ms and adds frames between
+        // the canvas-driven ones.
+        let early = Duration::from_secs_f32(ctx.input(|i| i.predicted_dt).clamp(0.0, 0.1));
+        ctx.request_repaint_after(Duration::from_millis(33) + early);
 
         self.top_bar(ctx);
         self.window_frame(ctx);
@@ -2466,6 +2475,7 @@ impl eframe::App for ObsNextApp {
         }
     }
 }
+
 
 impl TabViewer for ObsNextApp {
     type Tab = Panel;

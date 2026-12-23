@@ -54,6 +54,8 @@ win58 = { package = "windows", version = "0.58", features = [
 # Self-contained: it only exchanges raw shared-texture handles with the rest.
 win62 = { package = "windows", version = "0.62", features = [
     "Win32_Foundation",
+    # Monitor refresh rate (UI frame pacing).
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
