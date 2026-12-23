@@ -175,11 +175,14 @@ fn respond(stream: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) {
 }
 
 /// Only pages from this PC or the trainer's site may connect (like the
-/// companion): a random website can't read your keys.
+/// companion): a random website can't read your keys. No Origin at all is a
+/// program, not a web page (browsers always send one). "null" is refused:
+/// any website can produce it from a sandboxed frame. A local overlay file
+/// sends `file://`.
 fn origin_ok(origin: Option<&str>) -> bool {
     let Some(o) = origin else { return true };
     let o = o.trim().to_ascii_lowercase();
-    if o.is_empty() || o == "null" || o == "https://aim.bnsbuddy.com" {
+    if o == "file://" || o == "https://aim.bnsbuddy.com" {
         return true;
     }
     let host = o
@@ -461,7 +464,9 @@ mod tests {
     #[test]
     fn origins() {
         assert!(origin_ok(None));
-        assert!(origin_ok(Some("null")));
+        assert!(!origin_ok(Some("null")));
+        assert!(!origin_ok(Some("")));
+        assert!(origin_ok(Some("file://")));
         assert!(origin_ok(Some("https://aim.bnsbuddy.com")));
         assert!(origin_ok(Some("http://127.0.0.1:17833")));
         assert!(origin_ok(Some("http://localhost:8080")));

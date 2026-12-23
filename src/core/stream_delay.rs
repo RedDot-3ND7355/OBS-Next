@@ -376,7 +376,7 @@ fn spawn_sender(
                     .find(|t| line.contains(*t));
                 if let Some(tag) = tag {
                     if let Ok(mut e) = errors.lock() {
-                        e.push(line.replacen(tag, "", 1));
+                        e.push(super::ffmpeg::redact_urls(&line.replacen(tag, "", 1)));
                         let excess = e.len().saturating_sub(4);
                         e.drain(..excess);
                     }

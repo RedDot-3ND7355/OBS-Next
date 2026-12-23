@@ -2146,6 +2146,34 @@ impl ObsNextApp {
                     );
                 });
             });
+            // The delay is held in memory: each stream keeps its last
+            // `seconds` of video and audio.
+            if delay.enabled {
+                let kbps: u64 = self
+                    .outputs
+                    .iter()
+                    .filter(|o| o.enabled && matches!(o.sink, OutputSink::Rtmp { .. }))
+                    .map(|o| (o.encoder.bitrate + o.encoder.audio_bitrate) as u64)
+                    .sum();
+                if kbps > 0 {
+                    let mb = kbps * delay.seconds as u64 / 8 / 1000;
+                    let big = mb >= 1000;
+                    let text = if big {
+                        format!(
+                            "Uses about {:.1} GB of memory while streaming at your current bitrate: \
+                             a shorter delay or a lower bitrate uses less.",
+                            mb as f64 / 1000.0
+                        )
+                    } else {
+                        format!("Uses about {mb} MB of memory while streaming.")
+                    };
+                    ui.label(RichText::new(text).font(font(12.0)).color(if big {
+                        WARN
+                    } else {
+                        MUTED
+                    }));
+                }
+            }
             if live {
                 ui.label(
                     RichText::new("Changes apply to the next stream.")

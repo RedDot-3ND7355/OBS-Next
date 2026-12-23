@@ -30,6 +30,9 @@ pub(crate) struct PropsWindow {
     settings: Map<String, Value>,
     loaded: Option<(Option<u64>, u64)>,
     requested: Option<(Option<u64>, Instant)>,
+    /// Asked for settings and still waiting since (cleared once they
+    /// arrive): a long wait shows what to do instead of spinning forever.
+    waiting_since: Option<Instant>,
     dirty: bool,
     last_sent: Option<Instant>,
     last_edit: Option<Instant>,
@@ -45,6 +48,7 @@ impl PropsWindow {
             settings: Map::new(),
             loaded: None,
             requested: None,
+            waiting_since: None,
             dirty: false,
             last_sent: None,
             last_edit: None,
@@ -65,6 +69,7 @@ impl PropsWindow {
             self.source_id = id;
             self.loaded = None;
             self.requested = None;
+            self.waiting_since = None;
             self.settings.clear();
             self.dirty = false;
         }
@@ -75,6 +80,7 @@ impl PropsWindow {
             self.selected = target;
             self.loaded = None;
             self.requested = None;
+            self.waiting_since = None;
             self.settings.clear();
             self.dirty = false;
         }
@@ -218,6 +224,11 @@ impl ObsNextApp {
             if need && !asked_recently {
                 plugin_runtime::request_properties(id, w.selected);
                 w.requested = Some((w.selected, now));
+            }
+            if need {
+                w.waiting_since.get_or_insert(now);
+            } else {
+                w.waiting_since = None;
             }
         }
 
@@ -890,6 +901,36 @@ fn sheet_ui(
                         ui.spinner();
                         ui.label(RichText::new("Loading settings…").color(TEXT_DIM));
                     });
+                    // No answer for a while: the plugin host is busy or
+                    // stuck (a camera's settings wait on the camera, which
+                    // another app may be holding).
+                    if w.waiting_since.is_some_and(|t| t.elapsed() > Duration::from_secs(8)) {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "The plugin host hasn't sent these settings yet. A camera's settings \
+                                 wait for the camera: close other apps using it (Discord, Teams, \
+                                 NVIDIA Broadcast, a browser tab) and try again.",
+                            )
+                            .color(WARN),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Try again").clicked() {
+                                w.requested = None;
+                                w.waiting_since = Some(Instant::now());
+                            }
+                            if ui
+                                .button("Restart the plugin host")
+                                .on_hover_text("Restarts every OBS plugin source (a second or two)")
+                                .clicked()
+                            {
+                                plugin_runtime::restart();
+                                w.requested = None;
+                                w.waiting_since = Some(Instant::now());
+                            }
+                        });
+                    }
                 }
             }
         });

@@ -379,8 +379,11 @@ pub fn popup_menu<R>(
         // Down to the window's bottom edge. Little room below (a button low
         // in the window, like the mixer's): the whole window's height, and
         // the menu is moved up to fit, instead of a tiny scrolling box.
+        // Measured from the button, which stays put: measuring from the
+        // popup (which egui moves to keep on screen) changed the height
+        // every frame, and the menu jumped around.
         let screen = ui.ctx().screen_rect();
-        let below = screen.bottom() - ui.cursor().top() - 20.0;
+        let below = screen.bottom() - resp.rect.bottom() - 24.0;
         let room = if below < 320.0 {
             screen.height() - 32.0
         } else {

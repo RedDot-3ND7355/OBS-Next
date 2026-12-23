@@ -126,6 +126,13 @@ impl ObsNextApp {
                 self.support.updater.check(ctx);
             }
         }
+        // A checked installer starts only once nothing is live: going live
+        // during the download just makes it wait.
+        if let updater::State::Ready(path) = self.support.updater.state() {
+            if !self.is_streaming() && self.record_started.is_none() {
+                self.support.updater.launch(&path);
+            }
+        }
         if matches!(self.support.updater.state(), updater::State::Installing) {
             // The installer takes over: close so it can replace the files.
             self.autosave_scenes(true);
@@ -304,6 +311,7 @@ impl ObsNextApp {
                 format!("Downloading {}%", done * 100 / total)
             }
             updater::State::Downloading(..) => "Downloading…".to_string(),
+            updater::State::Ready(_) => "Update ready".to_string(),
             _ => return,
         };
         if widgets::action_button(
@@ -409,6 +417,12 @@ impl ObsNextApp {
                                 "Downloading the installer…".to_string()
                             });
                         });
+                    }
+                    updater::State::Ready(_) => {
+                        ui.label(
+                            RichText::new("Downloaded and checked. It installs as soon as you stop streaming and recording.")
+                                .color(TEXT_DIM),
+                        );
                     }
                     updater::State::Installing => {
                         ui.label("Starting the installer…");

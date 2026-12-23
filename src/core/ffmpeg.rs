@@ -32,10 +32,58 @@ use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Hide what follows the host in any stream address in `text`, which is
+/// where stream keys are (`rtmp://host/app/KEY`, `srt://host?streamid=KEY`):
+/// FFmpeg names the address in its errors ("rtmp://…/KEY: I/O error").
+pub(crate) fn redact_urls(text: &str) -> String {
+    const SCHEMES: [&str; 8] = [
+        "rtmp://", "rtmps://", "rtmpt://", "srt://", "rist://", "http://", "https://", "udp://",
+    ];
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let Some((at, scheme)) = SCHEMES
+            .iter()
+            .filter_map(|s| lower[i..].find(s).map(|p| (i + p, s.len())))
+            .min_by_key(|&(p, _)| p)
+        else {
+            out.push_str(&text[i..]);
+            break;
+        };
+        // The address runs to whitespace, a quote, or ": " (FFmpeg's error
+        // separator).
+        let rest = &text[at..];
+        let mut end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+            .unwrap_or(rest.len());
+        if let Some(colon) = rest[..end].rfind(':') {
+            if colon > scheme && rest[colon + 1..].starts_with(' ') {
+                end = colon;
+            }
+        }
+        if let Some(colon) = rest[..end].strip_suffix(':') {
+            end = colon.len();
+        }
+        let url = &rest[..end];
+        let host_end = url[scheme..]
+            .find(['/', '?', '#'])
+            .map_or(url.len(), |p| scheme + p);
+        out.push_str(&text[i..at]);
+        out.push_str(&url[..host_end]);
+        if host_end < url.len() {
+            out.push_str("/<hidden>");
+        }
+        i = at + end;
+    }
+    out
+}
+
 /// Built-in encoder sessions' log, `%APPDATA%\\OBS-Next\\encoder.log`
 /// (started fresh each run): FFmpeg's warnings and errors, and the audio
-/// link. Stream keys are left out.
+/// link. Stream keys are left out (addresses are cut after the host).
 pub(crate) fn encoder_log(line: &str) {
+    let line = redact_urls(line);
     use std::sync::OnceLock;
     static FILE: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
     let file = FILE.get_or_init(|| {
@@ -1251,7 +1299,8 @@ fn spawn_session(
                 let Some(tag) = error else {
                     continue;
                 };
-                let line = line.replacen(tag, "", 1);
+                // Shown in the app and kept for the log viewer: no key.
+                let line = redact_urls(&line.replacen(tag, "", 1));
                 if let Ok(mut l) = log.lock() {
                     l.push(line);
                     let excess = l.len().saturating_sub(4);
