@@ -88,6 +88,7 @@ const REQUESTS: &[&str] = &[
     "SetStudioModeEnabled",
     "TriggerStudioModeTransition",
     "SaveSourceScreenshot",
+    "GetSourceScreenshot",
     "GetSceneItemList",
     "GetSceneItemId",
     "GetSceneItemEnabled",
@@ -175,11 +176,161 @@ fn scene_uuid(name: &str) -> String {
     format!("obsnext-scene-{name}")
 }
 
+/// Screenshot image formats (OBS takes Qt's; these are the ones clients use).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ShotFormat {
+    Png,
+    Jpeg,
+}
+
+impl ShotFormat {
+    fn mime(self) -> &'static str {
+        match self {
+            ShotFormat::Png => "image/png",
+            ShotFormat::Jpeg => "image/jpeg",
+        }
+    }
+}
+
+/// `imageFormat` (required, like OBS); for a file, its extension is used
+/// when the format is left out.
+fn shot_format(d: &Value, path: Option<&str>) -> Result<ShotFormat, Reply> {
+    let from_path = path
+        .and_then(|p| std::path::Path::new(p).extension())
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    let Some(f) = str_field(d, "imageFormat")
+        .map(|f| f.to_ascii_lowercase())
+        .or(from_path)
+    else {
+        return Err(Reply::err(status::MISSING_REQUEST_FIELD, "Missing imageFormat"));
+    };
+    match f.as_str() {
+        "png" => Ok(ShotFormat::Png),
+        "jpg" | "jpeg" => Ok(ShotFormat::Jpeg),
+        _ => Err(Reply::err(
+            status::INVALID_REQUEST_FIELD_TYPE,
+            "Unsupported imageFormat (png or jpg)",
+        )),
+    }
+}
+
+/// The size to scale a `w` x `h` screenshot to: OBS's rules (one side
+/// given: the other follows; both: fit inside, keeping the aspect).
+fn shot_size(w: u32, h: u32, want_w: Option<u32>, want_h: Option<u32>) -> (u32, u32) {
+    let (fw, fh) = (w.max(1) as f64, h.max(1) as f64);
+    let s = match (want_w, want_h) {
+        (Some(a), Some(b)) => (a as f64 / fw).min(b as f64 / fh),
+        (Some(a), None) => a as f64 / fw,
+        (None, Some(b)) => b as f64 / fh,
+        (None, None) => return (w, h),
+    };
+    (((fw * s).round() as u32).max(1), ((fh * s).round() as u32).max(1))
+}
+
 fn str_field<'a>(d: &'a Value, key: &str) -> Option<&'a str> {
     d.get(key).and_then(|v| v.as_str())
 }
 
 impl ObsNextApp {
+    /// The canvas showing the screenshot's source: Program, or Preview in
+    /// Studio Mode (the scene there). Other sources aren't drawn alone.
+    fn shot_canvas(&self, d: &Value) -> Result<Canvas, Reply> {
+        let name = str_field(d, "sourceName")
+            .map(str::to_string)
+            .or_else(|| {
+                str_field(d, "sourceUuid")
+                    .map(|u| u.strip_prefix("obsnext-scene-").unwrap_or(u).to_string())
+            })
+            .unwrap_or_default();
+        let scene = |i: Option<usize>| {
+            i.and_then(|i| self.compositor.scenes.get(i))
+                .map(|s| s.name.clone())
+        };
+        let program = scene(self.compositor.program_scene).unwrap_or_default();
+        if name.is_empty() || name == program {
+            return Ok(Canvas::Program);
+        }
+        if self.studio_mode && scene(self.preview_scene).as_deref() == Some(name.as_str()) {
+            return Ok(Canvas::Preview);
+        }
+        if !self.compositor.scenes.iter().any(|s| s.name == name)
+            && self.find_input(&json!({ "inputName": name })).is_err()
+        {
+            return Err(Reply::err(status::RESOURCE_NOT_FOUND, "No source with that name"));
+        }
+        Err(Reply::err(
+            status::INVALID_RESOURCE_STATE,
+            "Only the scene on Program (or on Preview in Studio Mode) can be captured",
+        ))
+    }
+
+    /// A screenshot of `canvas`, scaled as asked (`imageWidth` /
+    /// `imageHeight`, 8-4096) and encoded (`imageCompressionQuality` for
+    /// JPEG: 0-100, -1 = default).
+    fn shot_bytes(&self, canvas: Canvas, d: &Value, format: ShotFormat) -> Result<Vec<u8>, Reply> {
+        let dim = |k: &str| -> Result<Option<u32>, Reply> {
+            match d.get(k).filter(|v| !v.is_null()) {
+                None => Ok(None),
+                Some(v) => match v.as_u64() {
+                    Some(n @ 8..=4096) => Ok(Some(n as u32)),
+                    _ => Err(Reply::err(
+                        status::INVALID_REQUEST_FIELD_TYPE,
+                        format!("{k} must be 8-4096"),
+                    )),
+                },
+            }
+        };
+        let (want_w, want_h) = (dim("imageWidth")?, dim("imageHeight")?);
+        let quality = match d.get("imageCompressionQuality").and_then(|v| v.as_i64()) {
+            None | Some(-1) => 90,
+            Some(q @ 0..=100) => q as u8,
+            Some(_) => {
+                return Err(Reply::err(
+                    status::INVALID_REQUEST_FIELD_TYPE,
+                    "imageCompressionQuality must be -1-100",
+                ))
+            }
+        };
+        let Some(engine) = &self.engine else {
+            return Err(Reply::err(status::GENERIC_ERROR, "No renderer"));
+        };
+        // The renderer writes a PNG; read it back, then scale / convert.
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp = std::env::temp_dir().join(format!(
+            "obs-next-shot-{}-{}.png",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let shot = engine
+            .screenshot_wait(canvas, tmp.clone(), Duration::from_secs(3))
+            .and_then(|p| std::fs::read(&p).map_err(|e| e.to_string()));
+        let _ = std::fs::remove_file(&tmp);
+        let png = shot.map_err(|why| Reply::err(status::REQUEST_PROCESSING_FAILED, why))?;
+        if format == ShotFormat::Png && want_w.is_none() && want_h.is_none() {
+            return Ok(png);
+        }
+        let fail =
+            |e: image::ImageError| Reply::err(status::REQUEST_PROCESSING_FAILED, e.to_string());
+        let mut img =
+            image::load_from_memory_with_format(&png, image::ImageFormat::Png).map_err(fail)?;
+        let (w, h) = shot_size(img.width(), img.height(), want_w, want_h);
+        if (w, h) != (img.width(), img.height()) {
+            img = img.resize_exact(w, h, image::imageops::FilterType::Triangle);
+        }
+        let mut out = std::io::Cursor::new(Vec::new());
+        match format {
+            ShotFormat::Png => img.write_to(&mut out, image::ImageFormat::Png).map_err(fail)?,
+            ShotFormat::Jpeg => {
+                let rgb = img.to_rgb8();
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
+                    .encode_image(&rgb)
+                    .map_err(fail)?;
+            }
+        }
+        Ok(out.into_inner())
+    }
+
     /// Start/stop the server as settings change, answer requests, send events.
     pub(super) fn remote_tick(&mut self, ctx: &Context) {
         let want = self
@@ -819,38 +970,29 @@ impl ObsNextApp {
                 self.transition();
                 Reply::done()
             }
-            // Program only: the source must be the scene on Program (or
-            // Program itself); PNG whatever the format asked for.
+            // The scene on Program (or, in Studio Mode, on Preview), like a
+            // canvas screenshot in OBS: scaled and in the format asked for.
             "SaveSourceScreenshot" => {
                 let Some(path) = str_field(d, "imageFilePath") else {
                     return Reply::err(status::MISSING_REQUEST_FIELD, "Missing imageFilePath");
                 };
-                let name = str_field(d, "sourceName").unwrap_or_default();
-                let program = self
-                    .compositor
-                    .program_scene
-                    .and_then(|i| self.compositor.scenes.get(i))
-                    .map(|s| s.name.clone())
-                    .unwrap_or_default();
-                if !name.is_empty() && name != program {
-                    return Reply::err(
-                        status::INVALID_REQUEST_FIELD_TYPE,
-                        "Only the scene on Program can be captured",
-                    );
+                let format = tryr!(shot_format(d, Some(path)));
+                let canvas = tryr!(self.shot_canvas(d));
+                let bytes = tryr!(self.shot_bytes(canvas, d, format));
+                // Written before the reply, like OBS (clients open the file
+                // right away).
+                match std::fs::write(path, bytes) {
+                    Ok(()) => Reply::done(),
+                    Err(e) => Reply::err(status::REQUEST_PROCESSING_FAILED, e.to_string()),
                 }
-                match &self.engine {
-                    // Written before the reply, like OBS (clients open the file
-                    // right away).
-                    Some(e) => match e.screenshot_wait(
-                        Canvas::Program,
-                        std::path::PathBuf::from(path),
-                        Duration::from_secs(3),
-                    ) {
-                        Ok(_) => Reply::done(),
-                        Err(why) => Reply::err(status::REQUEST_PROCESSING_FAILED, why),
-                    },
-                    None => Reply::err(status::GENERIC_ERROR, "No renderer"),
-                }
+            }
+            "GetSourceScreenshot" => {
+                let format = tryr!(shot_format(d, None));
+                let canvas = tryr!(self.shot_canvas(d));
+                let bytes = tryr!(self.shot_bytes(canvas, d, format));
+                Reply::ok(json!({
+                    "imageData": format!("data:{};base64,{}", format.mime(), websocket::base64(&bytes)),
+                }))
             }
             "GetStudioModeEnabled" => Reply::ok(json!({ "studioModeEnabled": self.studio_mode })),
             "SetStudioModeEnabled" => {
@@ -1254,7 +1396,13 @@ impl ObsNextApp {
                         dst.insert(k.clone(), v.clone());
                     }
                 }
-                src.set_obs_settings(settings);
+                let (id, name) = (src.id, src.name.clone());
+                let type_id = src.obs_origin.as_ref().map(|o| o.type_id.clone());
+                src.set_obs_settings(settings.clone());
+                // An input in several scenes is one source: all its items.
+                if let Some(t) = type_id {
+                    self.share_source_settings(id, &name, &t, &settings);
+                }
                 Reply::done()
             }
             "TriggerMediaInputAction" => {
@@ -1685,5 +1833,27 @@ fn media_state_name(state: i32) -> &'static str {
         6 => "OBS_MEDIA_STATE_ENDED",
         7 => "OBS_MEDIA_STATE_ERROR",
         _ => "OBS_MEDIA_STATE_NONE",
+    }
+}
+
+#[cfg(test)]
+mod shot_tests {
+    use super::*;
+
+    #[test]
+    fn scaling_like_obs() {
+        assert_eq!(shot_size(1920, 1080, None, None), (1920, 1080));
+        assert_eq!(shot_size(1920, 1080, Some(640), None), (640, 360));
+        assert_eq!(shot_size(1920, 1080, None, Some(540)), (960, 540));
+        assert_eq!(shot_size(1920, 1080, Some(400), Some(400)), (400, 225));
+    }
+
+    #[test]
+    fn formats() {
+        let d = json!({ "imageFormat": "JPG" });
+        assert_eq!(shot_format(&d, None).ok(), Some(ShotFormat::Jpeg));
+        assert_eq!(shot_format(&json!({}), Some("C:/a/b.png")).ok(), Some(ShotFormat::Png));
+        assert!(shot_format(&json!({}), None).is_err());
+        assert!(shot_format(&json!({ "imageFormat": "tiff" }), None).is_err());
     }
 }

@@ -278,6 +278,8 @@ impl ObsNextApp {
             }
         }
         let mut refresh = false;
+        // Settings given to a shared source, for its other items.
+        let mut shared_settings: Option<(String, String, Value)> = None;
         if let Some(source) = self.source_by_id(id) {
             for c in changes {
                 match c {
@@ -300,7 +302,13 @@ impl ObsNextApp {
                                     .unwrap_or(true);
                                 source.set_display(index, !cursor);
                             }
-                            None => source.set_obs_settings(v),
+                            None => {
+                                if let Some(o) = &source.obs_origin {
+                                    shared_settings =
+                                        Some((source.name.clone(), o.type_id.clone(), v.clone()));
+                                }
+                                source.set_obs_settings(v);
+                            }
                             Some(f) => source.set_filter_settings(f, v),
                         }
                         refresh = !native; // plugin visibility may depend on values
@@ -318,12 +326,40 @@ impl ObsNextApp {
                 }
             }
         }
+        // The other items of the same source (same name and type, in any
+        // scene) save the same settings: the plugin host already runs them
+        // as one, but each item keeps its own saved copy.
+        if let Some((name, type_id, v)) = shared_settings {
+            self.share_source_settings(id, &name, &type_id, &v);
+        }
         if refresh {
             plugin_runtime::request_properties(id, w.selected);
             w.requested = Some((w.selected, now));
         }
         if open {
             self.props_window = Some(w);
+        }
+    }
+
+    /// Copy `settings` to the saved copies of every other item that shares
+    /// source `id` (same name and plugin type).
+    pub(super) fn share_source_settings(&mut self, id: u64, name: &str, type_id: &str, settings: &Value) {
+        let others = self
+            .compositor
+            .scenes
+            .iter_mut()
+            .chain(self.compositor.groups.iter_mut())
+            .flat_map(|s| s.items.iter_mut())
+            .map(|it| &mut it.source)
+            .filter(|s| {
+                s.id != id
+                    && s.name == name
+                    && s.obs_origin.as_ref().is_some_and(|o| o.type_id == type_id)
+            });
+        for s in others {
+            // Same path as an edit of its own (a window capture's native
+            // capture follows its settings too).
+            s.set_obs_settings(settings.clone());
         }
     }
 }

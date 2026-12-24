@@ -73,7 +73,9 @@ on real hardware · `[ ]` planned
       up-to-date saved list (first run, or after the plugin host was
       rebuilt), so transitions and filters can be picked right away
 - [~] One shared OBS source per name across scenes, like OBS (a webcam is
-      opened once, a browser page runs once, audio isn't doubled)
+      opened once, a browser page runs once, audio isn't doubled). Editing
+      its settings from one scene now saves them for all its items (they
+      used to keep their old copy until edited too).
 - [x] Media (videos), browser, image, window/game capture, webcam and GDI+
       text sources showing in the preview
 
@@ -85,7 +87,7 @@ on real hardware · `[ ]` planned
 - [x] Zero-copy hardware H.264 (Media Foundation: NVENC / AMF / QuickSync),
       falling back to the CPU path
 - [x] Virtual camera (feeds OBS Studio's "OBS Virtual Camera" device;
-      works in regular Discord)
+      works in regular Discord and the "Discord Phoenix" client)
 
 ### 7. Audio
 - [x] Mic and desktop-audio capture, meters, faders, mute
@@ -99,7 +101,11 @@ on real hardware · `[ ]` planned
       media actions, blend modes, media status / seek, virtual camera.
       Tested: transforms, filter list, input settings, media actions, item
       visibility, GetStats (real numbers), SaveSourceScreenshot (replies
-      once the file is written), Get/SetSceneItemBlendMode,
+      once the file is written) and GetSourceScreenshot (base64 image in
+      the reply): the scene on Program, or on Preview in Studio Mode; PNG
+      or JPG (quality), scaled with imageWidth / imageHeight like OBS;
+      SetInputSettings on an input in several scenes saves it for all its
+      items, Get/SetSceneItemBlendMode,
       GetMediaInputStatus, Set/OffsetMediaInputCursor, real `outputBytes`,
       delayed streams report STOPPING then STOPPED once the delay has
       played out. Virtual camera start / stop still to test
@@ -826,12 +832,5 @@ on real hardware · `[ ]` planned
 ---
 
 ## Known issues
-- Virtual camera in the "Discord Phoenix" client: viewers see horizontal
-  streaks and green bands. Regular Discord is fine, so it's that client.
-- Plugins that build Qt docks or windows (they need OBS Studio's main
-  window) aren't supported, by design.
-- A source used in several scenes is shared; editing its settings from one
-  scene item applies to all of them right away, but the other items' saved
-  copies only catch up after they're edited too.
-- Remote-control screenshots (SaveSourceScreenshot) cover the Program
-  scene only; GetSourceScreenshot (base64 image in the reply) isn't there.
+- Remote-control screenshots cover scenes on Program / Preview only (OBS
+  can also capture a single source).

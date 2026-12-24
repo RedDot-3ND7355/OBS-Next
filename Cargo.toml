@@ -25,7 +25,7 @@ ab_glyph = "0.2"
 # Screenshots (PNG).
 png = "0.18"
 # Chat emote images (Twitch PNG; Kick PNG / GIF / WebP, first frame).
-image = { version = "0.25", default-features = false, features = ["png", "gif", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "gif", "webp", "jpeg"] }
 # Chat docks: Twitch / Kick chat over WebSocket (TLS through the OS: SChannel on Windows).
 tungstenite = { version = "0.24", features = ["native-tls"] }
 native-tls = "0.2"
