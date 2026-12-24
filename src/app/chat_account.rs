@@ -136,7 +136,7 @@ fn shell_open(url: &str) {
 }
 
 /// What a moderator can do from the panel.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ModAction {
     Send(String, Option<String>),
     Delete(String),
@@ -156,6 +156,15 @@ pub(crate) enum ModAction {
     Modes(serde_json::Value),
     ClearChat,
     Announce(String),
+    /// From a typed command (/ban, /timeout): by login name. `seconds`
+    /// None bans.
+    BanLogin {
+        login: String,
+        seconds: Option<u32>,
+        reason: String,
+    },
+    /// /unban, /untimeout.
+    UnbanLogin(String),
 }
 
 impl ObsNextApp {
@@ -243,6 +252,21 @@ impl ObsNextApp {
                         .map(|_| "Chat mode changed".into()),
                     ModAction::ClearChat => h.clear_chat().map(|_| "Chat cleared".into()),
                     ModAction::Announce(t) => h.announce(t).map(|_| "Announcement sent".into()),
+                    ModAction::BanLogin {
+                        login,
+                        seconds,
+                        reason,
+                    } => {
+                        let id = h.user_id(login)?;
+                        h.ban(&id, *seconds, reason).map(|_| match seconds {
+                            Some(s) => format!("{login} timed out for {}", duration_label(*s)),
+                            None => format!("{login} banned"),
+                        })
+                    }
+                    ModAction::UnbanLogin(login) => {
+                        let id = h.user_id(login)?;
+                        h.unban(&id).map(|_| format!("{login} unbanned"))
+                    }
                 }
             };
             let result = match run(&helix) {
@@ -365,6 +389,7 @@ impl ObsNextApp {
                     };
                     let m = &mut self.twitch.modes;
                     m.insert("emote-only".into(), get("emote_mode"));
+                    m.insert("r9k".into(), get("unique_chat_mode"));
                     m.insert("subs-only".into(), get("subscriber_mode"));
                     m.insert(
                         "slow".into(),

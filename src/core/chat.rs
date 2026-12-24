@@ -47,16 +47,40 @@ pub struct ChatMessage {
     pub deleted: bool,
     /// Emotes in `text` (shown as images), in order.
     pub emotes: Vec<Emote>,
+    /// Twitch's extras (replies, /me, announcements…).
+    pub extra: Extra,
+}
+
+/// What Twitch tells about a message beyond its text.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Extra {
+    /// "/me": the text is shown in the name's colour.
+    pub action: bool,
+    /// Twitch's `msg-id`: "highlighted-message" (channel points),
+    /// "announcement", "sub", "resub", "subgift", "raid"… ("" for plain).
+    pub kind: String,
+    /// An announcement's colour (PRIMARY, BLUE, GREEN, ORANGE, PURPLE).
+    pub accent: String,
+    /// The message replied to: (its author, its text).
+    pub reply: Option<(String, String)>,
+    /// The sender's first message in this channel.
+    pub first: bool,
+    /// Bits cheered with it.
+    pub bits: u32,
 }
 
 /// An emote inside a message's text: its byte range there, its name and
 /// where its image is.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Emote {
     pub start: usize,
     pub end: usize,
     pub name: String,
     pub url: String,
+    /// Drawn over the emote before it (7TV / BTTV / FFZ overlays).
+    pub zero_width: bool,
+    /// A Unicode emoji (drawn at the text's size, not an emote's).
+    pub emoji: bool,
 }
 
 /// Twitch's `emotes` tag ("25:0-4,12-16/1902:6-10", in characters) as
@@ -94,7 +118,9 @@ fn twitch_emotes(tag: &str, text: &str, offset: usize) -> Vec<Emote> {
                 start: start + offset,
                 end: end + offset,
                 name: text[start..end].to_string(),
-                url: format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/static/dark/2.0"),
+                // "default": animated when the emote is.
+                url: format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/2.0"),
+                ..Default::default()
             });
         }
     }
@@ -111,6 +137,8 @@ fn twitch_emotes(tag: &str, text: &str, offset: usize) -> Vec<Emote> {
     out
 }
 
+// Messages are the big, common case: boxing them would only add work.
+#[allow(clippy::large_enum_variant)]
 pub enum ChatEvent {
     Status(Platform, String),
     Message(ChatMessage),
@@ -119,8 +147,11 @@ pub enum ChatEvent {
     /// A user was timed out or banned (their id); None: chat cleared.
     Cleared(Option<String>),
     /// Twitch chat modes as tags ("slow", "followers-only", "subs-only",
-    /// "emote-only" → value; only the ones that changed).
+    /// "emote-only", "r9k" → value; only the ones that changed).
     RoomState(Vec<(String, String)>),
+    /// The state sent on joining: the Twitch channel's user id (for its
+    /// BTTV / FFZ / 7TV emotes and badges) and its chat modes.
+    RoomBundle(String, Vec<(String, String)>),
 }
 
 /// A running chat connection; dropping it disconnects.
@@ -286,43 +317,66 @@ fn parse_irc(line: &str) -> Option<ChatEvent> {
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| login.to_string());
     let color = tag("color").and_then(|c| parse_hex(&c));
+    // "set/version" ("subscriber/12": which badge image).
     let badges: Vec<String> = tag("badges")
         .unwrap_or_default()
         .split(',')
-        .filter_map(|b| b.split('/').next())
-        .filter(|b| !b.is_empty())
+        .filter(|b| !b.is_empty() && !b.starts_with('/'))
         .map(|b| b.to_lowercase())
         .collect();
     match command {
         "CLEARMSG" => return tag("target-msg-id").map(ChatEvent::Deleted),
         "CLEARCHAT" => return Some(ChatEvent::Cleared(tag("target-user-id"))),
         "ROOMSTATE" => {
-            let modes = ["slow", "followers-only", "subs-only", "emote-only", "r9k"]
-                .iter()
-                .filter_map(|k| tag(k).map(|v| (k.to_string(), v)))
-                .collect();
+            let modes: Vec<(String, String)> =
+                ["slow", "followers-only", "subs-only", "emote-only", "r9k"]
+                    .iter()
+                    .filter_map(|k| tag(k).map(|v| (k.to_string(), v)))
+                    .collect();
+            // The full state (on joining) carries the channel's id.
+            if let Some(id) = tag("room-id").filter(|i| i.chars().all(|c| c.is_ascii_digit())) {
+                if modes.len() >= 4 {
+                    return Some(ChatEvent::RoomBundle(id, modes));
+                }
+            }
             return Some(ChatEvent::RoomState(modes));
         }
         _ => {}
     }
     let emote_tag = tag("emotes").unwrap_or_default();
+    let mut extra = Extra {
+        kind: tag("msg-id").unwrap_or_default(),
+        accent: tag("msg-param-color").unwrap_or_default(),
+        first: tag("first-msg").as_deref() == Some("1"),
+        bits: tag("bits").and_then(|b| b.parse().ok()).unwrap_or(0),
+        reply: tag("reply-parent-display-name")
+            .filter(|n| !n.is_empty())
+            .map(|n| (n, tag("reply-parent-msg-body").unwrap_or_default())),
+        ..Default::default()
+    };
     let (text, event, emotes) = match command {
         "PRIVMSG" => {
             // "/me" actions arrive wrapped in \x01ACTION … \x01.
-            let t = text
+            let action = text
                 .strip_prefix("\u{1}ACTION ")
-                .and_then(|t| t.strip_suffix('\u{1}'))
-                .unwrap_or(text);
+                .and_then(|t| t.strip_suffix('\u{1}'));
+            extra.action = action.is_some();
+            let t = action.unwrap_or(text);
             (t.to_string(), false, twitch_emotes(&emote_tag, t, 0))
         }
         "USERNOTICE" => {
-            let system = tag("system-msg").unwrap_or_default();
-            if text.is_empty() {
-                (system, true, Vec::new())
+            // Announcements are the moderator's own words, not an event.
+            if extra.kind == "announcement" {
+                (text.to_string(), false, twitch_emotes(&emote_tag, text, 0))
             } else {
-                let head = format!("{system} — ");
-                let emotes = twitch_emotes(&emote_tag, text, head.len());
-                (format!("{head}{text}"), true, emotes)
+                let system = tag("system-msg").unwrap_or_default();
+                if text.is_empty() {
+                    (system, true, Vec::new())
+                } else {
+                    let head = format!("{system} — ");
+                    let emotes = twitch_emotes(&emote_tag, text, head.len());
+                    (format!("{head}{text}"), true, emotes)
+                }
             }
         }
         _ => return None,
@@ -339,6 +393,7 @@ fn parse_irc(line: &str) -> Option<ChatEvent> {
         user_id: tag("user-id").unwrap_or_default(),
         deleted: false,
         emotes,
+        extra,
     }))
 }
 
@@ -491,6 +546,7 @@ fn kick_session(
                 let sender = &data["sender"];
                 let (text, emotes) = kick_text(data["content"].as_str().unwrap_or_default());
                 ChatMessage {
+                    extra: Default::default(),
                     platform: Platform::Kick,
                     user: sender["username"].as_str().unwrap_or("?").to_string(),
                     color: sender["identity"]["color"].as_str().and_then(parse_hex),
@@ -514,6 +570,7 @@ fn kick_session(
             }
             "App\\Events\\SubscriptionEvent" | "App\\Events\\GiftedSubscriptionsEvent" => {
                 ChatMessage {
+                    extra: Default::default(),
                     platform: Platform::Kick,
                     user: data["username"]
                         .as_str()
@@ -566,6 +623,8 @@ fn kick_text(t: &str) -> (String, Vec<Emote>) {
                 out.push_str(name);
                 if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) && !name.is_empty() {
                     emotes.push(Emote {
+                        zero_width: false,
+                        emoji: false,
                         start,
                         end: out.len(),
                         name: name.to_string(),
@@ -596,7 +655,7 @@ mod tests {
         assert_eq!(m.user, "Some One");
         assert_eq!(m.text, "hello there");
         assert_eq!(m.color, Some([255, 69, 0]));
-        assert_eq!(m.badges, vec!["moderator", "subscriber"]);
+        assert_eq!(m.badges, vec!["moderator/1", "subscriber/12"]);
     }
 
     #[test]

@@ -191,6 +191,11 @@ impl Helix {
         }
     }
 
+    /// A GET on Helix (`path` after /helix/).
+    pub fn get(&self, path: &str) -> Result<serde_json::Value, String> {
+        self.call("GET", path, None)
+    }
+
     /// A user's id from their login name.
     pub fn user_id(&self, login: &str) -> Result<String, String> {
         let v = self.call("GET", &format!("users?login={}", form_encode(login)), None)?;

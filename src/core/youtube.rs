@@ -265,6 +265,8 @@ fn text_of(t: &Value) -> (String, Vec<Emote>) {
             .filter(|u| u.starts_with("https://"));
         if let Some(url) = url {
             emotes.push(Emote {
+                zero_width: false,
+                emoji: false,
                 start,
                 end: out.len(),
                 name: name.to_string(),
@@ -310,6 +312,7 @@ fn message(r: &Value, event: bool, head: Option<String>, body: &Value) -> ChatMe
         .map(|us| std::time::UNIX_EPOCH + Duration::from_micros(us))
         .unwrap_or_else(std::time::SystemTime::now);
     ChatMessage {
+        extra: Default::default(),
         platform: Platform::YouTube,
         user: r["authorName"]["simpleText"]
             .as_str()

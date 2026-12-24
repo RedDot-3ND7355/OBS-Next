@@ -63,6 +63,11 @@ what still needs testing, and what's planned.
 
 GPL-2.0-or-later (to stay compatible with the OBS ecosystem).
 
+Emoji in chat are [Twemoji](https://github.com/jdecked/twemoji) graphics,
+© Twitter, Inc. and other contributors, licensed under
+[CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/). Chat emotes and
+badges come from Twitch, BetterTTV, FrankerFaceZ and 7TV.
+
 ---
 
 This project is independent and not affiliated with the official OBS Project.

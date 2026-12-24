@@ -3,6 +3,7 @@ pub mod audio_bus;
 pub mod audio_devices;
 pub mod capture;
 pub mod chat;
+pub mod chat_extras;
 pub mod composite;
 pub mod crash;
 pub mod encode;

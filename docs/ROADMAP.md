@@ -717,7 +717,30 @@ on real hardware · `[ ]` planned
       and secret in Credential Manager, refreshed when expired): send and
       reply in Kick chat (Twitch / Kick picker by the typing box when signed
       in to both), right-click a Kick message: delete, time out (minutes,
-      1–10080), ban, unban. Help → "Kick chat" guide. [ ]
+      1–10080), ban, unban. Help → "Kick chat" guide.
+      [x] Native Twitch chat (like Twitch's own chat and the StreamElements
+      dock): Twitch's look by default (Settings → Chat → Look → "Start
+      from": Twitch's look / Simple). Badge images (Helix when signed in,
+      else api.ivr.fi; label fallback), Twitch's default name colours for
+      viewers without one. Emotes: Twitch's (animated when they are), and
+      the channel's and everyone's BTTV, FFZ and 7TV emotes (zero-width
+      ones drawn over the one before); animated GIF / WebP (≤60 frames,
+      only repainting when a frame changes; "Animated" off = first
+      frame); emoji as Twemoji images (skin tones, ZWJ sequences, flags,
+      keycaps). Replies ("Replying to @x: …"), /me in the name colour,
+      announcements (their colour), highlighted messages, first-time
+      chatters, cheers, mentions of you (red tint). Signed in: delete /
+      time out (10 min) / ban icons on each message (Settings → "Mod
+      icons"); chat mode chips (Slow 30 s, Followers 10 min, Subs-only,
+      Emote-only, Unique chat; click to turn off); gear menu with slow
+      (3–120 s), followers-only (any … 3 months), subs / emote-only /
+      unique chat, "Announce what's typed", chat commands, "Clear chat for
+      everyone…" (asks first). Commands typed in the box: /ban, /unban,
+      /timeout (10m, 1h, 2d…), /untimeout, /slow, /slowoff, /followers,
+      /followersoff, /subscribers, /emoteonly, /uniquechat (and …off),
+      /clear, /announce, /help. Emote picker (this channel / everyone /
+      emoji, with search) and Tab completion of emote names and @names.
+      [ ]
       user cards (account age, follow date, past messages); pinned
       messages, polls, predictions
       Spacing: gaps between badges and before the name, small text
