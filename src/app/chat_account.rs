@@ -23,13 +23,15 @@ pub(crate) struct Account {
     pub login: String,
     pub user_id: String,
     tokens: Tokens,
+    /// What the sign-in allows (older sign-ins lack the dashboard's).
+    pub scopes: Vec<String>,
     /// The chat's channel id (Helix needs it), once looked up.
     pub broadcaster: Option<String>,
 }
 
 enum Done {
     Device(Result<DeviceCode, String>),
-    SignedIn(Result<(Tokens, String, String), String>),
+    SignedIn(Result<Checked, String>),
     /// Tokens were refreshed during a call.
     Tokens(Tokens),
     Broadcaster(String, Result<String, String>),
@@ -79,14 +81,17 @@ fn load_tokens() -> Option<Tokens> {
     })
 }
 
-/// Validate (refreshing if expired): (tokens, login, user id).
-fn check(client_id: &str, t: Tokens) -> Result<(Tokens, String, String), String> {
-    match twitch::validate(&t.access) {
-        Ok((login, id)) => Ok((t, login, id)),
+/// A checked sign-in: (tokens, login, user id, scopes).
+type Checked = (Tokens, String, String, Vec<String>);
+
+/// Validate (refreshing if expired).
+fn check(client_id: &str, t: Tokens) -> Result<Checked, String> {
+    match twitch::validate_scopes(&t.access) {
+        Ok((login, id, scopes)) => Ok((t, login, id, scopes)),
         Err(e) if e == "expired" => {
             let fresh = twitch::refresh(client_id, &t.refresh)?;
-            let (login, id) = twitch::validate(&fresh.access)?;
-            Ok((fresh, login, id))
+            let (login, id, scopes) = twitch::validate_scopes(&fresh.access)?;
+            Ok((fresh, login, id, scopes))
         }
         Err(e) => Err(e),
     }
@@ -210,6 +215,54 @@ impl ObsNextApp {
         })
     }
 
+    /// Helix as the signed-in user on their own channel (the dashboard
+    /// panels: stats, activity, stream information), read-only chat or not.
+    pub(super) fn twitch_own_helix(&self) -> Option<Helix> {
+        let a = self.twitch.account.as_ref()?;
+        Some(Helix {
+            client_id: self.twitch_client_id(),
+            access: a.tokens.access.clone(),
+            me: a.user_id.clone(),
+            broadcaster: a.user_id.clone(),
+        })
+    }
+
+    /// The refresh token (for workers that refresh on their own).
+    pub(super) fn twitch_tokens(&self) -> Option<Tokens> {
+        self.twitch.account.as_ref().map(|a| a.tokens.clone())
+    }
+
+    /// Tokens refreshed by a worker: keep and store them.
+    pub(super) fn twitch_set_tokens(&mut self, t: Tokens) {
+        if let Some(a) = self.twitch.account.as_mut() {
+            if a.tokens.access != t.access {
+                save_tokens(&t);
+                a.tokens = t;
+            }
+        }
+    }
+
+    /// What the dashboard panels can't do with this sign-in (it's from
+    /// before they asked for more): the scopes' descriptions.
+    pub(super) fn twitch_missing(&self) -> Vec<&'static str> {
+        let Some(a) = &self.twitch.account else {
+            return Vec::new();
+        };
+        twitch::DASH_SCOPES
+            .iter()
+            .filter(|(scope, _)| !a.scopes.iter().any(|s| s == scope))
+            .map(|(_, what)| *what)
+            .collect()
+    }
+
+    /// Whether this sign-in has `scope`.
+    pub(super) fn twitch_has(&self, scope: &str) -> bool {
+        self.twitch
+            .account
+            .as_ref()
+            .is_some_and(|a| a.scopes.iter().any(|s| s == scope))
+    }
+
     /// Run a chat / moderation action on a worker (refreshing the tokens
     /// once if Twitch says they expired).
     pub(super) fn twitch_action(&mut self, action: ModAction) {
@@ -271,7 +324,11 @@ impl ObsNextApp {
             };
             let result = match run(&helix) {
                 Err(e) if e.to_lowercase().contains("oauth") || e.contains("401") => {
-                    match twitch::refresh(&helix.client_id, &refresh) {
+                    let failed = Tokens {
+                        access: helix.access.clone(),
+                        refresh: refresh.clone(),
+                    };
+                    match twitch::refresh_once(&helix.client_id, &failed) {
                         Ok(t) => {
                             let h = Helix {
                                 access: t.access.clone(),
@@ -336,24 +393,20 @@ impl ObsNextApp {
                     self.twitch.flow = Flow::Idle;
                     self.twitch.note = Some((format!("Twitch sign-in: {e}"), Instant::now()));
                 }
-                Done::SignedIn(Ok((tokens, login, user_id))) => {
+                Done::SignedIn(Ok((tokens, login, user_id, scopes))) => {
                     save_tokens(&tokens);
                     self.twitch.flow = Flow::Idle;
                     self.twitch.account = Some(Account {
                         login: login.clone(),
                         user_id,
                         tokens,
+                        scopes,
                         broadcaster: None,
                     });
                     self.twitch.note =
                         Some((format!("Signed in to Twitch as {login}"), Instant::now()));
                 }
-                Done::Tokens(t) => {
-                    save_tokens(&t);
-                    if let Some(a) = self.twitch.account.as_mut() {
-                        a.tokens = t;
-                    }
-                }
+                Done::Tokens(t) => self.twitch_set_tokens(t),
                 // A lookup for a channel that has changed since: dropped
                 // (the current one is looked up instead).
                 Done::Broadcaster(channel, _)

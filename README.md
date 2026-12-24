@@ -45,7 +45,9 @@ Working today: GPU compositor with OBS-style transforms, nested scenes and
 groups, Studio Mode, multi-output streaming/recording (FFmpeg plus zero-copy
 hardware H.264), OBS scene-collection import, OBS plugin sources through the
 plugin host (properties, filters, audio), hotkeys, an obs-websocket v5
-compatible server, pop-out panels, profiles and collections.
+compatible server, pop-out panels, profiles and collections, native Twitch
+chat with moderation, and Twitch Stats / Activity Feed / Stream Information
+panels (no browser docks needed).
 
 See **[docs/ROADMAP.md](docs/ROADMAP.md)** for the full list of what's done,
 what still needs testing, and what's planned.

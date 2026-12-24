@@ -312,7 +312,12 @@ impl ObsNextApp {
             .iter()
             .map(|s| s.name.clone())
             .collect();
-        let channels: Vec<String> = self.mixer.sources.iter().map(|s| s.name.clone()).collect();
+        let mut channels: Vec<String> = Vec::new();
+        for s in &self.mixer.sources {
+            if !channels.contains(&s.name) {
+                channels.push(s.name.clone());
+            }
+        }
         settings_card(ui, "Rules", |ui| {
             ui.label(
                 RichText::new(
@@ -641,7 +646,7 @@ fn action_list(
                             .changed();
                     }
                     HotkeyAction::Mute(c) | HotkeyAction::Unmute(c) => {
-                        changed |= pick(ui, "Chat channel", (id, k, "channel"), c, channels);
+                        changed |= pick(ui, "Audio channel", (id, k, "channel"), c, channels);
                     }
                     _ => {}
                 }

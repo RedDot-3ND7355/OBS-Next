@@ -781,6 +781,32 @@ on real hardware · `[ ]` planned
       register a Twitch app (public client, redirect http://localhost) and
       sign in, with buttons to the developer console and Settings → Chat
       (which links back to it), plus what common errors mean
+- [~] Twitch dashboard panels (menu → Panels), for the signed-in account's
+      own channel, like StreamElements' docks: **Twitch Stats** (live or
+      offline, uptime, viewers and the peak, followers and new ones this
+      session, subscribers and sub points, people in chat, category,
+      newest follower; every 30 s while open), **Activity Feed** (follows,
+      subs and resubs with their message, gifted subs, cheers, raids with a
+      Shout out button, channel point redemptions, going live / offline,
+      title or category changes, as they happen through EventSub over
+      WebSocket; filter chips, sample entries to try it, kept between runs
+      in `activity-feed.json`) and **Stream Information** (title with its
+      140-character count, category search, tags with Twitch's rules,
+      language, content classification, branded content; Save sends only
+      what changed). Twitch doesn't let apps change the go-live
+      notification: the panel links to the Stream Manager. Sign-ins from
+      before these panels lack their scopes: each panel says what signing
+      in again adds. Expired tokens are refreshed once for everyone (the
+      chat and the panels share it: Twitch's refresh tokens work once).
+      Tested on a real channel (stats, stream information, EventSub with
+      the old sign-in's 4 event types) and with a local EventSub server
+      (every event kind, a repeated message dropped, `session_reconnect`).
+      Saving stream information, subs, chatters and the other 6 event
+      types still to be checked after signing in again
+- [x] Hotkeys page with two mixer channels of the same name (an audio
+      device and a capture source both called "game"): one entry for the
+      name ("2 channels"), and its mute / push-to-talk hotkeys act on both
+      (they only reached the first); the clashing-ID warning is gone
 
 ### H. Performance (beat OBS)
 - [~] No stutter with floating panels / in Settings: windows are presented

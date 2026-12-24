@@ -39,6 +39,7 @@ mod stats;
 mod support;
 mod thumbs;
 mod tools;
+mod twitch_panels;
 mod top_bar;
 mod vertical;
 mod video;
@@ -77,11 +78,14 @@ pub enum Panel {
     Stats,
     Chat,
     Vertical,
+    TwitchStats,
+    ActivityFeed,
+    StreamInfo,
 }
 
 impl Panel {
     /// Panels the user can show / hide from the main menu.
-    pub const DOCKABLE: [Panel; 8] = [
+    pub const DOCKABLE: [Panel; 11] = [
         Panel::Scenes,
         Panel::Sources,
         Panel::AudioMixer,
@@ -90,6 +94,9 @@ impl Panel {
         Panel::Stats,
         Panel::Chat,
         Panel::Vertical,
+        Panel::TwitchStats,
+        Panel::ActivityFeed,
+        Panel::StreamInfo,
     ];
 
     fn title(&self) -> &'static str {
@@ -103,6 +110,9 @@ impl Panel {
             Panel::Stats => "Stats",
             Panel::Chat => "Chat",
             Panel::Vertical => "Vertical",
+            Panel::TwitchStats => "Twitch Stats",
+            Panel::ActivityFeed => "Activity Feed",
+            Panel::StreamInfo => "Stream Information",
         }
     }
 }
@@ -491,6 +501,8 @@ pub struct ObsNextApp {
     chat: chat::ChatState,
     /// Twitch sign-in (sending and moderating from the Chat panel).
     twitch: chat_account::TwitchAccount,
+    /// Twitch Stats / Activity Feed / Stream Information.
+    dash: twitch_panels::Dash,
     kick: kick_account::KickAccount,
     twitch_lookup_pending: bool,
     /// Scenes being recorded on their own right now (ISO).
@@ -705,6 +717,7 @@ impl ObsNextApp {
             vertical: Default::default(),
             keep_all_loaded: false,
             twitch: Default::default(),
+            dash: Default::default(),
             kick: Default::default(),
             twitch_lookup_pending: false,
             hotkeys: hotkeys::Hotkeys::default(),
@@ -2847,6 +2860,7 @@ impl eframe::App for ObsNextApp {
         self.hotkeys_tick(ctx);
         self.chat_tick();
         self.twitch_tick();
+        self.dash_tick(ctx);
         self.kick_tick();
         self.automation_tick();
         self.sync_monitoring();
@@ -3004,6 +3018,9 @@ impl TabViewer for ObsNextApp {
             Panel::Stats => self.stats_panel(ui),
             Panel::Chat => self.chat_panel(ui),
             Panel::Vertical => self.vertical_panel(ui),
+            Panel::TwitchStats => self.twitch_stats_panel(ui),
+            Panel::ActivityFeed => self.activity_feed_panel(ui),
+            Panel::StreamInfo => self.stream_info_panel(ui),
         }
     }
 

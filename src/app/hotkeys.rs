@@ -106,8 +106,11 @@ impl ObsNextApp {
         }
     }
 
+    /// Mute / unmute every channel with this name (two can share one, e.g.
+    /// an audio device and a capture source both called "game"; hotkeys
+    /// address channels by name).
     fn set_muted(&mut self, channel: &str, muted: bool) {
-        if let Some(src) = self.mixer.sources.iter_mut().find(|s| s.name == channel) {
+        for src in self.mixer.sources.iter_mut().filter(|s| s.name == channel) {
             if src.muted != muted {
                 src.muted = muted;
                 src.sync_gain();
@@ -225,7 +228,7 @@ impl ObsNextApp {
                     Some(action.clone())
                 };
             }
-            if current.is_some() && ui.small_button("✕").on_hover_text("Clear").clicked() {
+            if current.is_some() && ui.small_button("×").on_hover_text("Clear").clicked() {
                 self.bind(action.clone(), None);
             }
         });
@@ -361,10 +364,24 @@ impl ObsNextApp {
         });
         ui.add_space(14.0);
 
-        let channels: Vec<String> = self.mixer.sources.iter().map(|s| s.name.clone()).collect();
+        // Each name once: hotkeys address channels by name, so channels that
+        // share one share its hotkeys (and two headers with one name would
+        // clash).
+        let mut channels: Vec<(String, usize)> = Vec::new();
+        for s in &self.mixer.sources {
+            match channels.iter_mut().find(|(n, _)| *n == s.name) {
+                Some((_, count)) => *count += 1,
+                None => channels.push((s.name.clone(), 1)),
+            }
+        }
         settings_card(ui, "Audio", |ui| {
-            for c in &channels {
-                egui::CollapsingHeader::new(RichText::new(c).color(TEXT))
+            for (c, count) in &channels {
+                let label = if *count > 1 {
+                    format!("{c}  ({count} channels)")
+                } else {
+                    c.clone()
+                };
+                egui::CollapsingHeader::new(RichText::new(label).color(TEXT))
                     .id_salt(("hk_audio", c))
                     .show(ui, |ui| {
                         grid(
@@ -388,9 +405,12 @@ impl ObsNextApp {
             .scenes
             .iter()
             .map(|s| {
-                let mut names: Vec<String> =
-                    s.items.iter().map(|it| it.source.name.clone()).collect();
-                names.dedup();
+                let mut names: Vec<String> = Vec::new();
+                for it in &s.items {
+                    if !names.contains(&it.source.name) {
+                        names.push(it.source.name.clone());
+                    }
+                }
                 (s.name.clone(), names)
             })
             .collect();

@@ -330,8 +330,15 @@ impl ObsNextApp {
             ));
         }
 
-        // Tiles flow into as many columns as fit, and wrap their text, so
-        // a narrow panel stacks them instead of cutting them off.
+        stat_tiles(ui, &tiles);
+    }
+}
+
+/// Label / value tiles that flow into as many columns as fit and wrap
+/// their text, so a narrow panel stacks them instead of cutting them off
+/// (the Stats and Twitch Stats panels).
+pub(super) fn stat_tiles(ui: &mut egui::Ui, tiles: &[(String, String, egui::Color32)]) {
+    {
         let gap = 16.0;
         let avail = ui.available_width().max(60.0);
         let cols = (((avail + gap) / (TILE_MIN + gap)).floor() as usize).max(1);

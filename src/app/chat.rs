@@ -1542,7 +1542,8 @@ impl ObsNextApp {
                     RichText::new(
                         "Sign in to type in chat and moderate from the panel: reply, delete messages, \
                          time out, ban / unban, slow / followers / subs / emote-only modes, clear chat \
-                         and announcements (as the streamer or one of their moderators). Your password \
+                         and announcements (as the streamer or one of their moderators), and fill the \
+                         Twitch Stats, Activity Feed and Stream Information panels. Your password \
                          never goes through OBS Next: you enter a code on twitch.tv, and the sign-in is \
                          kept in Windows Credential Manager.",
                     )

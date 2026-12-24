@@ -7,10 +7,27 @@
 
 use super::http::{form_encode, request};
 
-/// Chat, and moderating it (as the broadcaster or one of its moderators).
+/// Chat, and moderating it (as the broadcaster or one of its moderators);
+/// then the dashboard panels: Twitch Stats, Activity Feed and Stream
+/// Information (see `DASH_SCOPES`).
 pub const SCOPES: &str = "chat:read chat:edit user:read:chat user:write:chat \
      moderator:manage:banned_users moderator:manage:chat_messages \
-     moderator:manage:chat_settings moderator:manage:announcements";
+     moderator:manage:chat_settings moderator:manage:announcements \
+     channel:manage:broadcast moderator:read:followers channel:read:subscriptions \
+     bits:read channel:read:redemptions moderator:read:chatters \
+     moderator:manage:shoutouts channel:manage:polls channel:manage:predictions";
+
+/// What each dashboard scope is for (a sign-in from before they were
+/// asked for lacks them: the panels say what signing in again adds).
+pub const DASH_SCOPES: [(&str, &str); 7] = [
+    ("channel:manage:broadcast", "editing your stream information"),
+    ("moderator:read:followers", "followers"),
+    ("channel:read:subscriptions", "subscribers"),
+    ("bits:read", "cheers"),
+    ("channel:read:redemptions", "channel point redemptions"),
+    ("moderator:read:chatters", "chatter count"),
+    ("moderator:manage:shoutouts", "shoutouts"),
+];
 
 #[derive(Clone, Debug)]
 pub struct DeviceCode {
@@ -118,9 +135,27 @@ pub fn refresh(client_id: &str, refresh: &str) -> Result<Tokens, String> {
     })
 }
 
-/// Who the token belongs to: (login, user id). Err("expired") when it
-/// needs refreshing.
-pub fn validate(access: &str) -> Result<(String, String), String> {
+/// The last refresh: (the access token it replaced, what it gave).
+static LATEST: std::sync::Mutex<Option<(String, Tokens)>> = std::sync::Mutex::new(None);
+
+/// New tokens after `failed`'s access token was refused. Twitch's refresh
+/// tokens work once, so workers that hit an expired token at the same time
+/// share one refresh: whoever comes second gets the tokens the first got.
+pub fn refresh_once(client_id: &str, failed: &Tokens) -> Result<Tokens, String> {
+    let mut latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((from, t)) = latest.as_ref() {
+        if *from == failed.access {
+            return Ok(t.clone());
+        }
+    }
+    let fresh = refresh(client_id, &failed.refresh)?;
+    *latest = Some((failed.access.clone(), fresh.clone()));
+    Ok(fresh)
+}
+
+/// Who the token belongs to: (login, user id, the scopes the user
+/// allowed). Err("expired") when it needs refreshing.
+pub fn validate_scopes(access: &str) -> Result<(String, String, Vec<String>), String> {
     let auth = format!("OAuth {access}");
     let r = request(
         "GET",
@@ -135,10 +170,25 @@ pub fn validate(access: &str) -> Result<(String, String), String> {
         return Err(r.error());
     }
     let v = r.json();
+    let scopes = v["scopes"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| s.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
     Ok((
         v["login"].as_str().unwrap_or_default().into(),
         v["user_id"].as_str().unwrap_or_default().into(),
+        scopes,
     ))
+}
+
+/// A Helix call failed because the access token expired (refresh, retry).
+pub fn is_expired(e: &str) -> bool {
+    let e = e.to_lowercase();
+    e.contains("invalid oauth token") || e == "http 401" || e == "expired"
 }
 
 /// Sign out: the token stops working.
@@ -293,6 +343,128 @@ impl Helix {
             Some(changes),
         )?;
         Ok(v["data"][0].clone())
+    }
+
+    // ---- Dashboard (the broadcaster's own channel) ----
+
+    /// The live stream, if live: viewer_count, started_at, game_name, title.
+    pub fn stream(&self) -> Result<Option<serde_json::Value>, String> {
+        let v = self.call("GET", &format!("streams?user_id={}", self.broadcaster), None)?;
+        Ok(v["data"].get(0).cloned())
+    }
+
+    /// Channel information: title, game_id / game_name, tags,
+    /// broadcaster_language, content_classification_labels,
+    /// is_branded_content.
+    pub fn channel(&self) -> Result<serde_json::Value, String> {
+        let v = self.call(
+            "GET",
+            &format!("channels?broadcaster_id={}", self.broadcaster),
+            None,
+        )?;
+        Ok(v["data"][0].clone())
+    }
+
+    /// Change channel information (only the fields given).
+    pub fn set_channel(&self, changes: serde_json::Value) -> Result<(), String> {
+        self.call(
+            "PATCH",
+            &format!("channels?broadcaster_id={}", self.broadcaster),
+            Some(changes),
+        )
+        .map(|_| ())
+    }
+
+    /// Follower count, and the newest follower (name) when allowed to see
+    /// the list (moderator:read:followers).
+    pub fn followers(&self) -> Result<(u64, Option<String>), String> {
+        let v = self.call(
+            "GET",
+            &format!("channels/followers?broadcaster_id={}&first=1", self.broadcaster),
+            None,
+        )?;
+        Ok((
+            v["total"].as_u64().unwrap_or(0),
+            v["data"][0]["user_name"].as_str().map(String::from),
+        ))
+    }
+
+    /// Subscriber count and sub points (channel:read:subscriptions).
+    pub fn subscribers(&self) -> Result<(u64, u64), String> {
+        let v = self.call(
+            "GET",
+            &format!("subscriptions?broadcaster_id={}&first=1", self.broadcaster),
+            None,
+        )?;
+        Ok((
+            v["total"].as_u64().unwrap_or(0),
+            v["points"].as_u64().unwrap_or(0),
+        ))
+    }
+
+    /// People in chat (moderator:read:chatters).
+    pub fn chatters(&self) -> Result<u64, String> {
+        let v = self.call("GET", &format!("chat/chatters?{}&first=1", self.q()), None)?;
+        Ok(v["total"].as_u64().unwrap_or(0))
+    }
+
+    /// Categories matching `query`: (id, name).
+    pub fn search_categories(&self, query: &str) -> Result<Vec<(String, String)>, String> {
+        let v = self.call(
+            "GET",
+            &format!("search/categories?query={}&first=10", form_encode(query)),
+            None,
+        )?;
+        Ok(v["data"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|c| {
+                        (
+                            c["id"].as_str().unwrap_or_default().to_string(),
+                            c["name"].as_str().unwrap_or_default().to_string(),
+                        )
+                    })
+                    .filter(|(id, _)| !id.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// Content classification labels: (id, name, description).
+    pub fn classification_labels(&self) -> Result<Vec<(String, String, String)>, String> {
+        let v = self.call("GET", "content_classification_labels?locale=en-US", None)?;
+        Ok(v["data"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|c| {
+                        let s = |k: &str| c[k].as_str().unwrap_or_default().to_string();
+                        (s("id"), s("name"), s("description"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// Shout out another channel (moderator:manage:shoutouts).
+    pub fn shoutout(&self, to_user_id: &str) -> Result<(), String> {
+        self.call(
+            "POST",
+            &format!(
+                "chat/shoutouts?from_broadcaster_id={}&to_broadcaster_id={}&moderator_id={}",
+                self.broadcaster,
+                form_encode(to_user_id),
+                self.me
+            ),
+            None,
+        )
+        .map(|_| ())
+    }
+
+    /// Subscribe a WebSocket session to an EventSub event.
+    pub fn eventsub_subscribe(&self, body: serde_json::Value) -> Result<(), String> {
+        self.call("POST", "eventsub/subscriptions", Some(body)).map(|_| ())
     }
 
     pub fn announce(&self, text: &str) -> Result<(), String> {

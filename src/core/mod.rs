@@ -31,6 +31,7 @@ pub mod secrets;
 pub mod stream_delay;
 pub mod trainer_overlay;
 pub mod transform;
+pub mod eventsub;
 pub mod twitch;
 pub mod updater;
 pub mod video;
