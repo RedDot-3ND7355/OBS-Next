@@ -475,6 +475,11 @@ impl Bench {
                 gpu.iter().map(|g| g.1).fold(0.0, f64::max)
             );
         }
+        if let Ok(p) = crate::core::gpu::GPU_PRIORITY.lock() {
+            if !p.is_empty() {
+                s += &format!("GPU priority:      {p}\n");
+            }
+        }
         s += &format!(
             "Frame time:        {:.2} ms average, {:.2} ms worst\n",
             mean(body.iter().map(|r| r.render.avg_interval_ms)),

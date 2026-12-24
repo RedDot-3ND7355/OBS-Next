@@ -483,7 +483,10 @@ fn spawn_render(
 ) -> Option<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("render".into())
-        .spawn(move || render_loop(compositor, shared, ctx))
+        .spawn(move || {
+            super::gpu_priority::raise_thread();
+            render_loop(compositor, shared, ctx)
+        })
         .ok()
 }
 

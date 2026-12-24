@@ -46,6 +46,32 @@ const OBS_SOURCE_CAP_DISABLED: u32 = 1 << 10;
 struct ModuleFailureInfo {
     failed_modules: *mut *mut c_char,
     count: usize,
+    /// Streamlabs' libobs only (it writes it; OBS's leaves it alone).
+    _failures: *mut c_void,
+}
+
+/// The libobs is Streamlabs Desktop's ("32.1.1sl33"): a fork with a few
+/// structs laid out differently (`obs_video_info`), set once at start.
+static STREAMLABS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn is_streamlabs_version(v: &str) -> bool {
+    // Digits and dots, then "sl" and the fork's own number.
+    v.split_once("sl")
+        .is_some_and(|(base, rest)| {
+            !base.is_empty()
+                && base.chars().all(|c| c.is_ascii_digit() || c == '.')
+                && rest.chars().all(|c| c.is_ascii_digit())
+        })
+}
+
+/// Streamlabs Desktop's layout: libobs, `obs-plugins/64bit` and `data/`
+/// side by side (OBS Studio: `bin/64bit` two levels below them).
+fn install_root(obs_dir: &Path) -> Option<PathBuf> {
+    if obs_dir.join("obs-plugins").is_dir() {
+        Some(obs_dir.to_path_buf())
+    } else {
+        obs_dir.parent().and_then(|p| p.parent()).map(Path::to_path_buf)
+    }
 }
 
 type ObsModule = c_void;
@@ -136,6 +162,8 @@ struct Obs {
     add_disabled_module: Option<unsafe extern "C" fn(*const c_char)>,
     version: unsafe extern "C" fn() -> *const c_char,
     add_module_path: unsafe extern "C" fn(*const c_char, *const c_char),
+    /// libobs's own data (effects) from another folder (OBS 30+).
+    add_data_path: Option<unsafe extern "C" fn(*const c_char)>,
     load_all_modules2: Option<unsafe extern "C" fn(*mut ModuleFailureInfo)>,
     load_all_modules: unsafe extern "C" fn(),
     failure_free: Option<unsafe extern "C" fn(*mut ModuleFailureInfo)>,
@@ -181,6 +209,7 @@ impl Obs {
             add_disabled_module: sym(&lib, "obs_add_disabled_module").ok(),
             version: sym(&lib, "obs_get_version_string")?,
             add_module_path: sym(&lib, "obs_add_module_path")?,
+            add_data_path: sym(&lib, "obs_add_data_path").ok(),
             load_all_modules2: sym(&lib, "obs_load_all_modules2").ok(),
             load_all_modules: sym(&lib, "obs_load_all_modules")?,
             failure_free: sym(&lib, "obs_module_failure_info_free").ok(),
@@ -579,6 +608,23 @@ unsafe fn boot(
         }
         let locale = CString::new("en-US").unwrap();
         let config_c = CString::new(config.to_string_lossy().as_bytes()).unwrap_or_default();
+        let version = cstr((obs.version)());
+        if is_streamlabs_version(&version) {
+            STREAMLABS.store(true, std::sync::atomic::Ordering::Relaxed);
+            log_line(&format!("obs-next: Streamlabs libobs {version}"));
+        }
+        // libobs looks for its effects in ../../data/libobs; Streamlabs'
+        // sits in data/libobs next to it.
+        let beside = obs_dir.join("data").join("libobs");
+        if beside.is_dir() {
+            if let Some(add) = obs.add_data_path {
+                let mut p = beside.to_string_lossy().replace('\\', "/");
+                p.push('/');
+                if let Ok(c) = CString::new(p) {
+                    add(c.as_ptr());
+                }
+            }
+        }
         if !(obs.startup)(locale.as_ptr(), config_c.as_ptr(), std::ptr::null_mut()) {
             return Err("libobs failed to start".into());
         }
@@ -618,6 +664,7 @@ unsafe fn boot(
                 let mut info = ModuleFailureInfo {
                     failed_modules: std::ptr::null_mut(),
                     count: 0,
+                    _failures: std::ptr::null_mut(),
                 };
                 load2(&mut info);
                 for i in 0..info.count {
@@ -711,7 +758,7 @@ unsafe fn load_missing_modules(obs: &Obs, obs_dir: &Path, report: &mut HostRepor
 
     // (name, dll, data dir)
     let mut candidates: Vec<(String, PathBuf, PathBuf)> = Vec::new();
-    if let Some(root) = obs_dir.parent().and_then(|p| p.parent()) {
+    if let Some(root) = install_root(obs_dir) {
         // OBS 33+: each built-in plugin has its own folder under <OBS>/core
         // (core/<name>/... <name>.dll, data in core/<name>/data).
         let core = root.join("core");
@@ -1160,6 +1207,7 @@ mod live {
 
     // libobs structs / constants (obs.h, graphics.h, video-io.h).
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct VideoInfo {
         graphics_module: *const c_char,
         fps_num: u32,
@@ -1174,6 +1222,131 @@ mod live {
         colorspace: i32,
         range: i32,
         scale_type: i32,
+    }
+
+    /// Streamlabs' `obs_video_info`: `initialized` first, `fps_type` after
+    /// the frame rate.
+    #[repr(C)]
+    struct VideoInfoSl {
+        initialized: bool,
+        graphics_module: *const c_char,
+        fps_num: u32,
+        fps_den: u32,
+        fps_type: u32,
+        base_width: u32,
+        base_height: u32,
+        output_width: u32,
+        output_height: u32,
+        output_format: i32,
+        adapter: u32,
+        gpu_conversion: bool,
+        colorspace: i32,
+        range: i32,
+        scale_type: i32,
+    }
+
+    /// Streamlabs' libobs gives an encoder audio only when its video comes
+    /// from one of libobs's registered canvases (audio is mixed per canvas):
+    /// each output's video settings get one (`obs_create_video_info`).
+    /// Removing one restarts all of libobs's video, so they're kept and
+    /// reused by settings: (settings, canvas, in use).
+    static SL_CANVASES: Mutex<Vec<([u32; 11], usize, bool)>> = Mutex::new(Vec::new());
+
+    fn sl_key(v: &VideoInfo) -> [u32; 11] {
+        [
+            v.fps_num,
+            v.fps_den,
+            v.base_width,
+            v.base_height,
+            v.output_width,
+            v.output_height,
+            v.output_format as u32,
+            v.adapter,
+            v.colorspace as u32,
+            v.range as u32,
+            v.scale_type as u32,
+        ]
+    }
+
+    unsafe fn sl_canvas_acquire(v: &VideoInfo) -> Option<usize> {
+        let key = sl_key(v);
+        let mut pool = SL_CANVASES.lock().ok()?;
+        if let Some(e) = pool.iter_mut().find(|e| e.0 == key && !e.2) {
+            e.2 = true;
+            return Some(e.1);
+        }
+        let lib = libloading::Library::new("obs.dll").ok()?;
+        let create: libloading::Symbol<unsafe extern "C" fn() -> *mut VideoInfoSl> =
+            lib.get(b"obs_create_video_info\0").ok()?;
+        let ovi = create();
+        if ovi.is_null() {
+            return None;
+        }
+        // libobs's own (managed) block, in its layout. Not `initialized`:
+        // that would make libobs render it as a canvas of its own too.
+        std::ptr::write(
+            ovi,
+            VideoInfoSl {
+                initialized: false,
+                graphics_module: v.graphics_module,
+                fps_num: v.fps_num,
+                fps_den: v.fps_den,
+                fps_type: 1,
+                base_width: v.base_width,
+                base_height: v.base_height,
+                output_width: v.output_width,
+                output_height: v.output_height,
+                output_format: v.output_format,
+                adapter: v.adapter,
+                gpu_conversion: v.gpu_conversion,
+                colorspace: v.colorspace,
+                range: v.range,
+                scale_type: v.scale_type,
+            },
+        );
+        log_line(&format!(
+            "obs-next: Streamlabs canvas {}x{} → {}x{} for outputs",
+            v.base_width, v.base_height, v.output_width, v.output_height
+        ));
+        pool.push((key, ovi as usize, true));
+        Some(ovi as usize)
+    }
+
+    fn sl_canvas_release(canvas: usize) {
+        if let Ok(mut pool) = SL_CANVASES.lock() {
+            if let Some(e) = pool.iter_mut().find(|e| e.1 == canvas) {
+                e.2 = false;
+            }
+        }
+    }
+
+    impl VideoInfo {
+        /// For libobs, in its own layout. Never freed: Streamlabs' libobs
+        /// keeps the pointer a view's mix was made with (OBS copies it).
+        fn leak_for_libobs(self) -> *mut c_void {
+            if STREAMLABS.load(std::sync::atomic::Ordering::Relaxed) {
+                Box::into_raw(Box::new(VideoInfoSl {
+                    initialized: false,
+                    graphics_module: self.graphics_module,
+                    fps_num: self.fps_num,
+                    fps_den: self.fps_den,
+                    // What Streamlabs' own canvases use.
+                    fps_type: 1,
+                    base_width: self.base_width,
+                    base_height: self.base_height,
+                    output_width: self.output_width,
+                    output_height: self.output_height,
+                    output_format: self.output_format,
+                    adapter: self.adapter,
+                    gpu_conversion: self.gpu_conversion,
+                    colorspace: self.colorspace,
+                    range: self.range,
+                    scale_type: self.scale_type,
+                })) as *mut c_void
+            } else {
+                Box::into_raw(Box::new(self)) as *mut c_void
+            }
+        }
     }
     #[repr(C)]
     struct AudioInfo {
@@ -1402,6 +1575,8 @@ mod live {
         format: i32,
         samples_per_sec: u32,
         timestamp: u64,
+        /// Streamlabs' libobs reads it; OBS's struct ends before it.
+        dec_frame_pts: i64,
     }
 
     // ---- Audio feeds: filters on OBS Next's mixer channels ----------------
@@ -1511,6 +1686,7 @@ mod live {
                 format: AUDIO_FORMAT_FLOAT,
                 samples_per_sec: rate.max(8_000),
                 timestamp: unsafe { now() },
+                dec_frame_pts: 0,
             };
             FILTERED_FRAMES.with(|f| f.set(0));
             unsafe { output(source as P, &audio) };
@@ -2308,7 +2484,7 @@ mod live {
     /// captures, filters) refuse to load without a graphics subsystem.
     pub(super) unsafe fn reset_av(dir: &Path, cfg: &Config) -> Result<(), String> {
         let lib = libloading::Library::new(dir.join("obs.dll")).map_err(|e| e.to_string())?;
-        let reset_video: unsafe extern "C" fn(*mut VideoInfo) -> i32 =
+        let reset_video: unsafe extern "C" fn(*mut c_void) -> i32 =
             sym(&lib, "obs_reset_video")?;
         let reset_audio: unsafe extern "C" fn(*const AudioInfo) -> bool =
             sym(&lib, "obs_reset_audio")?;
@@ -2332,7 +2508,7 @@ mod live {
             .map_err(|e| e.to_string())?;
         let module: &'static CString = Box::leak(Box::new(module));
         let _ = GRAPHICS_MODULE.set(module.as_ptr() as usize);
-        let mut video = VideoInfo {
+        let video = VideoInfo {
             graphics_module: module.as_ptr(),
             fps_num: cfg.fps.max(1),
             fps_den: cfg.fps_den.max(1),
@@ -2347,7 +2523,7 @@ mod live {
             range: COLOR_RANGE.load(std::sync::atomic::Ordering::Relaxed),
             scale_type: SCALE_TYPE.load(std::sync::atomic::Ordering::Relaxed),
         };
-        match reset_video(&mut video) {
+        match reset_video(video.leak_for_libobs()) {
             0 => Ok(()),
             code => Err(format!("libobs couldn't start video (error {code})")),
         }
@@ -2725,7 +2901,7 @@ mod live {
         view_create: Option<unsafe extern "C" fn() -> P>,
         view_destroy: Option<unsafe extern "C" fn(P)>,
         view_set_source: Option<unsafe extern "C" fn(P, u32, P)>,
-        view_add2: Option<unsafe extern "C" fn(P, *mut VideoInfo) -> P>,
+        view_add2: Option<unsafe extern "C" fn(P, *mut c_void) -> P>,
         view_remove: Option<unsafe extern "C" fn(P)>,
         video_encoder_create: Option<unsafe extern "C" fn(Cs, Cs, P, P) -> P>,
         audio_encoder_create: Option<unsafe extern "C" fn(Cs, Cs, P, usize, P) -> P>,
@@ -2833,6 +3009,9 @@ mod live {
         failure: Option<String>,
         /// Bytes written, as last sent to OBS Next.
         bytes_sent: u64,
+        /// Streamlabs' libobs: the canvas its view's video uses (from
+        /// `sl_canvas_acquire`; 0: none).
+        sl_canvas: usize,
     }
     unsafe impl Send for OutputSession {}
 
@@ -2963,6 +3142,9 @@ mod live {
                 set(o.view, 0, std::ptr::null_mut());
             }
             call(api.view_destroy, o.view);
+        }
+        if o.sl_canvas != 0 {
+            sl_canvas_release(o.sl_canvas);
         }
     }
 
@@ -3136,6 +3318,7 @@ mod live {
             saved_seen: 0,
             failure: None,
             bytes_sent: 0,
+            sl_canvas: 0,
         };
         // Built step by step; anything that fails frees what was made.
         let built: Result<(), String> = (|| {
@@ -3145,7 +3328,7 @@ mod live {
                 return Err("couldn't create a video view".into());
             }
             view_set_source(o.view, 0, feed);
-            let mut ovi = VideoInfo {
+            let ovi = VideoInfo {
                 graphics_module: GRAPHICS_MODULE.get().map_or(std::ptr::null(), |&p| p as Cs),
                 fps_num: spec.fps_num.max(1),
                 fps_den: spec.fps_den.max(1),
@@ -3160,7 +3343,13 @@ mod live {
                 range: COLOR_RANGE.load(std::sync::atomic::Ordering::Relaxed),
                 scale_type: SCALE_TYPE.load(std::sync::atomic::Ordering::Relaxed),
             };
-            let video = view_add2(o.view, &mut ovi);
+            let ovi_ptr = if STREAMLABS.load(std::sync::atomic::Ordering::Relaxed) {
+                o.sl_canvas = sl_canvas_acquire(&ovi).ok_or("Streamlabs' libobs couldn't make a canvas")?;
+                o.sl_canvas as *mut c_void
+            } else {
+                ovi.leak_for_libobs()
+            };
+            let video = view_add2(o.view, ovi_ptr);
             if video.is_null() {
                 return Err("libobs couldn't make the output's video".into());
             }
@@ -3377,6 +3566,57 @@ mod live {
     }
 
     /// Every 500 ms: report state changes, and free outputs that ended.
+    /// OBSNEXT_HOST_DIAG=1: every 2 s, what libobs and the outputs did
+    /// (frames rendered / lagged, frames and bytes per output, audio feeds
+    /// active), into the log. For looking into a libobs that misbehaves.
+    unsafe fn diag_outputs(outputs: &HashMap<u64, OutputSession>) {
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("OBSNEXT_HOST_DIAG").is_some()) {
+            return;
+        }
+        let Ok(mut last) = LAST.lock() else { return };
+        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2)) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+        let Ok(lib) = libloading::Library::new("obs.dll") else { return };
+        let total: Option<libloading::Symbol<unsafe extern "C" fn() -> u32>> =
+            lib.get(b"obs_get_total_frames\0").ok();
+        let lagged: Option<libloading::Symbol<unsafe extern "C" fn() -> u32>> =
+            lib.get(b"obs_get_lagged_frames\0").ok();
+        let out_frames: Option<libloading::Symbol<unsafe extern "C" fn(P) -> i32>> =
+            lib.get(b"obs_output_get_total_frames\0").ok();
+        let out_bytes: Option<libloading::Symbol<unsafe extern "C" fn(P) -> u64>> =
+            lib.get(b"obs_output_get_total_bytes\0").ok();
+        let src_active: Option<libloading::Symbol<unsafe extern "C" fn(P) -> bool>> =
+            lib.get(b"obs_source_active\0").ok();
+        let enc_active: Option<libloading::Symbol<unsafe extern "C" fn(P) -> bool>> =
+            lib.get(b"obs_encoder_active\0").ok();
+        let mut line = format!(
+            "obs-next diag: frames {} lagged {}",
+            total.map_or(0, |f| f()),
+            lagged.map_or(0, |f| f())
+        );
+        for (id, o) in outputs {
+            line += &format!(
+                "; output {id}: frames {} bytes {} venc {}",
+                out_frames.as_ref().map_or(-1, |f| f(o.output)),
+                out_bytes.as_ref().map_or(0, |f| f(o.output)),
+                enc_active.as_ref().is_some_and(|f| f(o.video_encoder)),
+            );
+        }
+        if let Ok(feeds) = audio_feeds().lock() {
+            for (id, &src) in feeds.iter() {
+                line += &format!(
+                    "; audio feed {id} active {}",
+                    src_active.as_ref().is_some_and(|f| f(src as P))
+                );
+            }
+        }
+        log_line(&line);
+    }
+
     unsafe fn watch_outputs(st: &State) {
         use plugin_protocol::OutputState;
         let api = &st.api.out;
@@ -3388,6 +3628,7 @@ mod live {
             return;
         };
         let mut ended: Vec<(u64, Option<String>)> = Vec::new();
+        diag_outputs(&outputs);
         for (&id, o) in outputs.iter_mut() {
             let is_active = active(o.output);
             // Bytes written (obs-websocket outputBytes), also while a
@@ -4541,5 +4782,18 @@ mod live {
                 Err("OBS transitions need Windows (Direct3D 11) for now".into())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod streamlabs_tests {
+    use super::*;
+
+    #[test]
+    fn tells_streamlabs_libobs_apart() {
+        assert!(is_streamlabs_version("32.1.1sl33"));
+        assert!(!is_streamlabs_version("33.0.3"));
+        assert!(!is_streamlabs_version("31.0.0-beta1"));
+        assert!(!is_streamlabs_version("sl"));
     }
 }

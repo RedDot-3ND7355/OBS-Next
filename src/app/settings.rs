@@ -1438,8 +1438,9 @@ impl ObsNextApp {
         settings_card(ui, "OBS Studio install", |ui| {
             ui.label(
                 RichText::new(
-                    "Your OBS plugins run in a separate helper process using libobs from your OBS Studio install — \
-                     if a plugin crashes, OBS Next and your stream keep going.",
+                    "Your OBS plugins run in a separate helper process using libobs from your OBS Studio install \
+                     (or Streamlabs Desktop's, when OBS Studio isn't installed) — if a plugin crashes, OBS Next \
+                     and your stream keep going.",
                 )
                 .color(TEXT_DIM),
             );
@@ -1454,8 +1455,11 @@ impl ObsNextApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(match &detected {
+                        Some(d) if crate::core::plugin_host::is_streamlabs(d) => {
+                            format!("Streamlabs Desktop · {}", d.display())
+                        }
                         Some(d) => d.display().to_string(),
-                        None => "OBS Studio not found".to_string(),
+                        None => "Neither OBS Studio nor Streamlabs Desktop found".to_string(),
                     })
                     .color(if detected.is_some() { TEXT } else { WARN }),
                 );
@@ -1570,7 +1574,7 @@ impl ObsNextApp {
 
         if pick {
             if let Some(dir) = rfd::FileDialog::new()
-                .set_title("Choose your OBS Studio folder")
+                .set_title("Choose your OBS Studio (or Streamlabs Desktop) folder")
                 .pick_folder()
             {
                 match crate::core::plugin_host::resolve_obs_dir(&dir) {
@@ -1581,7 +1585,7 @@ impl ObsNextApp {
                         rescan = true;
                     }
                     None => {
-                        self.notify("That folder doesn't contain OBS Studio (obs.dll not found)")
+                        self.notify("That folder doesn't contain OBS Studio or Streamlabs Desktop (obs.dll not found)")
                     }
                 }
             }

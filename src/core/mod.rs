@@ -11,6 +11,7 @@ pub mod engine;
 pub mod ffmpeg;
 pub mod global_input;
 pub mod gpu;
+pub mod gpu_priority;
 pub mod hotkeys;
 pub mod http;
 pub mod input_overlay;

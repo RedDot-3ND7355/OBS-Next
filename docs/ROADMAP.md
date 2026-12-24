@@ -50,6 +50,15 @@ on real hardware · `[ ]` planned
 - [x] Mixer channels (volume, mute)
 - [x] Profile → outputs (service, server, key, bitrate, encoder)
 
+- [x] A game in focus doesn't freeze OBS Next (NVIDIA especially): the
+      GPU scheduling priority is raised as OBS Studio does (realtime with
+      hardware-accelerated GPU scheduling off, high with it on; shown in
+      Stats → copy report), the render thread runs above normal, and the
+      waits for the GPU (hardware encoders, plugin host, screenshots) poll
+      instead of holding wgpu's lock that every submit (the interface's
+      too) needs. Tested on AMD: hardware-encoder recording 312 frames in
+      10.4 s, none skipped; screenshots. Not tested on an NVIDIA GPU
+
 ### 5. Plugin host (OBS plugin compatibility)
 - [x] Helper process loads `obs.dll` and the plugins, lists them
       (Settings → Plugins)
@@ -59,6 +68,20 @@ on real hardware · `[ ]` planned
 - [x] Built-in OBS plugins loaded by the helper itself, from OBS 33's
       `core/<plugin>/` folders as well as the older `obs-plugins/64bit`; a per-plugin load report goes into
       `plugin-host.log` (Settings → Plugins → Open plugin log)
+- [x] Streamlabs Desktop's libobs (its fork, "32.1.1sl33") when OBS
+      Studio isn't installed (found on its own; or pick the Streamlabs OBS
+      folder in Settings → Plugins, which says which one is used). Its
+      layout and the structs it changed (`obs_video_info`,
+      `obs_source_audio`, the module failure list) are handled; its audio
+      goes only to encoders whose video comes from one of its registered
+      canvases, so each output's video settings get one (kept and reused:
+      removing one restarts all its video). Everything works as with OBS
+      Studio's: plugin sources, filters, transitions, audio filters on
+      mixer channels, its encoders and outputs. Tested without OBS Studio
+      in reach: media, color, text and browser sources; a recording and an
+      RTMP stream at once through its x264, both 1080p with sound at the
+      same level as with OBS Studio's libobs; audio filters 10 s in, 10 s
+      back. `OBSNEXT_HOST_DIAG=1` logs what libobs's outputs do every 2 s
 - [x] Properties window generated from `obs_properties` (checkboxes,
       sliders, text, file/folder pickers, lists, colors, fonts, buttons, groups)
 - [x] OBS filters on plugin sources: add, remove, enable, edit, reorder

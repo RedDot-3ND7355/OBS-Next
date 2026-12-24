@@ -21,6 +21,73 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// What `gpu_priority::raise` set (shown in support info).
+pub static GPU_PRIORITY: Mutex<String> = Mutex::new(String::new());
+
+/// Wait for the GPU by polling, until `done` (or `limit` passes).
+///
+/// Not `device.poll(Maintain::Wait)`: wgpu holds the device's fence lock for
+/// the whole of that wait, and every `queue.submit` (the UI's too) needs it.
+/// When the GPU runs other work first (a game in focus gets the GPU's
+/// priority, NVIDIA's drivers especially), such a wait took the interface
+/// down with it. Here the lock is only taken for each quick poll.
+pub(crate) fn wait_gpu(
+    device: &wgpu::Device,
+    mut done: impl FnMut() -> bool,
+    limit: std::time::Duration,
+) -> bool {
+    let start = std::time::Instant::now();
+    let mut spins = 0u32;
+    loop {
+        let _ = device.poll(wgpu::Maintain::Poll);
+        if done() {
+            return true;
+        }
+        if start.elapsed() >= limit {
+            return false;
+        }
+        // Usually done within a millisecond: spin briefly, then nap.
+        if spins < 64 {
+            spins += 1;
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(250));
+        }
+    }
+}
+
+/// Wait (as `wait_gpu`) for everything submitted to `queue` so far.
+pub(crate) fn wait_queue(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    limit: std::time::Duration,
+) -> bool {
+    let flag = Arc::new(AtomicBool::new(false));
+    let f = flag.clone();
+    queue.on_submitted_work_done(move || f.store(true, Ordering::Release));
+    wait_gpu(device, || flag.load(Ordering::Acquire), limit)
+}
+
+/// Wait (as `wait_gpu`) for a `map_async` whose callback sends its result.
+fn wait_mapped(
+    device: &wgpu::Device,
+    rx: &std::sync::mpsc::Receiver<bool>,
+    limit: std::time::Duration,
+) -> bool {
+    let mut result = None;
+    wait_gpu(
+        device,
+        || {
+            if let Ok(r) = rx.try_recv() {
+                result = Some(r);
+            }
+            result.is_some()
+        },
+        limit,
+    );
+    result.unwrap_or(false)
+}
+
 /// sRGB format: sampling decodes to linear, writing re-encodes, so colours pass
 /// through untouched and blending happens in linear light.
 const CANVAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -1013,6 +1080,12 @@ impl GpuCompositor {
         if let Ok(mut luid) = ADAPTER_LUID.lock() {
             *luid = interop.as_ref().map(|i| i.adapter_luid());
         }
+        // A game in focus mustn't starve the compositor (see gpu_priority).
+        let prio = super::gpu_priority::raise(interop.as_ref().map(|i| i.adapter_luid()));
+        eprintln!("GPU priority: {prio}");
+        if let Ok(mut p) = GPU_PRIORITY.lock() {
+            *p = prio;
+        }
 
         let draw_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("draw quads"),
@@ -1368,7 +1441,9 @@ impl GpuCompositor {
         if hw_slot.is_some() || fed || !self.iso_hw_slots.is_empty() {
             // The encoder / plugin host read these from another API (D3D11),
             // so the copies must be complete before they look.
-            let _ = self.device.poll(wgpu::Maintain::Wait);
+            if !wait_queue(&self.device, &self.queue, std::time::Duration::from_secs(2)) {
+                eprintln!("GPU busy for 2 s (another program has its priority?)");
+            }
         }
 
         for t in self.iso.values() {
@@ -1474,8 +1549,7 @@ impl GpuCompositor {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r.is_ok());
         });
-        let _ = self.device.poll(wgpu::Maintain::Wait);
-        if !rx.recv().unwrap_or(false) {
+        if !wait_mapped(&self.device, &rx, std::time::Duration::from_secs(5)) {
             return None;
         }
         let mut out = Vec::with_capacity((w * h * 4) as usize);
@@ -1536,8 +1610,7 @@ impl GpuCompositor {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r.is_ok());
         });
-        let _ = device.poll(wgpu::Maintain::Wait);
-        if !rx.recv().unwrap_or(false) {
+        if !wait_mapped(device, &rx, std::time::Duration::from_secs(3)) {
             return None;
         }
         let mut out = Vec::with_capacity((w * h * 4) as usize);

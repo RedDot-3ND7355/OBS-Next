@@ -32,9 +32,30 @@ fn obs_dll_name() -> &'static str {
 /// Folder containing obs.dll (OBS's `bin/64bit`), if `dir` is an OBS install
 /// root or that folder itself.
 pub fn resolve_obs_dir(dir: &Path) -> Option<PathBuf> {
-    [dir.to_path_buf(), dir.join("bin").join("64bit")]
-        .into_iter()
-        .find(|d| d.join(obs_dll_name()).exists())
+    [
+        dir.to_path_buf(),
+        dir.join("bin").join("64bit"),
+        // Streamlabs Desktop: its libobs (obs-studio-node).
+        streamlabs_libobs(dir),
+    ]
+    .into_iter()
+    .find(|d| d.join(obs_dll_name()).exists())
+}
+
+/// `obs_dir` is Streamlabs Desktop's libobs (not OBS Studio's).
+pub fn is_streamlabs(obs_dir: &Path) -> bool {
+    obs_dir
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("obs-studio-node"))
+}
+
+/// Where Streamlabs Desktop keeps libobs under its install folder.
+fn streamlabs_libobs(install: &Path) -> PathBuf {
+    install
+        .join("resources")
+        .join("app.asar.unpacked")
+        .join("node_modules")
+        .join("obs-studio-node")
 }
 
 /// Look for an installed OBS Studio in the usual places.
@@ -48,6 +69,8 @@ pub fn find_obs_install() -> Option<PathBuf> {
     for var in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
         if let Some(pf) = std::env::var_os(var) {
             candidates.push(PathBuf::from(&pf).join("obs-studio"));
+            // Only when OBS Studio isn't installed (its comes first).
+            candidates.push(PathBuf::from(&pf).join("Streamlabs OBS"));
             candidates.push(
                 PathBuf::from(&pf)
                     .join("Steam")
