@@ -794,9 +794,14 @@ on real hardware · `[ ]` planned
       /followersoff, /subscribers, /emoteonly, /uniquechat (and …off),
       /clear, /announce, /help. Emote picker (this channel / everyone /
       emoji, with search) and Tab completion of emote names and @names.
-      [ ]
-      user cards (account age, follow date, past messages); pinned
-      messages, polls, predictions
+      [x] User cards: click a chatter's name (or right-click → User
+      card…): their badges, when the account was made, when they followed
+      the channel (your own channel; needs the new sign-in), their bio,
+      their messages this session, Copy name / Open channel / Shout out,
+      and time out / ban / unban when signed in. Tested with a local chat
+      server: the card loaded the account's date and bio from Twitch and
+      listed only that chatter's 3 messages. [ ] Pinned messages (Twitch
+      has no public API for them yet), polls, predictions
 - [~] Help → "Twitch chat: sign in to type and moderate": the steps to
       register a Twitch app (public client, redirect http://localhost) and
       sign in, with buttons to the developer console and Settings → Chat

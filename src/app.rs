@@ -16,6 +16,7 @@ mod splash;
 mod canvas_edit;
 mod chat;
 mod chat_account;
+mod chat_card;
 mod edit;
 mod emotes;
 mod floating;

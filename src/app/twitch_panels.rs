@@ -170,6 +170,11 @@ struct Live {
 }
 
 /// "2026-12-24T03:04:05Z" → Unix seconds.
+pub(super) fn unix_of(s: &str) -> Option<u64> {
+    parse_time(s)
+}
+
+/// "2026-12-24T03:04:05Z" → Unix seconds.
 fn parse_time(s: &str) -> Option<u64> {
     let (date, time) = s.split_once('T')?;
     let mut d = date.split('-').map(|p| p.parse::<i64>().ok());
@@ -238,6 +243,8 @@ enum Msg {
     Note(Result<String, String>),
     /// EventSub's token refresh failed: sign in again.
     RefreshFailed(String),
+    /// A chat user card's details (their id).
+    Card(String, Result<super::chat_card::CardInfo, String>),
 }
 
 /// A worker's Helix: refreshes an expired token once and goes on with the
@@ -554,7 +561,40 @@ impl ObsNextApp {
         });
     }
 
-    fn dash_shoutout(&mut self, user_id: String, user: String) {
+    /// Load a chat user card's details; false when not signed in.
+    pub(super) fn dash_card_fetch(&mut self, user_id: String, room: Option<String>) -> bool {
+        let Some(mut w) = self.dash_worker() else { return false };
+        std::thread::spawn(move || {
+            let r = w.run(|h| h.get(&format!("users?id={user_id}"))).and_then(|v| {
+                let u = &v["data"][0];
+                if u.is_null() {
+                    return Err("This account is gone (deleted or banned by Twitch)".into());
+                }
+                let s = |k: &str| u[k].as_str().unwrap_or("").to_string();
+                let follow = match &room {
+                    Some(room) => w
+                        .run(|h| {
+                            h.get(&format!(
+                                "channels/followers?broadcaster_id={room}&user_id={user_id}"
+                            ))
+                        })
+                        .map(|f| f["data"][0]["followed_at"].as_str().map(String::from)),
+                    None => Err("no channel".into()),
+                };
+                Ok(super::chat_card::CardInfo {
+                    login: s("login"),
+                    created: s("created_at"),
+                    bio: s("description").trim().to_string(),
+                    kind: s("broadcaster_type"),
+                    follow,
+                })
+            });
+            let _ = w.tx.send(Msg::Card(user_id, r));
+        });
+        true
+    }
+
+    pub(super) fn dash_shoutout(&mut self, user_id: String, user: String) {
         let Some(mut w) = self.dash_worker() else { return };
         std::thread::spawn(move || {
             let r = w
@@ -568,6 +608,11 @@ impl ObsNextApp {
         let d = &mut self.dash;
         match m {
             Msg::Tokens(t) => self.twitch_set_tokens(t),
+            Msg::Card(id, r) => {
+                if let Some(c) = self.chat.card.as_mut().filter(|c| c.user_id == id) {
+                    c.info = Some(r);
+                }
+            }
             Msg::Stream(Ok(live)) => {
                 match &live {
                     Some(l) => d.peak = d.peak.max(l.viewers),

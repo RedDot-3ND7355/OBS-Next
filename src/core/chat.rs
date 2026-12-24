@@ -257,7 +257,12 @@ pub fn twitch(channel: &str, tx: Sender<ChatEvent>) -> ChatClient {
 }
 
 fn twitch_session(channel: &str, stop: &AtomicBool, tx: &Sender<ChatEvent>) -> Result<(), String> {
-    let (mut ws, _) = tungstenite::connect("wss://irc-ws.chat.twitch.tv:443")
+    // OBSNEXT_IRC_URL: a local test server instead (tests only).
+    let url = std::env::var("OBSNEXT_IRC_URL")
+        .ok()
+        .filter(|u| u.starts_with("ws://127.0.0.1:"))
+        .unwrap_or_else(|| "wss://irc-ws.chat.twitch.tv:443".into());
+    let (mut ws, _) = tungstenite::connect(url.as_str())
         .map_err(|e| format!("can't reach Twitch chat: {e}"))?;
     set_timeout(&mut ws);
     let nick = format!("justinfan{}", 10000 + std::process::id() % 80000);

@@ -166,7 +166,9 @@ pub(crate) struct ChatState {
     /// Where the typing box sends (signed in to both Twitch and Kick).
     pub send_to: Platform,
     /// The Twitch channel's id (from joining its chat).
-    room_id: Option<String>,
+    pub(super) room_id: Option<String>,
+    /// A chatter's card, open.
+    pub(super) card: Option<super::chat_card::Card>,
     /// BTTV / FFZ / 7TV: everyone's emotes and the channel's.
     pub(crate) third_global: EmoteMap,
     pub(crate) third_channel: EmoteMap,
@@ -213,6 +215,7 @@ impl Default for ChatState {
             emotes: Default::default(),
             send_to: Platform::Twitch,
             room_id: None,
+            card: None,
             third_global: EmoteMap::new(),
             third_channel: EmoteMap::new(),
             global_asked: false,
@@ -911,6 +914,7 @@ impl ObsNextApp {
             Platform::YouTube => false,
         };
         let mut actions: Vec<(Platform, ModAction)> = Vec::new();
+        let mut open_card: Option<ChatMessage> = None;
         let mut reply: Option<Option<(String, String, Platform)>> = None;
         let mut notices: Vec<String> = Vec::new();
         self.chat.emotes.animate = style.animated;
@@ -972,6 +976,7 @@ impl ObsNextApp {
                     let (resp, click) =
                         message_row(ui, m, &style, Some(&mut self.chat.emotes), &rc);
                     match click {
+                        Some(RowClick::Name) => open_card = Some(m.clone()),
                         Some(RowClick::Delete) if !m.id.is_empty() => {
                             actions.push((m.platform, ModAction::Delete(m.id.clone())));
                         }
@@ -995,6 +1000,12 @@ impl ObsNextApp {
                     resp.context_menu(|ui| {
                         ui.label(RichText::new(&m.user).font(font_sb(13.0)));
                         ui.separator();
+                        if (!m.user_id.is_empty() || m.platform != Platform::Twitch)
+                            && ui.button("User card…").clicked()
+                        {
+                            open_card = Some(m.clone());
+                            ui.close_menu();
+                        }
                         if may(m.platform) && !m.id.is_empty() && ui.button("Reply").clicked() {
                             reply = Some(Some((m.id.clone(), m.user.clone(), m.platform)));
                             ui.close_menu();
@@ -1272,6 +1283,10 @@ impl ObsNextApp {
         for n in notices {
             self.chat_notice(n);
         }
+        if let Some(m) = open_card {
+            self.open_chat_card(&m);
+        }
+        self.chat_card_window(ui.ctx(), may, &mut actions);
         for (p, a) in actions {
             match p {
                 Platform::Kick => self.kick_action(a),
@@ -1838,6 +1853,8 @@ enum RowClick {
     Delete,
     Timeout,
     Ban,
+    /// The chatter's name: their user card.
+    Name,
 }
 
 /// Twitch's announcement colours (the first of each gradient).
@@ -1880,6 +1897,7 @@ fn paint_mod_icon(p: &egui::Painter, r: egui::Rect, kind: RowClick, color: Color
             let d = s * 0.8 * std::f32::consts::FRAC_1_SQRT_2;
             p.line_segment([c + vec2(-d, -d), c + vec2(d, d)], stroke);
         }
+        RowClick::Name => {}
     }
 }
 
@@ -2025,6 +2043,7 @@ fn message_row(
                 RowClick::Delete => "Delete message",
                 RowClick::Timeout => "Time out 10 min",
                 RowClick::Ban => "Ban",
+                RowClick::Name => "",
             };
             let r_resp = ui.interact(r.expand(2.0), id, egui::Sense::click());
             widgets::accessible(ui, r, &r_resp, &format!("{tip} {}", m.user));
@@ -2052,8 +2071,41 @@ fn message_row(
     } else {
         Color32::WHITE
     };
-    let p = ui.painter();
     let origin = egui::pos2(x, y);
+    // The chatter's name opens their card.
+    let name_sec = galley
+        .job
+        .sections
+        .iter()
+        .position(|s| galley.job.text.get(s.byte_range.clone()) == Some(m.user.as_str()));
+    if let Some(sec) = name_sec.filter(|_| !m.user_id.is_empty() || m.platform != Platform::Twitch) {
+        let mut name_rect = egui::Rect::NOTHING;
+        for row in &galley.rows {
+            for g in row.glyphs.iter().filter(|g| g.section_index as usize == sec) {
+                name_rect = name_rect.union(egui::Rect::from_min_size(
+                    egui::pos2(g.pos.x, row.rect.top()),
+                    vec2(g.advance_width, row.rect.height()),
+                ));
+            }
+        }
+        if name_rect.is_positive() {
+            let r = name_rect.translate(origin.to_vec2());
+            let n_resp = ui
+                .interact(r, resp.id.with("name"), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            widgets::accessible(ui, r, &n_resp, &format!("{} user card", m.user));
+            if n_resp.hovered() {
+                ui.painter().line_segment(
+                    [r.left_bottom(), r.right_bottom()],
+                    egui::Stroke::new(1.0_f32, name_color(m, style)),
+                );
+            }
+            if n_resp.clicked() {
+                click = Some(RowClick::Name);
+            }
+        }
+    }
+    let p = ui.painter();
     p.galley(origin, galley.clone(), rgb(style.text));
     let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
     let rect_at = |pl: &Place| {
