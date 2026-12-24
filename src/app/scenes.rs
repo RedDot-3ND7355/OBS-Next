@@ -24,6 +24,9 @@ enum SceneAction {
     AddVertical,
     /// Keep its sources loaded off screen on / off.
     ToggleKeep(usize),
+    /// A projector window / a PNG of just this scene.
+    Projector(usize),
+    Screenshot(usize),
 }
 
 impl ObsNextApp {
@@ -316,6 +319,14 @@ impl ObsNextApp {
                     *action = Some(SceneAction::Duplicate(i));
                     ui.close_menu();
                 }
+                if ui.button("Open projector").clicked() {
+                    *action = Some(SceneAction::Projector(i));
+                    ui.close_menu();
+                }
+                if ui.button("Screenshot").clicked() {
+                    *action = Some(SceneAction::Screenshot(i));
+                    ui.close_menu();
+                }
                 let mut keep = keep_on;
                 if ui
                 .checkbox(&mut keep, "Keep in memory")
@@ -427,6 +438,17 @@ impl ObsNextApp {
                         self.preview_scene = Some(p + 1);
                     }
                 }
+            }
+            SceneAction::Projector(i) if i < len => {
+                let name = self.compositor.scenes[i].name.clone();
+                self.open_projector(super::projectors::ProjectorKind::Solo(
+                    Solo::Scene(name.clone()),
+                    name,
+                ));
+            }
+            SceneAction::Screenshot(i) if i < len => {
+                let name = self.compositor.scenes[i].name.clone();
+                self.screenshot_solo(Solo::Scene(name.clone()), name);
             }
             SceneAction::Filters(i) if i < len => {
                 let key = format!("scene:{}", self.compositor.scenes[i].name);

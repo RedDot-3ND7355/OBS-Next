@@ -636,7 +636,10 @@ on real hardware · `[ ]` planned
       click menu. Multiview: Preview + Program live on top, the first 8
       scenes below (live when on screen, else their latest snapshot); click
       = Preview in Studio Mode (Program otherwise), double-click = Program.
-      [ ] Single-source projectors
+      [x] Single-source projectors: a scene's right-click menu or a
+      source's ⋯ menu → Open projector (that scene, group or source alone,
+      at its own size, live; its plugin sources keep rendering while it's
+      open). Tested: a plugin image source's projector shows it live
 - [x] Stats panel (dockable, menu → Panels → Stats): canvas, rendering fps,
       render time avg / max against the frame budget, late frames, OBS
       Next's CPU and memory, and per output (stream, recording, replay)
@@ -653,7 +656,11 @@ on real hardware · `[ ]` planned
 - [x] Screenshots of Program as PNG (menu → View → Screenshot of Program,
       a "Screenshot of Program" hotkey, imported OBS `OBSBasic.Screenshot`,
       obs-websocket Save/GetSourceScreenshot for any scene or source): saved as
-      "Screenshot <date>.png" in the recording folder. [ ] Single sources
+      "Screenshot <date>.png" in the recording folder. [x] Single sources:
+      a scene's right-click menu or a source's ⋯ menu → Screenshot
+      ("Screenshot <name> <date>.png", its own size; transparent around a
+      group or source). Tested: a half-transparent image source's PNG is
+      exact
 - [x] Setup wizard on first run (no settings.json yet; menu → Setup
       wizard… any time): import from OBS Studio, or streaming/recording,
       video size and fps, service, server and key; the encoder follows the
@@ -688,7 +695,11 @@ on real hardware · `[ ]` planned
       FFmpeg). Also switched on / off mid-recording. Stats panel: one tile
       per ISO. A single source: put it in a scene of its own. [x] Audio:
       the recording's first track from the mixer (AAC 160k, loopback TCP
-      like the main recordings). [ ] Following pause
+      like the main recordings). [x] Following pause: pausing the
+      recording pauses ISO and vertical recordings too (frames and audio
+      left out, the file goes on where it stopped). Tested: 4 s recorded,
+      4 s paused, 4 s recorded → ISO file 8.4 s like the main one, audio
+      and video ending together
 - [x] Move transition (Settings → Video → Transition → Move): sources with
       the same name in both scenes glide to their new place, size, rotation
       and crop (eased); the others fade out / in. Works with the T-bar.
@@ -704,7 +715,16 @@ on real hardware · `[ ]` planned
       (Twitch / Kick, from the Chat panel's channels; fires per message,
       e.g. !brb → switch scene). Window rules ignore OBS Next's own
       window (clicking around in it doesn't count as "the game left the
-      front"). [ ] Donation / chat triggers
+      front"). [x] Twitch event triggers ("A Twitch event happens": new
+      follower, sub / resub (at least N months), gifted subs (at least N),
+      cheer (at least N bits), raid (at least N viewers), a channel point
+      reward by name, stream live / ended; from the Activity Feed's live
+      updates, which stay on for such rules; its Test entries fire them).
+      Tested with a local EventSub server: a 1,500-bit cheer switched to the
+      1,000+ rule's scene and not the 5,000+ one, a reward matched by name.
+      Fixed on the way: chat messages that arrived between two automation
+      checks (4× a second) were missed by "A chat message contains".
+      [ ] Tips from StreamElements / Streamlabs
 - [x] Chat panel (dockable, menu → Panels → Chat; Settings → Chat):
       Twitch (anonymous IRC over WebSocket, no account) and Kick (its
       public Pusher channel; chatroom id looked up from kick.com, or typed

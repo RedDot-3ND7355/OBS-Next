@@ -314,6 +314,17 @@ impl Engine {
     }
 
     /// Lock the encoders to start/stop sessions.
+    /// Pause / resume these ISO and vertical recordings (with the main
+    /// recording).
+    pub fn iso_pause(&self, keys: &[String], paused: bool) {
+        let map = lock(&self.shared.iso);
+        for k in keys {
+            if let Some(r) = map.get(k) {
+                r.set_paused(paused);
+            }
+        }
+    }
+
     /// Start feeding an ISO recording (the plan's `iso` entry with `key`).
     pub fn iso_start(&self, key: String, recorder: super::iso::IsoRecorder) {
         lock(&self.shared.iso).insert(key, recorder);

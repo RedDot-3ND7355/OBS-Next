@@ -1,4 +1,5 @@
-//! Projectors: Program, Preview or a Multiview in their own window, put
+//! Projectors: Program, Preview, a Multiview, or one scene / group /
+//! source (drawn on a canvas of its own, live) in their own window, put
 //! fullscreen on any display (double-click, or F11; Esc leaves fullscreen,
 //! then closes).
 
@@ -6,19 +7,22 @@ use super::*;
 use crate::ui::theme::*;
 use egui::{pos2, vec2, Color32, Rect, Sense, Stroke, StrokeKind, ViewportBuilder, ViewportId};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub(crate) enum ProjectorKind {
     Program,
     Preview,
     Multiview,
+    /// One scene, group or source: (what, its name for the title).
+    Solo(Solo, String),
 }
 
 impl ProjectorKind {
-    fn title(self) -> &'static str {
+    fn title(&self) -> String {
         match self {
-            ProjectorKind::Program => "Program",
-            ProjectorKind::Preview => "Preview",
-            ProjectorKind::Multiview => "Multiview",
+            ProjectorKind::Program => "Program".into(),
+            ProjectorKind::Preview => "Preview".into(),
+            ProjectorKind::Multiview => "Multiview".into(),
+            ProjectorKind::Solo(_, name) => name.clone(),
         }
     }
 }
@@ -29,6 +33,10 @@ pub(crate) struct Projector {
     fullscreen: bool,
     /// Fullscreen changed: tell the window once.
     apply_fullscreen: bool,
+}
+
+fn solo_key(id: u64) -> String {
+    format!("projector:{id}")
 }
 
 /// Scenes shown under Preview / Program in the Multiview.
@@ -43,6 +51,36 @@ impl ObsNextApp {
             fullscreen: false,
             apply_fullscreen: false,
         });
+    }
+
+    /// Single scene / source projectors: (extra canvas key, what it shows).
+    pub(super) fn projector_solos(&self) -> Vec<(String, Solo)> {
+        self.projectors
+            .iter()
+            .filter_map(|p| match &p.kind {
+                ProjectorKind::Solo(what, _) => Some((solo_key(p.id), what.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A single scene / source projector's live picture.
+    fn projector_solo(&self, ui: &egui::Ui, area: Rect, id: u64) {
+        self.canvas_shown.set(true);
+        let Some((tex, (w, h))) = self
+            .engine
+            .as_ref()
+            .and_then(|e| e.iso_preview(&solo_key(id)))
+        else {
+            return;
+        };
+        let rect = widgets::fit_aspect(area, w.max(1) as f32 / h.max(1) as f32);
+        ui.painter().image(
+            tex,
+            rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
     }
 
     pub(super) fn projector_windows(&mut self, ctx: &Context) {
@@ -88,7 +126,8 @@ impl ObsNextApp {
                     .show(vctx, |ui| {
                         let area = ui.max_rect();
                         let resp = ui.interact(area, ui.id().with("projector"), Sense::click());
-                        match pj.kind {
+                        match &pj.kind {
+                            ProjectorKind::Solo(..) => self.projector_solo(ui, area, pj.id),
                             ProjectorKind::Program => {
                                 self.projector_canvas(ui, area, Canvas::Program)
                             }

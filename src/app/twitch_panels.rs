@@ -321,6 +321,8 @@ pub(crate) struct Dash {
     es_status: String,
     es_refused: Vec<(String, String)>,
     es_retry: Option<Instant>,
+    /// Events not yet seen by automation.
+    fresh: Vec<FeedEvent>,
 }
 
 impl Default for Dash {
@@ -366,6 +368,7 @@ impl Default for Dash {
             es_status: String::new(),
             es_refused: Vec::new(),
             es_retry: None,
+            fresh: Vec::new(),
         }
     }
 }
@@ -423,8 +426,8 @@ impl ObsNextApp {
         }
         let now = Instant::now();
 
-        // EventSub while the feed or the stats are open.
-        if feed_open || stats_open {
+        // EventSub while the feed or the stats are open, or a rule wants it.
+        if feed_open || stats_open || self.automation_wants_twitch() {
             let scopes = self
                 .twitch
                 .account
@@ -700,6 +703,9 @@ impl ObsNextApp {
             _ => {}
         }
         let test = ev.id == "test";
+        if d.fresh.len() < 200 {
+            d.fresh.push(ev.clone());
+        }
         d.feed.push(ev);
         if d.feed.len() > FEED_MAX {
             let extra = d.feed.len() - FEED_MAX;
@@ -708,6 +714,11 @@ impl ObsNextApp {
         if !test && d.feed_loaded {
             self.dash_save_feed();
         }
+    }
+
+    /// Events since the last call (automation's Twitch triggers).
+    pub(super) fn dash_take_fresh(&mut self) -> Vec<FeedEvent> {
+        std::mem::take(&mut self.dash.fresh)
     }
 
     fn dash_save_feed(&self) {

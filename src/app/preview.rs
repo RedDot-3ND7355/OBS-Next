@@ -143,16 +143,11 @@ impl ObsNextApp {
             }
             widgets::menu_separator(ui);
             widgets::menu_label(ui, "PROJECTORS");
-            for kind in [
-                super::projectors::ProjectorKind::Program,
-                super::projectors::ProjectorKind::Preview,
-                super::projectors::ProjectorKind::Multiview,
+            for (kind, label) in [
+                (super::projectors::ProjectorKind::Program, "Program projector"),
+                (super::projectors::ProjectorKind::Preview, "Preview projector"),
+                (super::projectors::ProjectorKind::Multiview, "Multiview"),
             ] {
-                let label = match kind {
-                    super::projectors::ProjectorKind::Program => "Program projector",
-                    super::projectors::ProjectorKind::Preview => "Preview projector",
-                    super::projectors::ProjectorKind::Multiview => "Multiview",
-                };
                 if widgets::menu_item(ui, Some(Icon::Monitor), label).clicked() {
                     open = Some(kind);
                 }

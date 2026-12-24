@@ -763,6 +763,9 @@ impl ObsNextApp {
                 audio,
             ) {
                 Ok(r) => {
+                    if kind == SessionKind::Record {
+                        r.set_paused(self.is_record_paused());
+                    }
                     engine.iso_start(format!("{KEY}/{}", o.name), r);
                     self.vertical.running.push((o.name.clone(), kind));
                     if let Some(ring) = ring {

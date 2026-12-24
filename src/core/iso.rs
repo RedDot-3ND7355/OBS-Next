@@ -40,6 +40,9 @@ pub struct IsoRecorder {
     pub dropped: u64,
     /// Audio: the mix it holds running, and the writer's stop flag.
     audio: Option<(Arc<super::audio_bus::AudioBus>, Arc<AtomicBool>)>,
+    /// Following the main recording's pause: frames and audio are left
+    /// out (the file just goes on where it stopped, like OBS's pause).
+    paused: Arc<AtomicBool>,
 }
 
 impl IsoRecorder {
@@ -369,12 +372,29 @@ impl IsoRecorder {
                 (Some(tx), None)
             }
         };
+        let paused = Arc::new(AtomicBool::new(false));
         let audio = match (audio, listener) {
             (Some(a), Some(listener)) => {
                 let stop = Arc::new(AtomicBool::new(false));
-                let (atx, arx) = sync_channel(400);
+                let (btx, brx) = sync_channel(400);
                 a.bus.hold();
-                a.bus.subscribe(atx);
+                a.bus.subscribe(btx);
+                // The mix, without what plays while paused.
+                let (atx, arx) = sync_channel(400);
+                let p = paused.clone();
+                std::thread::Builder::new()
+                    .name("iso audio pause".into())
+                    .spawn(move || {
+                        for chunk in brx {
+                            if p.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            if atx.send(chunk).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .map_err(|e| e.to_string())?;
                 let (s, name) = (stop.clone(), format!("ISO {name}"));
                 let track = a.track;
                 std::thread::spawn(move || {
@@ -392,11 +412,20 @@ impl IsoRecorder {
             sent: 0,
             dropped: 0,
             audio,
+            paused,
         })
+    }
+
+    /// Pause / resume with the main recording.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
     }
 
     /// Queue one frame (dropped if the encoder is behind).
     pub fn push(&mut self, frame: Vec<u8>) {
+        if self.paused.load(Ordering::Relaxed) {
+            return;
+        }
         let Some(tx) = &self.tx else { return };
         match tx.try_send(frame) {
             Ok(()) => self.sent += 1,
@@ -425,6 +454,9 @@ impl IsoRecorder {
 
     /// A ring slot holds a new frame: encode it (dropped if behind).
     pub fn push_slot(&mut self, generation: u64, slot: usize) {
+        if self.paused.load(Ordering::Relaxed) {
+            return;
+        }
         let Some((hw, tx)) = &self.hw else { return };
         if hw.ring.generation != generation {
             return;

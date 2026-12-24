@@ -742,7 +742,12 @@ impl ObsNextApp {
                 let _ = tx.send(Loaded::Global(chat_extras::global_emotes()));
             });
         }
-        c.fresh.clear();
+        // New messages wait for the automation check (4× a second) to take
+        // them; bounded in case nothing does.
+        if c.fresh.len() > 500 {
+            let extra = c.fresh.len() - 500;
+            c.fresh.drain(..extra);
+        }
         let mut modes = Vec::new();
         let mut room = None;
         let third = c.settings.style.third_party;

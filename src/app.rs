@@ -510,6 +510,8 @@ pub struct ObsNextApp {
     /// Scenes, groups and sources drawn on their own (a canvas each, by
     /// key): remote screenshots of what isn't on Program / Preview.
     solo: Vec<(String, Solo)>,
+    /// Screenshots of one scene / source asked for in the UI.
+    ui_shots: Vec<tools::UiShot>,
     /// Automation rules (Settings → Automation).
     automation: automation::Automation,
     /// CPU sampling for the Stats panel.
@@ -713,6 +715,7 @@ impl ObsNextApp {
             automation: Default::default(),
             iso_running: Vec::new(),
             solo: Vec::new(),
+            ui_shots: Vec::new(),
             chat: Default::default(),
             vertical: Default::default(),
             keep_all_loaded: false,
@@ -1030,6 +1033,13 @@ impl ObsNextApp {
         }
         for (key, what) in &self.solo {
             if let Some(p) = self.solo_plan(key, what, &items, time, &fx) {
+                iso.push(p);
+            }
+        }
+        // Single scene / source projectors: shown live.
+        for (key, what) in self.projector_solos() {
+            if let Some(mut p) = self.solo_plan(&key, &what, &items, time, &fx) {
+                p.preview = true;
                 iso.push(p);
             }
         }
@@ -1607,7 +1617,8 @@ impl ObsNextApp {
         let mut containers = std::collections::HashSet::new();
         let mut ids = Vec::new();
         let mut stack = Vec::new();
-        for (_, what) in &self.solo {
+        let projectors = self.projector_solos();
+        for (_, what) in self.solo.iter().chain(projectors.iter()) {
             match what {
                 Solo::Scene(n) => stack.push(format!("scene:{n}")),
                 Solo::Group(n) => stack.push(format!("group:{n}")),
@@ -2211,9 +2222,27 @@ impl ObsNextApp {
     /// Pause / resume recording. Built-in encoders finish the file so far
     /// and continue in a new part (joined into one file on stop); OBS
     /// encoders pause in place.
+    /// ISO recordings and vertical recordings: they pause with the main
+    /// recording (vertical streams don't).
+    pub(super) fn record_followers(&self) -> Vec<String> {
+        let mut keys = self.iso_running.clone();
+        keys.extend(
+            self.vertical
+                .running
+                .iter()
+                .filter(|(_, kind)| *kind == SessionKind::Record)
+                .map(|(n, _)| format!("{}/{n}", vertical::KEY)),
+        );
+        keys
+    }
+
     fn toggle_record_pause(&mut self) {
         if self.record_started.is_none() {
             return;
+        }
+        let followers = self.record_followers();
+        if let Some(e) = &self.engine {
+            e.iso_pause(&followers, self.record_paused_at.is_none());
         }
         if let Some(at) = self.record_paused_at.take() {
             self.record_paused_total += at.elapsed();
@@ -2890,6 +2919,9 @@ impl eframe::App for ObsNextApp {
         self.check_dropped_frames();
         self.poll_recording_notes();
         self.poll_screenshots();
+        if !self.ui_shots.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
         self.sync_iso();
         self.bench_tick();
         // ~30 fps keeps meters and timers smooth (also without new canvas

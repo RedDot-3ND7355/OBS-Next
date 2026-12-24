@@ -1,13 +1,15 @@
 //! Automation rules (native; OBS Studio needs the Advanced Scene Switcher
 //! plugin for this): when a window comes to the front, at a time of day,
-//! when a scene goes live, while streaming / recording, or every N minutes
-//! → run actions (the same ones hotkeys run), and optionally others when
-//! the condition ends.
+//! when a scene goes live, while streaming / recording, every N minutes,
+//! on a chat message, or on a Twitch event (follow, sub, gifted subs,
+//! cheer, raid, channel point reward, going live) → run actions (the same
+//! ones hotkeys run), and optionally others when the condition ends.
 
 use crate::ui::widgets::Named;
 use super::hotkeys::HotkeyAction;
 use super::settings::settings_card;
 use super::*;
+use crate::core::eventsub::{FeedEvent, FeedKind};
 use crate::ui::theme::*;
 use egui::{vec2, RichText, Ui};
 
@@ -38,6 +40,61 @@ pub(crate) enum Trigger {
     ChatMessage {
         contains: String,
     },
+    /// Something happened on the signed-in Twitch channel (the Activity
+    /// Feed's events); fires for each one (no "otherwise").
+    TwitchEvent {
+        kind: FeedKind,
+        /// At least this many bits / raiders / gifted subs / months.
+        #[serde(default)]
+        at_least: u64,
+        /// Channel point rewards: the reward's name contains this (empty:
+        /// any reward).
+        #[serde(default)]
+        reward: String,
+    },
+}
+
+/// The Twitch events a rule can wait for, as the editor lists them.
+const TWITCH_KINDS: [(FeedKind, &str); 8] = [
+    (FeedKind::Follow, "New follower"),
+    (FeedKind::Sub, "Sub or resub"),
+    (FeedKind::GiftSub, "Gifted subs"),
+    (FeedKind::Cheer, "Cheer"),
+    (FeedKind::Raid, "Raid"),
+    (FeedKind::Redemption, "Channel point reward"),
+    (FeedKind::Online, "Stream went live"),
+    (FeedKind::Offline, "Stream ended"),
+];
+
+fn twitch_kind_label(k: FeedKind) -> &'static str {
+    TWITCH_KINDS
+        .iter()
+        .find(|(t, _)| *t == k)
+        .map(|(_, l)| *l)
+        .unwrap_or("Twitch event")
+}
+
+/// What "at least" counts for a kind (None: no amount).
+fn amount_unit(k: FeedKind) -> Option<&'static str> {
+    match k {
+        FeedKind::Cheer => Some(" bits"),
+        FeedKind::Raid => Some(" viewers"),
+        FeedKind::GiftSub => Some(" subs"),
+        FeedKind::Sub => Some(" months"),
+        _ => None,
+    }
+}
+
+/// Does `e` fire a TwitchEvent trigger?
+fn twitch_matches(kind: FeedKind, at_least: u64, reward: &str, e: &FeedEvent) -> bool {
+    if e.kind != kind {
+        return false;
+    }
+    if amount_unit(kind).is_some() && e.amount < at_least {
+        return false;
+    }
+    let want = reward.trim().to_lowercase();
+    kind != FeedKind::Redemption || want.is_empty() || e.title.to_lowercase().contains(&want)
 }
 
 impl Trigger {
@@ -50,13 +107,17 @@ impl Trigger {
             Trigger::Recording => "While recording",
             Trigger::Every { .. } => "Every N minutes",
             Trigger::ChatMessage { .. } => "A chat message contains",
+            Trigger::TwitchEvent { .. } => "A Twitch event happens",
         }
     }
 
     fn has_end(&self) -> bool {
         !matches!(
             self,
-            Trigger::Every { .. } | Trigger::TimeOfDay { .. } | Trigger::ChatMessage { .. }
+            Trigger::Every { .. }
+                | Trigger::TimeOfDay { .. }
+                | Trigger::ChatMessage { .. }
+                | Trigger::TwitchEvent { .. }
         )
     }
 }
@@ -83,6 +144,17 @@ pub(crate) struct Automation {
     checked: Option<Instant>,
     /// Settings page: the rule being edited.
     editing: Option<usize>,
+}
+
+impl ObsNextApp {
+    /// An enabled rule waits for Twitch events (live updates stay on for it,
+    /// with or without the dashboard panels open).
+    pub(super) fn automation_wants_twitch(&self) -> bool {
+        self.automation
+            .rules
+            .iter()
+            .any(|r| r.enabled && matches!(r.when, Trigger::TwitchEvent { .. }))
+    }
 }
 
 /// How often conditions are looked at.
@@ -194,6 +266,9 @@ impl ObsNextApp {
         let n = self.automation.rules.len();
         self.automation.last.resize(n, None);
         self.automation.due.resize(n, None);
+        // What arrived since the last check.
+        let chat = std::mem::take(&mut self.chat.fresh);
+        let twitch = self.dash_take_fresh();
 
         let needs_window = self
             .automation
@@ -240,7 +315,7 @@ impl ObsNextApp {
                 }
                 Trigger::TimeOfDay { hour, minute } => now == (*hour, *minute),
                 Trigger::SceneActive { scene } => program.as_deref() == Some(scene.as_str()),
-                Trigger::ChatMessage { .. } => false,
+                Trigger::ChatMessage { .. } | Trigger::TwitchEvent { .. } => false,
                 Trigger::Streaming => streaming,
                 Trigger::Recording => recording,
                 Trigger::Every { minutes } => {
@@ -265,10 +340,23 @@ impl ObsNextApp {
             if let Trigger::ChatMessage { contains } = &rule.when {
                 let want = contains.trim().to_lowercase();
                 if !want.is_empty() {
-                    for m in &self.chat.fresh {
+                    for m in &chat {
                         if m.text.to_lowercase().contains(&want) {
                             run.extend(rule.then.iter().cloned());
                         }
+                    }
+                }
+                continue;
+            }
+            if let Trigger::TwitchEvent {
+                kind,
+                at_least,
+                reward,
+            } = &rule.when
+            {
+                for e in &twitch {
+                    if twitch_matches(*kind, *at_least, reward, e) {
+                        run.extend(rule.then.iter().cloned());
                     }
                 }
                 continue;
@@ -415,6 +503,20 @@ fn summary(rule: &Rule) -> String {
         Trigger::Recording => "while recording".into(),
         Trigger::Every { minutes } => format!("every {minutes} min"),
         Trigger::ChatMessage { contains } => format!("when chat says \"{contains}\""),
+        Trigger::TwitchEvent {
+            kind,
+            at_least,
+            reward,
+        } => {
+            let mut s = format!("on Twitch: {}", twitch_kind_label(*kind).to_lowercase());
+            if let (Some(unit), true) = (amount_unit(*kind), *at_least > 0) {
+                s.push_str(&format!(" ({at_least}+{unit})"));
+            }
+            if *kind == FeedKind::Redemption && !reward.trim().is_empty() {
+                s.push_str(&format!(" \"{}\"", reward.trim()));
+            }
+            s
+        }
     };
     format!(
         "{when} → {} action{}",
@@ -464,6 +566,11 @@ fn rule_editor(
                             Trigger::ChatMessage {
                                 contains: "!".into(),
                             },
+                            Trigger::TwitchEvent {
+                                kind: FeedKind::Follow,
+                                at_least: 0,
+                                reward: String::new(),
+                            },
                         ] {
                             let same =
                                 std::mem::discriminant(&t) == std::mem::discriminant(&rule.when);
@@ -509,6 +616,50 @@ fn rule_editor(
                                     .desired_width(260.0),
                             ).named("Message contains")
                             .changed();
+                    }
+                    Trigger::TwitchEvent {
+                        kind,
+                        at_least,
+                        reward,
+                    } => {
+                        egui::ComboBox::from_id_salt(("rule_twitch_kind", i))
+                            .width(220.0)
+                            .selected_text(twitch_kind_label(*kind))
+                            .show_ui(ui, |ui| {
+                                for (k, label) in TWITCH_KINDS {
+                                    changed |= ui.selectable_value(kind, k, label).changed();
+                                }
+                            })
+                            .named("Twitch event");
+                        if let Some(unit) = amount_unit(*kind) {
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(at_least)
+                                        .range(0..=1_000_000)
+                                        .prefix("at least ")
+                                        .suffix(unit),
+                                )
+                                .named("At least")
+                                .changed();
+                        }
+                        if *kind == FeedKind::Redemption {
+                            changed |= ui
+                                .add(
+                                    egui::TextEdit::singleline(reward)
+                                        .hint_text("Reward name (empty: any reward)")
+                                        .desired_width(260.0),
+                                )
+                                .named("Reward name")
+                                .changed();
+                        }
+                        ui.label(
+                            RichText::new(
+                                "Your channel, from the Twitch account in Settings → Chat. \
+                                 The Activity Feed's Test entries fire these too.",
+                            )
+                            .font(font(11.5))
+                            .color(MUTED),
+                        );
                     }
                     Trigger::Streaming | Trigger::Recording => {}
                 }
@@ -669,4 +820,48 @@ fn action_list(
         }
     });
     changed
+}
+
+#[cfg(test)]
+mod twitch_trigger_tests {
+    use super::*;
+
+    fn ev(kind: FeedKind, amount: u64, title: &str) -> FeedEvent {
+        FeedEvent {
+            kind,
+            user: "A".into(),
+            user_id: String::new(),
+            amount,
+            tier: String::new(),
+            text: String::new(),
+            title: title.into(),
+            at: 0,
+            id: String::new(),
+        }
+    }
+
+    #[test]
+    fn twitch_triggers_match() {
+        assert!(twitch_matches(FeedKind::Cheer, 100, "", &ev(FeedKind::Cheer, 100, "")));
+        assert!(!twitch_matches(FeedKind::Cheer, 101, "", &ev(FeedKind::Cheer, 100, "")));
+        assert!(!twitch_matches(FeedKind::Raid, 0, "", &ev(FeedKind::Cheer, 100, "")));
+        // Follows have no amount: "at least" doesn't apply.
+        assert!(twitch_matches(FeedKind::Follow, 50, "", &ev(FeedKind::Follow, 0, "")));
+        let r = ev(FeedKind::Redemption, 100, "Hydrate!");
+        assert!(twitch_matches(FeedKind::Redemption, 0, "", &r));
+        assert!(twitch_matches(FeedKind::Redemption, 0, " hydrate ", &r));
+        assert!(!twitch_matches(FeedKind::Redemption, 0, "Pick the map", &r));
+    }
+
+    #[test]
+    fn twitch_trigger_round_trips() {
+        let t = Trigger::TwitchEvent {
+            kind: FeedKind::Redemption,
+            at_least: 0,
+            reward: "Hydrate".into(),
+        };
+        let back: Trigger = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert_eq!(back, t);
+        assert!(!t.has_end());
+    }
 }

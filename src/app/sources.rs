@@ -80,6 +80,9 @@ enum SourceAction {
     PasteFilters(usize),
     /// Keep it loaded off screen on / off.
     ToggleKeep(usize),
+    /// A projector window / a PNG of just this source.
+    Projector(usize),
+    Screenshot(usize),
 }
 
 /// Something done to a source inside a group (by its index in the group).
@@ -1019,6 +1022,20 @@ impl ObsNextApp {
                 let id = scene.items[j].source.id;
                 self.start_interact(id);
             }
+            SourceAction::Projector(j) | SourceAction::Screenshot(j) if j < len => {
+                let src = &scene.items[j].source;
+                let name = src.name.clone();
+                let what = match &src.kind {
+                    CaptureKind::Scene { name } => Solo::Scene(name.clone()),
+                    CaptureKind::Group { name } => Solo::Group(name.clone()),
+                    _ => Solo::Source(src.id),
+                };
+                if matches!(action, SourceAction::Projector(_)) {
+                    self.open_projector(super::projectors::ProjectorKind::Solo(what, name));
+                } else {
+                    self.screenshot_solo(what, name);
+                }
+            }
             SourceAction::ToggleExpand(j) if j < len => {
                 if let CaptureKind::Group { name } = &scene.items[j].source.kind {
                     if !self.expanded_groups.remove(name) {
@@ -1106,6 +1123,12 @@ fn row_menu(
     }
     if widgets::menu_item(ui, Some(Icon::Duplicate), "Duplicate").clicked() {
         *action = Some(SourceAction::Duplicate(j));
+    }
+    if widgets::menu_item(ui, Some(Icon::Monitor), "Open projector").clicked() {
+        *action = Some(SourceAction::Projector(j));
+    }
+    if widgets::menu_item(ui, Some(Icon::Image), "Screenshot").clicked() {
+        *action = Some(SourceAction::Screenshot(j));
     }
     widgets::menu_separator(ui);
     let (has_source, has_transform, has_filters) = clip;

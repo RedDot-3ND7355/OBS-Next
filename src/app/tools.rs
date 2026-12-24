@@ -2,7 +2,123 @@
 
 use super::*;
 
+/// A screenshot of one scene, group or source (drawn on its own canvas
+/// first; plugin sources need a few frames to show something).
+pub(crate) struct UiShot {
+    key: String,
+    what: Solo,
+    name: String,
+    since: Instant,
+    /// When the picture was asked of the render thread.
+    taken: Option<Instant>,
+}
+
+/// How long a source may take to show its first picture.
+const SHOT_WAIT: Duration = Duration::from_millis(2500);
+
+/// A file name part from a scene / source name (no characters Windows
+/// refuses).
+fn file_safe(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c })
+        .collect();
+    let s = s.trim().trim_end_matches('.').to_string();
+    if s.is_empty() {
+        "Source".into()
+    } else {
+        s
+    }
+}
+
 impl ObsNextApp {
+    fn screenshot_folder(&self) -> String {
+        self.outputs
+            .iter()
+            .find_map(|o| match &o.sink {
+                OutputSink::File { path } => Some(path.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// Save a PNG of one scene, group or source (its own size, transparent
+    /// around groups and sources) next to the recordings.
+    pub(super) fn screenshot_solo(&mut self, what: Solo, name: String) {
+        if self.engine.is_none() {
+            self.notify("Screenshots need the GPU renderer");
+            return;
+        }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let key = format!(
+            "uishot:{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        self.solo.push((key.clone(), what.clone()));
+        self.ui_shots.push(UiShot {
+            key,
+            what,
+            name,
+            since: Instant::now(),
+            taken: None,
+        });
+    }
+
+    /// Take UI screenshots once what they show is ready; let their canvases
+    /// go once the render thread has the picture.
+    fn ui_shots_tick(&mut self) {
+        if self.ui_shots.is_empty() {
+            return;
+        }
+        let folder = self.screenshot_folder();
+        let mut i = 0;
+        while i < self.ui_shots.len() {
+            let s = &self.ui_shots[i];
+            match s.taken {
+                Some(t) if t.elapsed() > Duration::from_secs(2) => {
+                    let key = s.key.clone();
+                    self.solo.retain(|(k, _)| *k != key);
+                    self.ui_shots.remove(i);
+                    continue;
+                }
+                Some(_) => {}
+                None => {
+                    let ready = self.solo_ready(&s.what);
+                    let late = s.since.elapsed() > SHOT_WAIT;
+                    if ready || late {
+                        if !ready && matches!(s.what, Solo::Source(_)) {
+                            let name = s.name.clone();
+                            let key = s.key.clone();
+                            self.notify(format!("\"{name}\" has no picture yet: no screenshot"));
+                            self.solo.retain(|(k, _)| *k != key);
+                            self.ui_shots.remove(i);
+                            continue;
+                        }
+                        let path = crate::core::ffmpeg::screenshot_file(&folder);
+                        let stamp = path
+                            .file_name()
+                            .and_then(|f| f.to_str())
+                            .and_then(|f| f.strip_prefix("Screenshot "))
+                            .unwrap_or("screenshot.png")
+                            .to_string();
+                        let path = path.with_file_name(format!(
+                            "Screenshot {} {stamp}",
+                            file_safe(&s.name)
+                        ));
+                        if let Some(e) = &self.engine {
+                            e.screenshot_of(
+                                crate::core::engine::ShotTarget::Extra(s.key.clone()),
+                                path,
+                            );
+                        }
+                        self.ui_shots[i].taken = Some(Instant::now());
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
     /// Save a PNG of Program next to the recordings.
     pub(super) fn take_screenshot(&mut self) {
         let Some(engine) = &self.engine else {
@@ -25,6 +141,7 @@ impl ObsNextApp {
 
     /// Report finished screenshots (call once per frame).
     pub(super) fn poll_screenshots(&mut self) {
+        self.ui_shots_tick();
         let Some(engine) = &self.engine else {
             return;
         };
@@ -198,6 +315,8 @@ impl ObsNextApp {
             match crate::core::iso::IsoRecorder::start(name, &folder, &codec, bitrate, size, audio)
             {
                 Ok(r) => {
+                    // Switched on while the recording is paused: paused too.
+                    r.set_paused(self.record_paused_at.is_some());
                     engine.iso_start(name.clone(), r);
                     started.push(name.clone());
                 }
