@@ -66,16 +66,21 @@ on real hardware · `[ ]` planned
       channels kept between runs
 - [x] Media controls (play, pause, restart, stop, next, previous)
 - [x] Clear error when a source's plugin didn't load
-- [~] Obsolete plugin types (OBS's `OBS_SOURCE_CAP_OBSOLETE`, e.g. the first
+- [x] Obsolete plugin types (OBS's `OBS_SOURCE_CAP_OBSOLETE`, e.g. the first
       Noise Suppression) hidden from the lists like in OBS, so filters
       aren't listed twice
+      Tested: the 7 old filter and 9 old source versions are hidden, no
+      name is listed twice.
 - [x] Plugin list scanned in the background at startup when there's no
       up-to-date saved list (first run, or after the plugin host was
       rebuilt), so transitions and filters can be picked right away
-- [~] One shared OBS source per name across scenes, like OBS (a webcam is
+- [x] One shared OBS source per name across scenes, like OBS (a webcam is
       opened once, a browser page runs once, audio isn't doubled). Editing
       its settings from one scene now saves them for all its items (they
       used to keep their old copy until edited too).
+      Tested: a webcam in two scenes is opened once (one source in the
+      plugin host, both items get frames, Program switching between
+      them).
 - [x] Media (videos), browser, image, window/game capture, webcam and GDI+
       text sources showing in the preview
 
@@ -91,24 +96,31 @@ on real hardware · `[ ]` planned
 
 ### 7. Audio
 - [x] Mic and desktop-audio capture, meters, faders, mute
-- [~] Audio monitoring ("Monitor (hear in headphones)", post-fader)
+- [x] Audio monitoring ("Monitor (hear in headphones)", post-fader)
+      Tested: a monitored test tone shows on Desktop Audio at the
+      channel's level, silent with monitoring off.
 
 ### 8. Control
 - [x] Global hotkeys (scenes, stream/record, mute, push-to-talk, transitions…)
 - [x] obs-websocket v5 compatible server (Stream Deck, Touch Portal, …),
       with authentication
-- [~] Remote extras: item transforms, filter list/toggle, input settings,
+- [x] Remote extras: item transforms, filter list/toggle, input settings,
       media actions, blend modes, media status / seek, virtual camera.
       Tested: transforms, filter list, input settings, media actions, item
       visibility, GetStats (real numbers), SaveSourceScreenshot (replies
       once the file is written) and GetSourceScreenshot (base64 image in
-      the reply): the scene on Program, or on Preview in Studio Mode; PNG
-      or JPG (quality), scaled with imageWidth / imageHeight like OBS;
+      the reply): any scene, group or source, like OBS. The scene on
+      Program / Preview is read from its canvas; anything else is drawn on
+      a canvas of its own (a scene at its canvas size, a group or source
+      at its own size with transparency kept), its sources shown (not
+      heard) until they have a picture, then answered (≈0.2 s; 2.5 s at
+      most). PNG or JPG (quality), scaled with imageWidth / imageHeight;
       SetInputSettings on an input in several scenes saves it for all its
       items, Get/SetSceneItemBlendMode,
       GetMediaInputStatus, Set/OffsetMediaInputCursor, real `outputBytes`,
       delayed streams report STOPPING then STOPPED once the delay has
-      played out. Virtual camera start / stop still to test
+      played out, virtual camera start / stop / toggle (frames reach the
+      OBS Virtual Camera device)
 
 ---
 
@@ -167,7 +179,7 @@ on real hardware · `[ ]` planned
       which aborts without a QApplication), so "Open/Close Plug-in
       Interface" and "open when active" are greyed out and forced off in the
       helper (also for imported settings). Editing a VST's own UI: not yet
-- [~] Encoders and outputs from OBS (x264, NVENC, AMF, QSV incl. HEVC/AV1;
+- [x] Encoders and outputs from OBS (x264, NVENC, AMF, QSV incl. HEVC/AV1;
       RTMP, SRT, WHIP, recording) next to the built-in pipeline: Settings →
       Output → Encoder → "OBS ENCODERS". Program is copied into a feed in
       the plugin host every frame and OBS Next's audio mix streamed in
@@ -176,24 +188,30 @@ on real hardware · `[ ]` planned
       WHIP (key = bearer token, Opus audio), else RTMP. CBR at the output's
       bitrate, 2 s keyframes, AAC 160 kbps; other encoder settings are OBS's
       defaults. Built-in FFmpeg pipeline: srt:// works too (MPEG-TS)
-- [~] OBS encoder list without duplicates: deprecated and internal encoders
+      Confirmed: x264 and AMF (H.264, HEVC). NVENC, QSV and AV1 still to
+      be confirmed by users with that hardware.
+- [x] OBS encoder list without duplicates: deprecated and internal encoders
       (`OBS_ENCODER_CAP_DEPRECATED` / `_INTERNAL`, e.g. the old AMF plugin and
       AMF's non-texture fallbacks) are hidden like in OBS
-- [~] OBS's NVENC / AMF / QSV GPU test programs (`obs-nvenc-test.exe`…) and
+      Tested: the 4 old / fallback AMF encoders are hidden, no name is
+      listed twice.
+- [x] OBS's NVENC / AMF / QSV GPU test programs (`obs-nvenc-test.exe`…) and
       its recording / SRT muxer (`obs-ffmpeg-mux.exe`) are copied next to the
       helper (they're looked for next to the running program; without them
       those encoders report no hardware, and recordings fail with "Unable to
       start the recording helper process")
+      Confirmed with AMF; NVENC / QSV by users with that hardware.
 - [x] OBS-encoder recording (HEVC AMF, .mkv)
-- [~] OBS-encoder streams show "Live" only after 3 s connected without a drop
+- [x] OBS-encoder streams show "Live" only after 3 s connected without a drop
       (libobs reports a reconnecting output as active); 3 drops in a row
       each within 10 s of connecting (counted from the output's "start" /
       "reconnect_success" / "reconnect" signals) stop the output with an
       error instead of retrying forever
-- [~] Twitch + HEVC/AV1 refused at start with a clear message. Found: Twitch's
+- [x] Twitch + HEVC/AV1 refused at start with a clear message. Found: Twitch's
       RTMP ingest accepts the connection, then closes it as soon as HEVC
       video arrives (log: "RTMP send error 10053", reconnect loop). HEVC/AV1
       on Twitch need Enhanced Broadcasting (multitrack), not done yet
+      Confirmed for HEVC; AV1 untested (no AV1 GPU here).
 - [x] OBS-encoder H.264 (AMF AVC) stream to Twitch, with audio
 - [x] Built-in GPU (Media Foundation) stream had no audio and a long delay.
       encoder.log showed why: FFmpeg read only 4.8 s of audio, then stopped
@@ -223,10 +241,12 @@ on real hardware · `[ ]` planned
       the video waited, and video packets are stamped when FFmpeg reads
       them. Audio is now probed with `-probesize 32 -analyzeduration 1`
       (its format is given anyway)
-- [~] "RTWQ setup failed (0xC00D3E85)" from audio capture sources: the
+- [x] "RTWQ setup failed (0xC00D3E85)" from audio capture sources: the
       helper now starts Windows' real-time work queues (`RtwqStartup`) like
       OBS Studio's own `main`, so win-wasapi sources use them instead of
       falling back to their own capture thread
+      Tested: win-wasapi desktop and application audio sources start
+      with no RTWQ error.
 - [x] Smoother display capture: zero-copy took at most one frame per
       15 ms, so a 144 Hz screen gave ~48 uneven fps. Now (nearly) every
       monitor frame is copied (5-slot ring) and the newest is used
@@ -257,10 +277,12 @@ on real hardware · `[ ]` planned
       back to OBS's frames while the window isn't found (e.g. an elevated
       app when OBS Next isn't admin). Cursor shows whenever it's over the
       window (OBS hides it unless the window is in front)
-- [~] Smooth window captures with OBS filters too: OBS Next captures the
+- [x] Smooth window captures with OBS filters too: OBS Next captures the
       window itself and the image goes through a copy of the source's
       filters in the plugin host (a feed, like filtered scenes); filter
       edits go to both. OBS's own frames show until it's running
+      Tested: a filtered window capture gets a new filtered frame every
+      render, as smooth as without filters.
 - [x] Recordings/streams with OBS encoders: renders now land a quarter
       frame (not half) after libobs's frames, so the copy into the Program
       feed finishes well before libobs's next tick reads it (stutter in
@@ -280,11 +302,13 @@ on real hardware · `[ ]` planned
       transform; Esc or Done ends it; global hotkeys pause meanwhile.
       Groups / nested scenes: not yet (top-level items of the edited scene).
       Its bar no longer pushes the preview's controls onto the canvas
-- [~] Alpha on plugin sources: the helper now draws every source like OBS
+- [x] Alpha on plugin sources: the helper now draws every source like OBS
       onto a transparent canvas (premultiplied; browser sources already
       are), and OBS Next un-premultiplies plugin frames, so semi-transparent
       browser edges aren't darkened twice. Scenes/groups with filters keep
       their (premultiplied) image as is in the helper
+      Tested: half-transparent pixels of an image source come out exact
+      (source screenshots).
 
 - [x] Browser sources keep a real browser profile: the plugin host's plugin
       data lives in %APPDATA%\OBS-Next\plugin_config (was the temp folder),
@@ -354,12 +378,14 @@ on real hardware · `[ ]` planned
       including 29.97/59.94; saved per profile; imported from OBS profiles;
       scenes rescale with the canvas; locked while live. Tested: 1920×1080
       canvas → 1280×720 at 60000/1001 on x264 and AMF recordings
-- [~] Downscale filter choice (Settings → Video → Downscale filter:
+- [x] Downscale filter choice (Settings → Video → Downscale filter:
       Bilinear, Area, Bicubic (default, like OBS), Lanczos), imported from
       OBS profiles (`ScaleType`). Used where the canvas is scaled to the
       output in the NV12 converter (built-in FFmpeg encoding, virtual
       camera, ISO / vertical outputs) and by libobs for OBS encoders. The
       Media Foundation GPU encoders keep scaling on the video engine
+      Tested on the virtual camera: Bilinear, Bicubic, Lanczos and Area
+      each give their own result at 1.5x.
 - [x] Color format, color space and range: Settings → Video picks Rec. 709
       / Rec. 601 / sRGB and Limited / Full range, used by the GPU NV12
       conversion, the hardware encoder, FFmpeg's colour tags, ISO recordings
@@ -423,9 +449,9 @@ on real hardware · `[ ]` planned
 - [x] Real scene thumbnails: each scene card shows the last frame the scene
       had on Program/Preview (384 px wide; every 3 s while on screen, see
       D); scenes not shown yet say so instead of placeholder art
-- [~] Keep thumbnails between runs: saved as small PNGs per collection on
-      exit, shown until each scene draws a fresh one. Saving checked; showing
-      them on the next start still to be looked at
+- [x] Keep thumbnails between runs: saved as small PNGs per collection on
+      exit, shown until each scene draws a fresh one. Tested: the saved picture
+      shows on the scene card from the first frame of the next start
 
 ### D. Recording and streaming
 - [x] Replay buffer: a "Replay Buffer" output (Settings → Output → Add;
@@ -515,7 +541,7 @@ on real hardware · `[ ]` planned
       (was every 0.5 s, and the cards showed the live canvas), one more as a
       scene leaves the screen, and the new scene's first one 0.5 s after
 
-- [~] Stream delay (Settings → Stream → Stream delay, 1–1800 s; OBS's
+- [x] Stream delay (Settings → Stream → Stream delay, 1–1800 s; OBS's
       Advanced → Stream Delay). Built-in encoders: each delayed stream
       goes to a local relay that holds it and sends it on N s later with
       an FFmpeg that only copies (first seconds pre-rolled so FFmpeg's
@@ -525,7 +551,8 @@ on real hardware · `[ ]` planned
       until the delay has played out; pressing the button again ends it
       at once. Vertical streams delayed too. Tested (built-in x264, 5 s, to
       a local RTMP server): every frame arrived, the stream ran on 5.2 s
-      after Stop. OBS-encoder delay still to test
+      after Stop. OBS encoder (x264, 5 s): libobs's delay active, first bytes 8 s after
+      Start, ran on 6.7 s after Stop, every frame arrived
 - [x] Manual file splitting: Split next to Pause, "Split recording file"
       hotkey, obs-websocket SplitRecordFile (now with the RecordFileChanged
       event). Built-in encoders start the new file before closing the old
@@ -610,14 +637,14 @@ on real hardware · `[ ]` planned
       scenes below (live when on screen, else their latest snapshot); click
       = Preview in Studio Mode (Program otherwise), double-click = Program.
       [ ] Single-source projectors
-- [~] Stats panel (dockable, menu → Panels → Stats): canvas, rendering fps,
+- [x] Stats panel (dockable, menu → Panels → Stats): canvas, rendering fps,
       render time avg / max against the frame budget, late frames, OBS
       Next's CPU and memory, and per output (stream, recording, replay)
       time and dropped frames (built-in encoders; OBS encoders count in
       libobs). Shown as tiles that flow into as many columns as fit and
       wrap their text (a narrow panel squeezed the grid and hid values).
-      Its numbers checked through obs-websocket GetStats; the panel itself
-      still to be looked at
+      Its numbers checked through obs-websocket GetStats and the panel
+      itself
 - [x] Quick transitions and a T-bar in Studio Mode: "Cut" and "Fade"
       (300 ms) buttons above the transition button (which now shows the
       chosen transition's name), and a T-bar below it: pull down to blend
@@ -625,7 +652,7 @@ on real hardware · `[ ]` planned
       the middle to keep it, before the middle to go back
 - [x] Screenshots of Program as PNG (menu → View → Screenshot of Program,
       a "Screenshot of Program" hotkey, imported OBS `OBSBasic.Screenshot`,
-      obs-websocket SaveSourceScreenshot for the Program scene): saved as
+      obs-websocket Save/GetSourceScreenshot for any scene or source): saved as
       "Screenshot <date>.png" in the recording folder. [ ] Single sources
 - [x] Setup wizard on first run (no settings.json yet; menu → Setup
       wizard… any time): import from OBS Studio, or streaming/recording,
@@ -761,6 +788,11 @@ on real hardware · `[ ]` planned
       refresh per frame), the OBS install lookup is cached instead of
       checking folders on disk several times per frame, and the plugin
       list is shared instead of copied every frame
+      A short hitch of the whole UI (preview too) when the mouse swept
+      over the window: mouse movement counted as an edit, so the scene
+      collection was saved on the UI thread every 2 s; now only real
+      input counts and saving runs on a background thread (UI frames
+      stay under 1 ms while sweeping).
 - [x] UI frames paced to the monitor: the UI draws at most once per
       refresh of the monitor it's on (no vsync wait, so floating panels
       don't add a refresh each), and the render thread asks for a repaint
@@ -773,25 +805,33 @@ on real hardware · `[ ]` planned
       while off screen, so switching is instant and videos / browser
       animations don't restart. Off by default (like OBS: off-screen
       sources pause)
-- [~] Scenes autosave: checked every 2 s only after mouse / keyboard
+- [x] Scenes autosave: checked every 2 s only after mouse / keyboard
       input; otherwise every 20 s (remote control, automation, hotkeys from
       another app). Closing always saves. Tested: a remote-control change was
       saved after 16 s. A collection that can't be read is now copied aside
       (`.json.unreadable-…`) before autosave writes over it
-- [~] Frame-time and GPU-time measurement in the stats panel: GPU time
+      Mouse movement alone no longer counts as input (checking a big
+      collection while hovering showed as a hitch every 2 s), and the
+      text is made and written on a background thread (a newer save
+      always wins).
+- [x] Frame-time and GPU-time measurement in the stats panel: GPU time
       per frame from timestamp queries (when the GPU has them), frame time
       (time between frames, average and longest), CPU render time
+      Tested: shown in the Stats panel (render, GPU and frame time
+      against the budget).
 - [x] Do no work for hidden panels and a minimized window: minimized (and
       no projector or floating panel open), the UI ticks 10 times a second
       and draws nothing, the render thread stops waking it each frame, and
       the Studio Mode preview isn't composited. Hidden dock tabs were
       already skipped (egui_dock draws only the visible ones)
-- [~] The window redraws at the canvas rate only while a live canvas is on
+- [x] The window redraws at the canvas rate only while a live canvas is on
       screen (preview, projector, vertical canvas). Otherwise (Settings,
       Help, the preview tab behind another) it redraws for input and its
       own timer: ~30 fps in Studio for meters, ~20 fps elsewhere. Scene
       cards showing Program / Preview refresh with that timer
-- [~] Zero-copy everywhere: display capture → compositor → encoder (no
+      Tested: ~30 fps with the preview tab behind another, the canvas
+      rate with it shown.
+- [x] Zero-copy everywhere: display capture → compositor → encoder (no
       CPU readback unless an output needs it). Display capture, plugin
       sources and the main GPU H.264 / HEVC outputs already were; now ISO
       recordings and the vertical canvas's streams / recordings with GPU
@@ -799,11 +839,14 @@ on real hardware · `[ ]` planned
       encoder fed from a shared texture ring), and an extra canvas is only
       converted to NV12 and read back when x264 / AV1 needs it. Still on
       the CPU by nature: x264, FFmpeg's AV1 encoders, the virtual camera
-- [~] Startup time: load plugins in the background, show the UI immediately.
+      Confirmed on AMD.
+- [x] Startup time: load plugins in the background, show the UI immediately.
       The plugin host already starts as its own process and the plugin
       scan runs on a thread; commands to it are now written by their own
       thread too, so the UI no longer waits while libobs starts (with many
       plugin sources the pipe filled and the UI froze until it was up)
+      Measured: window after 1.1 s, Studio ready after 2.0 s, plugins
+      loading behind it.
 - [~] Benchmarks against OBS Studio on the same scene collection: Stats
       panel → "Run benchmark (60 s)" saves per-second CSV + a summary to
       `benchmarks\`; docs/BENCHMARKS.md has the procedure for both apps.
@@ -818,13 +861,16 @@ on real hardware · `[ ]` planned
       Check for updates…) and installs on request. Signing is wired into
       the release workflow, off until a certificate is added
       (docs/RELEASING.md)
-- [~] Crash reports (with the user's consent) and a log viewer: panics write
+- [x] Crash reports (with the user's consent) and a log viewer: panics write
       crashes/crash-<time>.txt (message, place, backtrace, version, Windows
       build); an unclean exit is noticed too. The next start offers to open
       a prefilled GitHub issue (the user submits it) or the logs. ⋮ → View
       logs… shows the plugin host, encoder, frame-timing logs and crash
       reports, with search and copy
-- [~] CI: build, `cargo test`, clippy on every change
+      Tested: a panic's report (no personal paths), the next start's
+      offer, the log viewer; a hard crash is offered without an old
+      report.
+- [x] CI: build, `cargo test`, clippy on every change
       (.github/workflows/ci.yml; clippy reports but doesn't block yet)
 - [ ] Linux, then macOS (compositor and plugin host are mostly portable;
       capture and encoders aren't)
@@ -832,5 +878,4 @@ on real hardware · `[ ]` planned
 ---
 
 ## Known issues
-- Remote-control screenshots cover scenes on Program / Preview only (OBS
-  can also capture a single source).
+None right now.

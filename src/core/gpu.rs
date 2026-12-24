@@ -541,6 +541,9 @@ pub struct IsoPlan {
     pub out: (u32, u32),
     pub encode: bool,
     pub preview: bool,
+    /// Cleared to transparent, not black (a source on its own keeps its
+    /// alpha, like OBS's source screenshots).
+    pub transparent: bool,
 }
 
 /// GPU side of one extra canvas.
@@ -558,6 +561,8 @@ struct IsoTarget {
     /// Hardware encoder rings this canvas is copied into (zero-copy
     /// recorders), opened: generation → (textures, next slot).
     hw: HashMap<u64, (Vec<wgpu::Texture>, usize)>,
+    /// Drawn on transparent (`IsoPlan::transparent`) last frame.
+    transparent: bool,
 }
 
 impl IsoTarget {
@@ -1215,7 +1220,13 @@ impl GpuCompositor {
             let Some(t) = iso.get_mut(&p.key) else {
                 continue;
             };
-            self.draw(&mut encoder, Target::View(&t.canvas.view), &p.items, None);
+            t.transparent = p.transparent;
+            let target = if p.transparent {
+                Target::Clear(&t.canvas.view)
+            } else {
+                Target::View(&t.canvas.view)
+            };
+            self.draw(&mut encoder, target, &p.items, None);
             t.mapping = None;
             // Zero-copy recorders: the canvas into each one's ring.
             let rings = self.iso_rings.get(&p.key).cloned().unwrap_or_default();
@@ -1401,7 +1412,29 @@ impl GpuCompositor {
     /// A canvas's pixels (RGBA, sRGB, no padding) for screenshots. Waits
     /// for the GPU.
     pub fn read_canvas(&self, canvas: Canvas) -> Option<(u32, u32, Vec<u8>)> {
-        let (w, h) = self.base;
+        self.read_texture(&self.canvases[canvas as usize].texture, self.base)
+    }
+
+    /// An extra canvas's pixels (see `read_canvas`), once it has been
+    /// drawn: `None` until the plan that adds it has been rendered.
+    pub fn read_extra(&self, key: &str) -> Option<(u32, u32, Vec<u8>)> {
+        let t = self.iso.get(key)?;
+        let (w, h, mut px) = self.read_texture(&t.canvas.texture, t.size)?;
+        // The canvas holds premultiplied colour; images want it straight.
+        if t.transparent {
+            for p in px.chunks_exact_mut(4) {
+                let a = p[3] as u32;
+                if a > 0 && a < 255 {
+                    for c in &mut p[..3] {
+                        *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+                    }
+                }
+            }
+        }
+        Some((w, h, px))
+    }
+
+    fn read_texture(&self, texture: &wgpu::Texture, (w, h): (u32, u32)) -> Option<(u32, u32, Vec<u8>)> {
         let row = (w * 4).div_ceil(256) * 256;
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("screenshot"),
@@ -1416,7 +1449,7 @@ impl GpuCompositor {
             });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.canvases[canvas as usize].texture,
+                texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -1844,6 +1877,7 @@ impl GpuCompositor {
             out,
             egui,
             hw: HashMap::new(),
+            transparent: false,
         }
     }
 

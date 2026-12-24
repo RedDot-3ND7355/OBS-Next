@@ -31,6 +31,9 @@ impl Default for RemoteSettings {
 /// Server state owned by the app.
 #[derive(Default)]
 pub(crate) struct Remote {
+    /// Screenshots of what isn't on screen, waiting for its pictures:
+    /// answered from `remote_shots` once they're there.
+    shots: Vec<ShotJob>,
     pub settings: RemoteSettings,
     server: Option<Server>,
     pub error: Option<String>,
@@ -176,6 +179,19 @@ fn scene_uuid(name: &str) -> String {
     format!("obsnext-scene-{name}")
 }
 
+/// A screenshot waiting for its solo canvas (see `Remote::shots`).
+struct ShotJob {
+    pending: Pending,
+    key: String,
+    since: std::time::Instant,
+}
+
+/// What a screenshot is of.
+enum ShotOf {
+    Canvas(Canvas),
+    Solo(super::Solo),
+}
+
 /// Screenshot image formats (OBS takes Qt's; these are the ones clients use).
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum ShotFormat {
@@ -233,9 +249,10 @@ fn str_field<'a>(d: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 impl ObsNextApp {
-    /// The canvas showing the screenshot's source: Program, or Preview in
-    /// Studio Mode (the scene there). Other sources aren't drawn alone.
-    fn shot_canvas(&self, d: &Value) -> Result<Canvas, Reply> {
+    /// What the screenshot is of: Program or Preview (Studio Mode) when
+    /// the source is the scene there (or none is named); else that scene,
+    /// group or source drawn on its own.
+    fn shot_target(&self, d: &Value) -> Result<ShotOf, Reply> {
         let name = str_field(d, "sourceName")
             .map(str::to_string)
             .or_else(|| {
@@ -249,26 +266,38 @@ impl ObsNextApp {
         };
         let program = scene(self.compositor.program_scene).unwrap_or_default();
         if name.is_empty() || name == program {
-            return Ok(Canvas::Program);
+            return Ok(ShotOf::Canvas(Canvas::Program));
         }
         if self.studio_mode && scene(self.preview_scene).as_deref() == Some(name.as_str()) {
-            return Ok(Canvas::Preview);
+            return Ok(ShotOf::Canvas(Canvas::Preview));
         }
-        if !self.compositor.scenes.iter().any(|s| s.name == name)
-            && self.find_input(&json!({ "inputName": name })).is_err()
-        {
-            return Err(Reply::err(status::RESOURCE_NOT_FOUND, "No source with that name"));
+        if self.compositor.scenes.iter().any(|s| s.name == name) {
+            return Ok(ShotOf::Solo(super::Solo::Scene(name)));
         }
-        Err(Reply::err(
-            status::INVALID_RESOURCE_STATE,
-            "Only the scene on Program (or on Preview in Studio Mode) can be captured",
-        ))
+        if self.compositor.groups.iter().any(|g| g.name == name) {
+            return Ok(ShotOf::Solo(super::Solo::Group(name)));
+        }
+        // A source (the item with a picture, if it's in several scenes).
+        let mut found = self.sources_iter().filter(|s| s.name == name && !s.is_container());
+        let first = found.next().ok_or_else(|| {
+            Reply::err(status::RESOURCE_NOT_FOUND, "No source with that name")
+        })?;
+        let with_picture = std::iter::once(first)
+            .chain(found)
+            .find(|s| s.latest_pixels.is_some())
+            .unwrap_or(first);
+        Ok(ShotOf::Solo(super::Solo::Source(with_picture.id)))
     }
 
     /// A screenshot of `canvas`, scaled as asked (`imageWidth` /
     /// `imageHeight`, 8-4096) and encoded (`imageCompressionQuality` for
     /// JPEG: 0-100, -1 = default).
-    fn shot_bytes(&self, canvas: Canvas, d: &Value, format: ShotFormat) -> Result<Vec<u8>, Reply> {
+    fn shot_bytes(
+        &self,
+        target: crate::core::engine::ShotTarget,
+        d: &Value,
+        format: ShotFormat,
+    ) -> Result<Vec<u8>, Reply> {
         let dim = |k: &str| -> Result<Option<u32>, Reply> {
             match d.get(k).filter(|v| !v.is_null()) {
                 None => Ok(None),
@@ -303,7 +332,7 @@ impl ObsNextApp {
             N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let shot = engine
-            .screenshot_wait(canvas, tmp.clone(), Duration::from_secs(3))
+            .screenshot_wait_of(target, tmp.clone(), Duration::from_secs(3))
             .and_then(|p| std::fs::read(&p).map_err(|e| e.to_string()));
         let _ = std::fs::remove_file(&tmp);
         let png = shot.map_err(|why| Reply::err(status::REQUEST_PROCESSING_FAILED, why))?;
@@ -364,6 +393,27 @@ impl ObsNextApp {
         };
         let requests = server.take_requests();
         for pending in requests {
+            // Something off screen: drawn on its own once it has pictures.
+            if matches!(
+                pending.request_type.as_str(),
+                "GetSourceScreenshot" | "SaveSourceScreenshot"
+            ) {
+                match self.start_solo_shot(&pending.request_type, &pending.data) {
+                    Ok(Some(key)) => {
+                        self.remote.shots.push(ShotJob {
+                            pending,
+                            key,
+                            since: std::time::Instant::now(),
+                        });
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(r) => {
+                        pending.answer(r);
+                        continue;
+                    }
+                }
+            }
             let reply = self.handle_remote(&pending.request_type, &pending.data);
             if pending.request_type == "BroadcastCustomEvent" && reply.code == status::SUCCESS {
                 if let Some(server) = &self.remote.server {
@@ -377,7 +427,106 @@ impl ObsNextApp {
             }
             pending.answer(reply);
         }
+        self.remote_shots(ctx);
         self.remote_events();
+    }
+
+    /// A screenshot request for something that isn't on Program / Preview:
+    /// give it a canvas of its own and return its key (answered later by
+    /// `remote_shots`). `None`: a main canvas (answered right away).
+    fn start_solo_shot(&mut self, request: &str, d: &Value) -> Result<Option<String>, Reply> {
+        let path = (request == "SaveSourceScreenshot")
+            .then(|| str_field(d, "imageFilePath"))
+            .flatten();
+        if request == "SaveSourceScreenshot" && path.is_none() {
+            return Err(Reply::err(status::MISSING_REQUEST_FIELD, "Missing imageFilePath"));
+        }
+        shot_format(d, path)?;
+        match self.shot_target(d)? {
+            ShotOf::Canvas(_) => Ok(None),
+            ShotOf::Solo(what) => {
+                static K: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let key = format!(
+                    "solo:{}",
+                    K.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                );
+                self.solo.push((key.clone(), what));
+                Ok(Some(key))
+            }
+        }
+    }
+
+    /// Answer the solo screenshots whose pictures are there (or that
+    /// waited too long), and let their canvases go.
+    fn remote_shots(&mut self, ctx: &egui::Context) {
+        if self.remote.shots.is_empty() {
+            return;
+        }
+        for job in std::mem::take(&mut self.remote.shots) {
+            let what = self
+                .solo
+                .iter()
+                .find(|(k, _)| *k == job.key)
+                .map(|(_, w)| w.clone());
+            let ready = what.as_ref().is_some_and(|w| self.solo_ready(w));
+            let late = job.since.elapsed() > Duration::from_millis(2500);
+            if !ready && !late {
+                self.remote.shots.push(job);
+                continue;
+            }
+            // Scenes / groups: what's there once waited long enough (a
+            // source in them may never show a picture, e.g. audio only).
+            let anyway = late && matches!(what, Some(super::Solo::Scene(_) | super::Solo::Group(_)));
+            let reply = if ready || anyway {
+                self.publish_plan();
+                let target = crate::core::engine::ShotTarget::Extra(job.key.clone());
+                self.finish_shot(&job.pending.request_type, &job.pending.data, target)
+            } else {
+                Reply::err(
+                    status::REQUEST_PROCESSING_FAILED,
+                    "The source has no picture yet",
+                )
+            };
+            self.solo.retain(|(k, _)| *k != job.key);
+            job.pending.answer(reply);
+        }
+        // Keep checking (the UI may be idle otherwise).
+        if !self.remote.shots.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(15));
+        }
+    }
+
+    /// Take the screenshot and answer: the file written (Save…) or the
+    /// image in the reply (Get…).
+    fn finish_shot(
+        &mut self,
+        request: &str,
+        d: &Value,
+        target: crate::core::engine::ShotTarget,
+    ) -> Reply {
+        let path = str_field(d, "imageFilePath").map(str::to_string);
+        let format = match shot_format(d, path.as_deref()) {
+            Ok(f) => f,
+            Err(r) => return r,
+        };
+        let bytes = match self.shot_bytes(target, d, format) {
+            Ok(b) => b,
+            Err(r) => return r,
+        };
+        if request == "SaveSourceScreenshot" {
+            let Some(path) = path else {
+                return Reply::err(status::MISSING_REQUEST_FIELD, "Missing imageFilePath");
+            };
+            // Written before the reply, like OBS (clients open the file
+            // right away).
+            return match std::fs::write(&path, bytes) {
+                Ok(()) => Reply::done(),
+                Err(e) => Reply::err(status::REQUEST_PROCESSING_FAILED, e.to_string()),
+            };
+        }
+        Reply::ok(json!({
+            "imageData": format!("data:{};base64,{}", format.mime(), websocket::base64(&bytes)),
+        }))
     }
 
     fn remote_snapshot(&self) -> Snapshot {
@@ -970,30 +1119,18 @@ impl ObsNextApp {
                 self.transition();
                 Reply::done()
             }
-            // The scene on Program (or, in Studio Mode, on Preview), like a
-            // canvas screenshot in OBS: scaled and in the format asked for.
-            "SaveSourceScreenshot" => {
-                let Some(path) = str_field(d, "imageFilePath") else {
-                    return Reply::err(status::MISSING_REQUEST_FIELD, "Missing imageFilePath");
-                };
-                let format = tryr!(shot_format(d, Some(path)));
-                let canvas = tryr!(self.shot_canvas(d));
-                let bytes = tryr!(self.shot_bytes(canvas, d, format));
-                // Written before the reply, like OBS (clients open the file
-                // right away).
-                match std::fs::write(path, bytes) {
-                    Ok(()) => Reply::done(),
-                    Err(e) => Reply::err(status::REQUEST_PROCESSING_FAILED, e.to_string()),
+            // Program / Preview (others are drawn on their own first: see
+            // `start_solo_shot`): scaled and in the format asked for.
+            "SaveSourceScreenshot" | "GetSourceScreenshot" => match self.shot_target(d) {
+                Ok(ShotOf::Canvas(c)) => {
+                    self.finish_shot(request, d, crate::core::engine::ShotTarget::Canvas(c))
                 }
-            }
-            "GetSourceScreenshot" => {
-                let format = tryr!(shot_format(d, None));
-                let canvas = tryr!(self.shot_canvas(d));
-                let bytes = tryr!(self.shot_bytes(canvas, d, format));
-                Reply::ok(json!({
-                    "imageData": format!("data:{};base64,{}", format.mime(), websocket::base64(&bytes)),
-                }))
-            }
+                Ok(ShotOf::Solo(_)) => Reply::err(
+                    status::REQUEST_PROCESSING_FAILED,
+                    "Only answered from the request queue",
+                ),
+                Err(r) => r,
+            },
             "GetStudioModeEnabled" => Reply::ok(json!({ "studioModeEnabled": self.studio_mode })),
             "SetStudioModeEnabled" => {
                 let on = tryr!(flag("studioModeEnabled"));

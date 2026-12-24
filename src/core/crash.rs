@@ -111,8 +111,12 @@ pub fn take_last() -> Option<LastCrash> {
 /// run's state goes to `take_last`).
 pub fn start() {
     let _ = std::fs::create_dir_all(crashes_dir());
-    let previous = (session_lock().exists() || pending().exists()).then(|| LastCrash {
-        report: newest_report(),
+    // A panic leaves `pending` with its report; the lock alone means a hard
+    // crash with no report (the newest one on disk is from an earlier crash,
+    // already offered).
+    let panicked = pending().exists();
+    let previous = (session_lock().exists() || panicked).then(|| LastCrash {
+        report: if panicked { newest_report() } else { None },
     });
     let _ = std::fs::remove_file(pending());
     if let Ok(mut l) = LAST.lock() {
@@ -214,7 +218,7 @@ pub fn issue_url(crash: &LastCrash) -> String {
     // Long backtraces go past what browsers and GitHub accept in a link.
     let mut details: String = details.chars().take(5000).collect();
     if details.len() < crash.report.as_ref().map_or(0, |r| r.1.len()) {
-        details.push_str("\n… (cut: the full report is attached)");
+        details.push_str("\n… (cut: please attach the full report file, its folder opens with this page)");
     }
     let body = format!(
         "**What were you doing when it happened?**\n\n\n**Crash report**\n```\n{details}\n```\n"

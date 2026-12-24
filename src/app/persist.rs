@@ -465,8 +465,41 @@ const SCENE_SAVE_INTERVAL: Duration = Duration::from_secs(2);
 /// or hotkeys in another app: checked this often (closing always saves).
 const SCENE_IDLE_INTERVAL: Duration = Duration::from_secs(20);
 
+/// Collection saves, numbered: a slower, older one never overwrites a
+/// newer one (a background save still running when closing saves).
+static SCENE_SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SCENE_WRITTEN: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+
+/// Turn `saved` into text and write it to `path` unless it's `previous`
+/// (unchanged) or a newer save got there first. The text written, if any.
+fn write_scenes(
+    path: &std::path::Path,
+    saved: &SavedScenes,
+    previous: &str,
+    seq: u64,
+) -> Result<Option<String>, String> {
+    let json = serde_json::to_string_pretty(saved).map_err(|e| e.to_string())?;
+    if json == previous {
+        return Ok(None);
+    }
+    let mut written = SCENE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seq <= *written {
+        return Ok(None);
+    }
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, &json).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    *written = seq;
+    Ok(Some(json))
+}
+
 impl ObsNextApp {
-    fn scenes_json(&self) -> Option<String> {
+    /// What the collection file holds, before it's turned into text (cheap:
+    /// the text is made off the UI thread when autosaving).
+    fn scenes_snapshot(&self) -> SavedScenes {
         let name = |i: Option<usize>| {
             i.and_then(|i| self.compositor.scenes.get(i))
                 .map(|s| s.name.clone())
@@ -502,11 +535,25 @@ impl ObsNextApp {
             },
             vertical: self.vertical.program.clone(),
         };
-        serde_json::to_string_pretty(&saved).ok()
+        saved
     }
 
-    /// Write scenes.json if anything changed since the last save.
+    /// Write the collection if anything changed since the last save.
+    /// Checked every couple of seconds after input (on a background thread:
+    /// a big collection takes several frames to turn into text); `force`
+    /// (closing, switching collections) saves right here and now.
     pub(super) fn autosave_scenes(&mut self, force: bool) {
+        // Finished background saves.
+        while let Ok((path, json)) = self.scenes_saves.1.try_recv() {
+            self.scenes_save_running = false;
+            match json {
+                Ok(Some(json)) if path == super::library::collection_path(&self.collection_name) => {
+                    self.scenes_saved = json
+                }
+                Ok(_) => {}
+                Err(e) => self.notify(format!("Couldn't save scenes: {e}")),
+            }
+        }
         if !force && self.scenes_checked.elapsed() < SCENE_SAVE_INTERVAL {
             return;
         }
@@ -518,29 +565,32 @@ impl ObsNextApp {
         {
             return;
         }
+        // One at a time (the next check comes in two seconds anyway).
+        if !force && self.scenes_save_running {
+            return;
+        }
         self.scenes_checked = Instant::now();
         self.scenes_idle_checked = Instant::now();
         self.scenes_activity = false;
         self.autosave_workspace();
-        let Some(json) = self.scenes_json() else {
-            return;
-        };
-        if json == self.scenes_saved {
-            return;
-        }
+        let snapshot = self.scenes_snapshot();
         let path = super::library::collection_path(&self.collection_name);
-        let result = (|| -> Result<(), String> {
-            if let Some(dir) = path.parent() {
-                fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let seq = SCENE_SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let previous = self.scenes_saved.clone();
+        if force {
+            match write_scenes(&path, &snapshot, &previous, seq) {
+                Ok(Some(json)) => self.scenes_saved = json,
+                Ok(None) => {}
+                Err(e) => self.notify(format!("Couldn't save scenes: {e}")),
             }
-            let tmp = path.with_extension("json.tmp");
-            fs::write(&tmp, &json).map_err(|e| e.to_string())?;
-            fs::rename(&tmp, &path).map_err(|e| e.to_string())
-        })();
-        match result {
-            Ok(()) => self.scenes_saved = json,
-            Err(e) => self.notify(format!("Couldn't save scenes: {e}")),
+            return;
         }
+        self.scenes_save_running = true;
+        let tx = self.scenes_saves.0.clone();
+        std::thread::spawn(move || {
+            let r = write_scenes(&path, &snapshot, &previous, seq);
+            let _ = tx.send((path, r));
+        });
     }
 
     /// Restore the current collection's scenes (keeps the defaults when it

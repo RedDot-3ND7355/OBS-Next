@@ -13,6 +13,14 @@ use super::audio::ChannelFeed;
 use super::audio_bus::AudioBus;
 use super::ffmpeg::{EncodeManager, SessionEnded};
 use super::gpu::{Canvas, GpuCompositor, RenderPlan, Thumbnail};
+
+/// What a screenshot is of: a main canvas, or an extra one
+/// (`RenderPlan::iso`, by key: a scene or source drawn on its own).
+#[derive(Clone, Debug)]
+pub enum ShotTarget {
+    Canvas(Canvas),
+    Extra(String),
+}
 use eframe::egui_wgpu::RenderState;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,7 +52,8 @@ struct Shared {
     /// Render numbers for the Stats panel (updated every second).
     stats: Mutex<RenderStats>,
     /// Screenshot asked for: canvas and PNG path; the result goes to `shots`.
-    shot_request: Mutex<Option<(Canvas, std::path::PathBuf)>>,
+    /// (what, file, frames waited for an extra canvas to appear).
+    shot_request: Mutex<Option<(ShotTarget, std::path::PathBuf, u32)>>,
     shots: Mutex<Vec<Result<std::path::PathBuf, String>>>,
     /// ISO recordings running, by key (frames from the plan's `iso`).
     /// Keys "<target>/<name>" take the frames of extra canvas <target>
@@ -338,21 +347,27 @@ impl Engine {
 
     /// Save a PNG of a canvas after the next frame (see `take_screenshots`).
     pub fn screenshot(&self, canvas: Canvas, path: std::path::PathBuf) {
-        *lock(&self.shared.shot_request) = Some((canvas, path));
+        self.screenshot_of(ShotTarget::Canvas(canvas), path);
     }
 
-    /// Save a PNG of a canvas and wait until it's written (remote control:
+    /// The same for an extra canvas too (`RenderPlan::iso`, by key).
+    pub fn screenshot_of(&self, target: ShotTarget, path: std::path::PathBuf) {
+        *lock(&self.shared.shot_request) = Some((target, path, 0));
+    }
+
+    /// Save a PNG of a canvas (or an extra one: publish the plan that adds
+    /// it first) and wait until it's written (remote control:
     /// obs-websocket clients read the file as soon as the reply comes). The
     /// result stays queued for `take_screenshots` too. Call it from the
     /// thread that takes the screenshots (the UI), or results can be missed.
-    pub fn screenshot_wait(
+    pub fn screenshot_wait_of(
         &self,
-        canvas: Canvas,
+        target: ShotTarget,
         path: std::path::PathBuf,
         timeout: Duration,
     ) -> Result<std::path::PathBuf, String> {
         let before = lock(&self.shared.shots).len();
-        self.screenshot(canvas, path);
+        self.screenshot_of(target, path);
         let until = Instant::now() + timeout;
         loop {
             if let Some(r) = lock(&self.shared.shots).get(before) {
@@ -919,8 +934,26 @@ fn render_loop(mut compositor: GpuCompositor, shared: Arc<Shared>, ctx: egui::Co
             }
         }
         let shot = lock(&shared.shot_request).take();
-        if let Some((canvas, path)) = shot {
-            let result = match compositor.read_canvas(canvas) {
+        let mut continue_shot = false;
+        if let Some((target, path, waited)) = shot {
+            let pixels = match &target {
+                ShotTarget::Canvas(c) => compositor.read_canvas(*c),
+                ShotTarget::Extra(key) => compositor.read_extra(key),
+            };
+            // An extra canvas comes with the next plan this thread takes:
+            // wait a few frames for it (unless a new request came).
+            let pixels = match (pixels, &target) {
+                (None, ShotTarget::Extra(_)) if waited < 30 => {
+                    let mut q = lock(&shared.shot_request);
+                    if q.is_none() {
+                        *q = Some((target, path.clone(), waited + 1));
+                        continue_shot = true;
+                    }
+                    None
+                }
+                (p, _) => p,
+            };
+            let result = match pixels {
                 Some((w, h, rgba)) => {
                     // Encoding takes a while: off the render thread.
                     let shared = shared.clone();
@@ -930,6 +963,7 @@ fn render_loop(mut compositor: GpuCompositor, shared: Arc<Shared>, ctx: egui::Co
                     });
                     None
                 }
+                None if continue_shot => None,
                 None => Some(Err("couldn't read the canvas".to_string())),
             };
             if let Some(r) = result {

@@ -359,6 +359,12 @@ pub struct ObsNextApp {
     transition_from: Option<(String, Instant)>,
     /// scenes.json as last written, and when we last checked for changes.
     scenes_saved: String,
+    /// Background collection saves: (collection file, text written).
+    scenes_saves: (
+        std::sync::mpsc::Sender<SceneSaveResult>,
+        std::sync::mpsc::Receiver<SceneSaveResult>,
+    ),
+    scenes_save_running: bool,
     scenes_checked: Instant,
     /// Input since the last scene autosave check (see `autosave_scenes`).
     scenes_activity: bool,
@@ -489,6 +495,9 @@ pub struct ObsNextApp {
     twitch_lookup_pending: bool,
     /// Scenes being recorded on their own right now (ISO).
     iso_running: Vec<String>,
+    /// Scenes, groups and sources drawn on their own (a canvas each, by
+    /// key): remote screenshots of what isn't on Program / Preview.
+    solo: Vec<(String, Solo)>,
     /// Automation rules (Settings → Automation).
     automation: automation::Automation,
     /// CPU sampling for the Stats panel.
@@ -629,6 +638,8 @@ impl ObsNextApp {
             last_program: None,
             transition_from: None,
             scenes_saved: String::new(),
+            scenes_saves: std::sync::mpsc::channel(),
+            scenes_save_running: false,
             scenes_checked: Instant::now(),
             scenes_activity: false,
             scenes_idle_checked: Instant::now(),
@@ -689,6 +700,7 @@ impl ObsNextApp {
             bench_last: None,
             automation: Default::default(),
             iso_running: Vec::new(),
+            solo: Vec::new(),
             chat: Default::default(),
             vertical: Default::default(),
             keep_all_loaded: false,
@@ -982,6 +994,7 @@ impl ObsNextApp {
                     out: crate::core::video::output(),
                     encode: true,
                     preview: false,
+                    transparent: false,
                 })
             })
             .collect::<Vec<_>>();
@@ -998,7 +1011,13 @@ impl ObsNextApp {
                     out: size,
                     encode: !self.vertical.running.is_empty(),
                     preview: true,
+                    transparent: false,
                 });
+            }
+        }
+        for (key, what) in &self.solo {
+            if let Some(p) = self.solo_plan(key, what, &items, time, &fx) {
+                iso.push(p);
             }
         }
         engine.set_plan(RenderPlan {
@@ -1197,6 +1216,99 @@ impl ObsNextApp {
                     blend: it.blend,
                     scale: it.scale_filter,
                 });
+            }
+        }
+    }
+
+    /// A scene, group or source drawn on its own canvas: a scene at its
+    /// canvas size, like Program; a group at its own size; a source at its
+    /// frame's size, keeping its alpha. `None`: it's gone, or a source with
+    /// no picture yet.
+    fn solo_plan(
+        &self,
+        key: &str,
+        what: &Solo,
+        items: &dyn Fn(Option<usize>) -> Vec<PlanItem>,
+        time: f32,
+        fx: &std::cell::RefCell<Vec<crate::core::gpu::ContainerPlan>>,
+    ) -> Option<crate::core::gpu::IsoPlan> {
+        // Draws `size` pixels 1:1 onto a canvas of `size` (the compositor
+        // places items in main-canvas units).
+        let fill = |size: (u32, u32)| {
+            let (cw, ch) = crate::core::video::canvas();
+            crate::core::transform::Transform {
+                scale: [
+                    cw as f32 / size.0.max(1) as f32,
+                    ch as f32 / size.1.max(1) as f32,
+                ],
+                ..Default::default()
+            }
+        };
+        let plan = |items: Vec<PlanItem>, size: (u32, u32), transparent: bool| {
+            crate::core::gpu::IsoPlan {
+                key: key.to_string(),
+                items,
+                canvas: size,
+                out: size,
+                encode: false,
+                preview: false,
+                transparent,
+            }
+        };
+        match what {
+            Solo::Scene(name) => {
+                let i = self.compositor.scenes.iter().position(|s| &s.name == name)?;
+                let size = self.compositor.scenes[i].canvas();
+                let mut list = items(Some(i));
+                // A vertical scene: its own size, not the main canvas's.
+                if size != crate::core::video::canvas() {
+                    for it in &mut list {
+                        it.parents.push((fill(size), size));
+                    }
+                }
+                Some(plan(list, even(size), false))
+            }
+            Solo::Group(name) => {
+                let g = self.compositor.groups.iter().find(|g| &g.name == name)?;
+                let size = g.canvas();
+                let mut parents = vec![(fill(size), size)];
+                let mut visiting = vec![format!("group:{name}")];
+                let mut list = Vec::new();
+                self.plan_scene(g, &mut parents, &mut visiting, time, fx, &mut list);
+                Some(plan(list, even(size), true))
+            }
+            Solo::Source(id) => {
+                let src = self
+                    .compositor
+                    .scenes
+                    .iter()
+                    .chain(self.compositor.groups.iter())
+                    .flat_map(|s| s.items.iter())
+                    .map(|it| &it.source)
+                    .find(|s| s.id == *id)?;
+                let frame = src.latest_pixels.clone()?;
+                let size = frame
+                    .try_lock()
+                    .ok()
+                    .map(|f| (f.width, f.height))
+                    .filter(|&(w, h)| w > 0 && h > 0)
+                    .or_else(|| src.last_frame.as_ref().map(|f| (f.width, f.height)))
+                    .filter(|&(w, h)| w > 0 && h > 0)?;
+                let size = even(size);
+                let item = PlanItem {
+                    id: src.id,
+                    frame,
+                    transform: Some(Default::default()),
+                    keep_alpha: true,
+                    fx: match (&src.obs_origin, src.is_plugin()) {
+                        (Some(o), false) => crate::core::native_filters::params(&o.filters, time),
+                        _ => Default::default(),
+                    },
+                    parents: vec![(fill(size), size)],
+                    blend: Default::default(),
+                    scale: Default::default(),
+                };
+                Some(plan(vec![item], size, true))
             }
         }
     }
@@ -1408,7 +1520,6 @@ impl ObsNextApp {
     /// Scenes and groups shown on screen right now (Program, Preview in
     /// Studio Mode, a fading-out scene, and everything nested in them).
     fn on_air_containers(&self) -> std::collections::HashSet<String> {
-        use crate::core::capture::CaptureKind;
         let mut on_air = std::collections::HashSet::new();
         let mut stack: Vec<String> = Vec::new();
         // Program / Preview, unless nothing needs the main canvas.
@@ -1441,8 +1552,20 @@ impl ObsNextApp {
                 stack.push(format!("scene:{n}"));
             }
         }
+        self.reachable_containers(stack, &mut on_air);
+        on_air
+    }
+
+    /// `stack`'s scenes / groups and every one nested in them (visible
+    /// items), added to `out` as "scene:…" / "group:…".
+    fn reachable_containers(
+        &self,
+        mut stack: Vec<String>,
+        out: &mut std::collections::HashSet<String>,
+    ) {
+        use crate::core::capture::CaptureKind;
         while let Some(key) = stack.pop() {
-            if !on_air.insert(key.clone()) {
+            if !out.insert(key.clone()) {
                 continue;
             }
             let container = if let Some(n) = key.strip_prefix("scene:") {
@@ -1463,7 +1586,55 @@ impl ObsNextApp {
                 }
             }
         }
-        on_air
+    }
+
+    /// Drawn on their own for a screenshot (`solo`): the scenes / groups
+    /// (with what's nested in them) and the sources, by id.
+    fn solo_shown(&self) -> (std::collections::HashSet<String>, Vec<u64>) {
+        let mut containers = std::collections::HashSet::new();
+        let mut ids = Vec::new();
+        let mut stack = Vec::new();
+        for (_, what) in &self.solo {
+            match what {
+                Solo::Scene(n) => stack.push(format!("scene:{n}")),
+                Solo::Group(n) => stack.push(format!("group:{n}")),
+                Solo::Source(id) => ids.push(*id),
+            }
+        }
+        self.reachable_containers(stack, &mut containers);
+        (containers, ids)
+    }
+
+    /// A solo screenshot can be taken: what it shows has pictures (plugin
+    /// sources start rendering a few frames after they're shown).
+    pub(crate) fn solo_ready(&self, what: &Solo) -> bool {
+        let has_picture = |s: &crate::core::capture::CaptureSource| {
+            s.latest_pixels
+                .as_ref()
+                .and_then(|f| f.try_lock().ok().map(|f| f.width > 0 && f.height > 0))
+                .unwrap_or(false)
+        };
+        let container = match what {
+            Solo::Source(id) => {
+                return self
+                    .compositor
+                    .scenes
+                    .iter()
+                    .chain(self.compositor.groups.iter())
+                    .flat_map(|s| s.items.iter())
+                    .find(|it| it.source.id == *id)
+                    .is_some_and(|it| has_picture(&it.source));
+            }
+            Solo::Scene(n) => self.compositor.scenes.iter().find(|s| &s.name == n),
+            Solo::Group(n) => self.compositor.groups.iter().find(|g| &g.name == n),
+        };
+        // Every visible source in it (attached or not yet).
+        container.is_some_and(|c| {
+            c.items
+                .iter()
+                .filter(|it| it.visible && !it.source.is_container())
+                .all(|it| has_picture(&it.source))
+        })
     }
 
     /// Start a fade when the Program scene changes (from anywhere: the scene
@@ -1667,6 +1838,8 @@ impl ObsNextApp {
     /// Preview in Studio Mode, and not hidden) render, saving GPU time.
     fn sync_plugin_sources(&mut self) {
         let on_air = self.on_air_containers();
+        // Screenshots of what's off screen: shown (not heard) meanwhile.
+        let (solo_on, solo_ids) = self.solo_shown();
         let plugins = self.obs_dir().is_some();
         let compositor = &mut self.compositor;
         let containers = compositor
@@ -1683,6 +1856,7 @@ impl ObsNextApp {
         let mut overlay_wanted = false;
         for (key, scene) in containers {
             let live = on_air.contains(&key);
+            let solo = solo_on.contains(&key);
             // "Keep in memory": rendered (not heard) while off screen.
             let keep_scene = keep_all || scene.keep_loaded;
             for item in &mut scene.items {
@@ -1699,7 +1873,9 @@ impl ObsNextApp {
                         .and_then(|o| o.settings.get("url").and_then(|u| u.as_str()))
                         .is_some_and(crate::core::overlay_server::wants);
                 }
-                let showing = (live || keep_scene) && item.visible || item.keep_loaded;
+                let showing = (live || keep_scene || solo) && item.visible
+                    || item.keep_loaded
+                    || solo_ids.contains(&item.source.id);
                 item.source.set_showing(showing);
                 if !item.source.active {
                     let _ = item.source.start();
@@ -2674,7 +2850,19 @@ impl eframe::App for ObsNextApp {
         self.kick_tick();
         self.automation_tick();
         self.sync_monitoring();
-        if ctx.input(|i| !i.events.is_empty()) {
+        // Input that can change scenes (not the mouse just moving: checking
+        // a big collection while hovering showed as a hitch every 2 s).
+        if ctx.input(|i| {
+            i.events.iter().any(|e| {
+                !matches!(
+                    e,
+                    egui::Event::PointerMoved(_)
+                        | egui::Event::MouseMoved(_)
+                        | egui::Event::PointerGone
+                        | egui::Event::WindowFocused(_)
+                )
+            })
+        }) {
             self.scenes_activity = true;
         }
         self.autosave_scenes(false);
@@ -2846,4 +3034,21 @@ impl TabViewer for ObsNextApp {
             ui.close_menu();
         }
     }
+}
+
+/// A finished background collection save: (file, text written or error).
+type SceneSaveResult = (PathBuf, Result<Option<String>, String>);
+
+/// What's drawn on its own canvas (`ObsNextApp::solo`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Solo {
+    Scene(String),
+    Group(String),
+    /// A source by id (one of the items using it).
+    Source(u64),
+}
+
+/// Extra canvases have even sizes (NV12); round down to match.
+fn even((w, h): (u32, u32)) -> (u32, u32) {
+    (w.max(2) & !1, h.max(2) & !1)
 }
