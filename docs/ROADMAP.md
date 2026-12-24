@@ -687,22 +687,23 @@ on real hardware · `[ ]` planned
       or "Use my account"): device-code sign-in on twitch.tv/activate (no
       password through OBS Next; needs a Twitch app's Client ID, public
       client, from dev.twitch.tv/console), tokens in Credential Manager,
-      refreshed when they expire. Then the panel has a typing box (Send,
-      Announce, Reply from a message's menu) and, as streamer / moderator:
-      delete message, time out (1 min, 10 min, 1 h, 1 day), ban, unban,
-      slow / followers / subs / emote-only toggles (shown live from Twitch's
-      room state), clear chat (double-click). Deleted and timed-out
+      refreshed when they expire. Then the panel has a typing box (Chat,
+      Reply from a message's menu) and, as streamer / moderator: delete
+      message, time out (1 min, 10 min, 1 h, 1 day), ban, unban (message
+      menu); chat modes, announcing and clearing are in the native Twitch
+      chat's gear menu (below). Deleted and timed-out
       messages show struck through. Helix API through a small built-in
       HTTPS client. Links open in the default browser (ShellExecute; was
       `explorer <url>`, which opened Documents). Channel names apply once
       typing pauses (~1 s): chat used to reconnect and look the channel up
       on every key, so a lookup for a half-typed name ("no Twitch user")
       could land last; stale lookups are now dropped. [~] Emote images:
-      Twitch (from the message's emote tags, static PNG from Twitch's CDN)
-      and Kick ("[emote:id:name]", PNG / GIF / WebP first frame), fetched
-      once each in the background (4 at a time, ≤2 MB, scaled to ≤112 px),
-      drawn inline at 1.6× the text size; their name shows until loaded or
-      if it fails; Settings → Chat → Show → "Emotes". BTTV / 7TV / FFZ not
+      Twitch (from the message's emote tags, Twitch's CDN) and Kick
+      ("[emote:id:name]", PNG / GIF / WebP), fetched once each in the
+      background (6 at a time, ≤4 MB, scaled to ≤112 px), animated ones
+      playing (see "Native Twitch chat" below for BTTV / FFZ / 7TV and
+      emoji); their name shows until loaded or if it fails; Settings →
+      Chat → Show → "Emotes and emoji". Twitch's confirmed; Kick's not
       yet. [~] YouTube chat (Settings → Chat → YouTube: @handle, channel
       link / id or video link), read like youtube.com does (no key,
       read-only, unofficial): the channel's /live page → video → its chat
@@ -743,8 +744,6 @@ on real hardware · `[ ]` planned
       [ ]
       user cards (account age, follow date, past messages); pinned
       messages, polls, predictions
-      Spacing: gaps between badges and before the name, small text
-      centred on the line, room for Send + Announce.
 - [~] Help → "Twitch chat: sign in to type and moderate": the steps to
       register a Twitch app (public client, redirect http://localhost) and
       sign in, with buttons to the developer console and Settings → Chat
