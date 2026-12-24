@@ -209,6 +209,10 @@ pub fn dock_style(ctx: &Context) -> egui_dock::Style {
     s.tab_bar.bg_fill = PANEL;
     s.tab_bar.height = DOCK_TAB_BAR_HEIGHT;
     s.tab_bar.hline_color = BORDER;
+    // Too many tabs for the width: they scroll with the wheel over the tab
+    // row. egui_dock's scroll bar would sit under the row, pushing the body
+    // down and stretching the selected tab's outline with it.
+    s.tab_bar.show_scroll_bar_on_overflow = false;
 
     s.tab.tab_body.bg_fill = PANEL;
     // The card outline is drawn around tab bar + body together.
