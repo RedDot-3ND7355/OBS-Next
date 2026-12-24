@@ -117,6 +117,11 @@ struct Runtime {
     feeds: Option<Arc<SharedTextures>>,
     /// OBS transitions that finished since the app last asked: (id, run).
     transitions_ended: Vec<(u64, u64)>,
+    /// Media sources' last answered status, by helper id: when, and
+    /// (state, position ms, length ms).
+    media_status: HashMap<u64, (std::time::Instant, (i32, i64, i64))>,
+    /// Outputs' bytes written so far (`HostEvent::OutputBytes`).
+    output_bytes: HashMap<u64, u64>,
     /// Outputs running in the helper (`start_output`), and their state
     /// changes since the app last asked.
     outputs: Vec<u64>,
@@ -158,6 +163,8 @@ fn rt() -> &'static Mutex<Runtime> {
             alias: HashMap::new(),
             feeds: None,
             transitions_ended: Vec::new(),
+            media_status: HashMap::new(),
+            output_bytes: HashMap::new(),
             outputs: Vec::new(),
             output_events: Vec::new(),
             encoder_sheet: None,
@@ -302,6 +309,7 @@ pub fn start_output(id: u64, spec: OutputSpec) {
             return;
         }
         rt.outputs.push(id);
+        rt.output_bytes.remove(&id);
         send(&mut rt, &HostCmd::OutputStart { id, spec });
     }
 }
@@ -886,6 +894,46 @@ pub fn media(id: u64, action: &str) {
     }
 }
 
+/// Bytes an output (`start_output`) has written so far.
+pub fn output_bytes(id: u64) -> u64 {
+    rt().lock()
+        .ok()
+        .and_then(|rt| rt.output_bytes.get(&id).copied())
+        .unwrap_or(0)
+}
+
+/// Media sources: jump to `ms` from the start.
+pub fn media_seek(id: u64, ms: i64) {
+    if let Ok(mut rt) = rt().lock() {
+        let id = rt.host(id);
+        send(&mut rt, &HostCmd::MediaSeek { id, ms });
+    }
+}
+
+/// A media source's (libobs `obs_media_state`, position ms, length ms),
+/// asked from the helper (waits up to `timeout` for the answer). Call it
+/// off the plugin-host reader thread.
+pub fn media_status(id: u64, timeout: Duration) -> Option<(i32, i64, i64)> {
+    let asked = std::time::Instant::now();
+    let host = {
+        let mut rt = rt().lock().ok()?;
+        let host = rt.host(id);
+        send(&mut rt, &HostCmd::MediaQuery { id: host });
+        host
+    };
+    loop {
+        if let Some((at, status)) = rt().lock().ok()?.media_status.get(&host) {
+            if *at >= asked {
+                return Some(*status);
+            }
+        }
+        if asked.elapsed() >= timeout {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 pub fn update_filter(id: u64, filter: u64, settings: serde_json::Value) {
     let Ok(mut rt) = rt().lock() else { return };
     let (id, filter) = rt.host_filter(id, filter);
@@ -1243,6 +1291,18 @@ fn handle_event(rt: &mut Runtime, event: HostEvent, process: isize) {
             if !rt.transitions_ended.contains(&(id, run)) {
                 rt.transitions_ended.push((id, run));
             }
+        }
+        HostEvent::OutputBytes { id, bytes } => {
+            rt.output_bytes.insert(id, bytes);
+        }
+        HostEvent::MediaStatus {
+            id,
+            state,
+            time_ms,
+            duration_ms,
+        } => {
+            rt.media_status
+                .insert(id, (std::time::Instant::now(), (state, time_ms, duration_ms)));
         }
         HostEvent::SourceError { id, message } => {
             if let Some(e) = rt.sources.get_mut(&id) {

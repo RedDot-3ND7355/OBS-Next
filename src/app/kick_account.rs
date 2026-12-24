@@ -3,6 +3,7 @@
 //! and the secret in Windows Credential Manager, refreshed when they
 //! expire), send messages and moderate (delete, time out, ban, unban).
 
+use crate::ui::widgets::Named;
 use super::chat_account::{duration_label, open_url, ModAction};
 use super::*;
 use crate::core::kick::{self, Api, Tokens};
@@ -394,7 +395,7 @@ impl ObsNextApp {
                             [300.0, 26.0],
                             egui::TextEdit::singleline(&mut s.kick_client_id)
                                 .hint_text("From kick.com → Settings → Developer"),
-                        )
+                        ).named("Kick client ID")
                         .lost_focus();
                     ui.end_row();
                     ui.label(RichText::new("Client Secret").color(TEXT_DIM));
@@ -408,7 +409,7 @@ impl ObsNextApp {
                                     "Kept in Credential Manager, not in settings"
                                 },
                             ),
-                        );
+                        ).named("Kick client secret");
                         if has_secret && ui.small_button("Forget").clicked() {
                             action = Some(Do::Forget);
                         }

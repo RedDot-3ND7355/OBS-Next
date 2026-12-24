@@ -395,6 +395,9 @@ pub struct ObsNextApp {
     /// and how many were saved (for remote-control events).
     last_replay: Option<String>,
     replays_saved: u64,
+    /// When the recording was last split, until remote control has sent
+    /// `RecordFileChanged` for the new file (once it exists).
+    record_split_at: Option<std::time::SystemTime>,
     show_safe_areas: bool,
 
     // --- Settings → Output (edited as a draft, applied on Save) ---
@@ -425,6 +428,14 @@ pub struct ObsNextApp {
     /// Window a dragged tab would drop into (this frame / last frame).
     next_drop_target: Option<floating::WinId>,
     drop_target: Option<floating::WinId>,
+    /// Where a dragged tab is over that window (desktop points).
+    next_drop_point: Option<egui::Pos2>,
+    drop_point: Option<egui::Pos2>,
+    /// The tab under the mouse press / being dragged, and its window
+    /// (from egui_dock's tab buttons).
+    tab_grab: Option<(floating::WinId, Panel)>,
+    /// Each window's content area origin on the desktop (points).
+    window_origins: std::collections::HashMap<floating::WinId, egui::Pos2>,
     /// Pop out / dock back requested from a tab's menu.
     tab_action: Option<(Panel, floating::TabAction)>,
     /// Canvas right-click menu: where it's open (screen position).
@@ -639,6 +650,7 @@ impl ObsNextApp {
             record_since: std::time::SystemTime::now(),
             last_replay: None,
             replays_saved: 0,
+            record_split_at: None,
             show_safe_areas: false,
             draft_dirty: false,
             expanded_output: None,
@@ -656,6 +668,10 @@ impl ObsNextApp {
             tab_dragging: Default::default(),
             next_drop_target: None,
             drop_target: None,
+            next_drop_point: None,
+            drop_point: None,
+            tab_grab: None,
+            window_origins: Default::default(),
             tab_action: None,
             canvas_menu_at: None,
             next_float_id: 0,
@@ -1989,7 +2005,7 @@ impl ObsNextApp {
             let r = self
                 .engine
                 .as_ref()
-                .map(|e| e.encoders().split_recording(&refs));
+                .map(|e| e.split_recording(&refs));
             match r {
                 Some(Ok(n)) => split += n,
                 Some(Err(e)) => self.notify(format!("Couldn't split the recording: {e}")),
@@ -1998,6 +2014,7 @@ impl ObsNextApp {
         }
         split += self.split_obs_recordings();
         if split > 0 {
+            self.record_split_at = Some(std::time::SystemTime::now());
             self.notify("Recording continues in a new file");
         }
     }
@@ -2026,7 +2043,7 @@ impl ObsNextApp {
                 let results = self
                     .engine
                     .as_ref()
-                    .map(|e| e.encoders().start(SessionKind::Record, &refs))
+                    .map(|e| e.start_encoding(SessionKind::Record, &refs))
                     .unwrap_or_default();
                 for (name, r) in results {
                     if let Err(e) = r {
@@ -2168,7 +2185,7 @@ impl ObsNextApp {
         let mut results = if builtin.is_empty() {
             Vec::new()
         } else {
-            engine.encoders().start(kind, &builtin)
+            engine.start_encoding(kind, &builtin)
         };
         results.extend(self.start_obs_outputs(kind, &obs));
         results.extend(self.start_vertical_outputs(kind, &vertical));
@@ -2341,7 +2358,7 @@ impl ObsNextApp {
             let results = self
                 .engine
                 .as_ref()
-                .map(|e| e.encoders().start(SessionKind::Stream, &refs))
+                .map(|e| e.start_encoding(SessionKind::Stream, &refs))
                 .unwrap_or_default();
             let error = match results.iter().find_map(|(_, r)| r.as_ref().err()) {
                 Some(e) => Some(e.clone()),
@@ -2622,7 +2639,11 @@ impl eframe::App for ObsNextApp {
         if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
             self.window_rects.insert(floating::WinId::Main, r);
         }
+        if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
+            self.window_origins.insert(floating::WinId::Main, r.min);
+        }
         self.drop_target = self.next_drop_target.take();
+        self.drop_point = self.next_drop_point.take();
         // No saved plugin list (first run, or the plugin host was rebuilt):
         // scan in the background, so the transition and filter lists are
         // ready without visiting Settings → Plugins. The helper is its own
@@ -2746,6 +2767,29 @@ impl TabViewer for ObsNextApp {
 
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
         tab.title().into()
+    }
+
+    /// Remember the tab being pressed / dragged (dragging it out of the
+    /// window, or into another, needs to know which one it is).
+    fn on_tab_button(&mut self, tab: &mut Self::Tab, response: &egui::Response) {
+        // Screen readers: egui_dock's tab buttons carry no label.
+        let title = tab.title().to_string();
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::SelectableLabel, true, format!("{title} tab"))
+        });
+        // Its close button (egui_dock names it `<tab id>.with("close-button")`).
+        response
+            .ctx
+            .accesskit_node_builder(response.id.with("close-button"), |node| {
+                node.set_role(egui::accesskit::Role::Button);
+                node.set_label(format!("Close {title}"));
+            });
+        if response.is_pointer_button_down_on() || response.dragged() {
+            let win = self
+                .rendering_float
+                .map_or(floating::WinId::Main, floating::WinId::Float);
+            self.tab_grab = Some((win, tab.clone()));
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {

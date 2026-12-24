@@ -4,6 +4,7 @@
 //! checkboxes, lists, colors, files, fonts, buttons, groups), exactly like
 //! OBS Studio, so any plugin is configurable without custom code.
 
+use crate::ui::widgets::Named;
 use super::*;
 use crate::core::capture::{CaptureKind, CaptureSource, ObsFilter};
 use crate::core::plugin_runtime::{self, Sheet};
@@ -463,7 +464,7 @@ impl ObsNextApp {
                                 .range(0..=crate::core::audio::MAX_SYNC_MS)
                                 .speed(1.0)
                                 .suffix(" ms"),
-                        );
+                        ).named("Sync offset");
                         ui.label(
                             RichText::new(
                                 "Delays this channel, e.g. so your voice lines up with a slower webcam.",
@@ -830,7 +831,7 @@ fn sheet_ui(
                                 w.add_filter = Some(i);
                             }
                         }
-                    });
+                    }).named("Add filter");
                 if let Some((tid, name)) = w.add_filter.and_then(|i| filter_types.get(i)) {
                     if widgets::action_button(
                         ui,
@@ -1295,6 +1296,7 @@ fn prop_ui(
             if !p.tooltip.is_empty() {
                 r.clone().on_hover_text(&p.tooltip);
             }
+            let r = r.named(&p.label);
             if r.changed() {
                 s.insert(p.name.clone(), json!(v));
                 *dirty = true;
@@ -1329,6 +1331,7 @@ fn prop_ui(
                         .suffix(suffix),
                 )
             };
+            let r = r.named(&p.label);
             if r.changed() {
                 s.insert(p.name.clone(), json!(v));
                 *dirty = true;
@@ -1356,6 +1359,7 @@ fn prop_ui(
                         .suffix(suffix),
                 )
             };
+            let r = r.named(&p.label);
             if r.changed() {
                 s.insert(p.name.clone(), json!(v));
                 *dirty = true;
@@ -1373,6 +1377,7 @@ fn prop_ui(
                 _ => egui::TextEdit::singleline(&mut v),
             };
             let r = ui.add(edit.desired_width(f32::INFINITY));
+            let r = r.named(&p.label);
             if r.changed() {
                 s.insert(p.name.clone(), json!(v));
             }
@@ -1395,6 +1400,7 @@ fn prop_ui(
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut v).desired_width(ui.available_width() - 90.0),
                 );
+                let r = r.named(&p.label);
                 if r.changed() {
                     s.insert(p.name.clone(), json!(v.clone()));
                 }
@@ -1458,7 +1464,7 @@ fn prop_ui(
                                 *dirty = true;
                             }
                         }
-                    });
+                    }).named(&p.label);
                 if *editable {
                     let mut v = s
                         .get(&p.name)
@@ -1466,6 +1472,7 @@ fn prop_ui(
                         .unwrap_or_default()
                         .to_string();
                     let r = ui.add(egui::TextEdit::singleline(&mut v).desired_width(160.0));
+                    let r = r.named(&p.label);
                     if r.changed() {
                         s.insert(p.name.clone(), json!(v));
                     }
@@ -1486,7 +1493,9 @@ fn prop_ui(
             } else {
                 egui::color_picker::Alpha::Opaque
             };
-            if egui::color_picker::color_edit_button_srgba(ui, &mut c, mode).changed() {
+            if egui::color_picker::color_edit_button_srgba(ui, &mut c, mode)
+                .named(&p.label)
+                .changed() {
                 s.insert(p.name.clone(), json!(from_color(c, *alpha)));
                 *dirty = true;
             }
@@ -1501,7 +1510,7 @@ fn prop_ui(
             let mut size = font.get("size").and_then(|v| v.as_i64()).unwrap_or(72);
             let mut changed = false;
             ui.horizontal(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut face).desired_width(200.0));
+                let r = ui.add(egui::TextEdit::singleline(&mut face).desired_width(200.0)).named("Font");
                 if r.lost_focus() {
                     changed = true;
                 }
@@ -1510,7 +1519,7 @@ fn prop_ui(
                         egui::DragValue::new(&mut size)
                             .range(1..=1024)
                             .suffix(" pt"),
-                    )
+                    ).named("Font size")
                     .changed()
                 {
                     changed = true;

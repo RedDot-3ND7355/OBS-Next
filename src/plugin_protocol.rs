@@ -151,6 +151,15 @@ pub enum HostCmd {
         id: u64,
         action: String,
     },
+    /// Media sources: jump to `ms` from the start.
+    MediaSeek {
+        id: u64,
+        ms: i64,
+    },
+    /// Media sources: answer with `HostEvent::MediaStatus`.
+    MediaQuery {
+        id: u64,
+    },
     /// Run an OBS transition source (created with `Create`) from the
     /// "from" scene feed to the "to" feed. Fixed-length transitions (stinger)
     /// ignore `duration_ms`.
@@ -375,6 +384,21 @@ pub enum HostEvent {
     SourceError {
         id: u64,
         message: String,
+    },
+    /// Bytes an output started with `OutputStart` has written so far
+    /// (libobs `obs_output_get_total_bytes`), sent when it changes.
+    OutputBytes {
+        id: u64,
+        bytes: u64,
+    },
+    /// Answer to `MediaQuery`: libobs's `obs_media_state` (0 none, 1
+    /// playing, 2 opening, 3 buffering, 4 paused, 5 stopped, 6 ended,
+    /// 7 error), position and length in ms (-1: unknown).
+    MediaStatus {
+        id: u64,
+        state: i32,
+        time_ms: i64,
+        duration_ms: i64,
     },
     /// Textures OBS transitions read the two scenes from: OBS Next copies the
     /// outgoing scene into `handles[0]` and the incoming one into `handles[1]`

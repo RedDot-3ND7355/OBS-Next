@@ -1,6 +1,6 @@
 [package]
 name = "obs-next"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 # Two binaries (app + plugin host): `cargo run` starts the app.
 default-run = "obs-next"

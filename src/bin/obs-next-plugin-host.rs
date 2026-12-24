@@ -1963,6 +1963,10 @@ mod live {
         media_stop: Option<unsafe extern "C" fn(P)>,
         media_next: Option<unsafe extern "C" fn(P)>,
         media_previous: Option<unsafe extern "C" fn(P)>,
+        media_get_state: Option<unsafe extern "C" fn(P) -> i32>,
+        media_get_time: Option<unsafe extern "C" fn(P) -> i64>,
+        media_get_duration: Option<unsafe extern "C" fn(P) -> i64>,
+        media_set_time: Option<unsafe extern "C" fn(P, i64)>,
         filter_remove: unsafe extern "C" fn(P, P),
         set_enabled: unsafe extern "C" fn(P, bool),
     }
@@ -2022,6 +2026,10 @@ mod live {
                 media_stop: sym(lib, "obs_source_media_stop").ok(),
                 media_next: sym(lib, "obs_source_media_next").ok(),
                 media_previous: sym(lib, "obs_source_media_previous").ok(),
+                media_get_state: sym(lib, "obs_source_media_get_state").ok(),
+                media_get_time: sym(lib, "obs_source_media_get_time").ok(),
+                media_get_duration: sym(lib, "obs_source_media_get_duration").ok(),
+                media_set_time: sym(lib, "obs_source_media_set_time").ok(),
                 filter_remove: sym(lib, "obs_source_filter_remove")?,
                 set_enabled: sym(lib, "obs_source_set_enabled")?,
             })
@@ -2730,6 +2738,7 @@ mod live {
         output_stop: Option<unsafe extern "C" fn(P)>,
         output_active: Option<unsafe extern "C" fn(P) -> bool>,
         output_reconnecting: Option<unsafe extern "C" fn(P) -> bool>,
+        output_total_bytes: Option<unsafe extern "C" fn(P) -> u64>,
         output_set_video_encoder: Option<unsafe extern "C" fn(P, P)>,
         output_set_audio_encoder: Option<unsafe extern "C" fn(P, P, usize)>,
         output_set_service: Option<unsafe extern "C" fn(P, P)>,
@@ -2771,6 +2780,7 @@ mod live {
                 output_stop: sym(lib, "obs_output_stop").ok(),
                 output_active: sym(lib, "obs_output_active").ok(),
                 output_reconnecting: sym(lib, "obs_output_reconnecting").ok(),
+                output_total_bytes: sym(lib, "obs_output_get_total_bytes").ok(),
                 output_set_video_encoder: sym(lib, "obs_output_set_video_encoder").ok(),
                 output_set_audio_encoder: sym(lib, "obs_output_set_audio_encoder").ok(),
                 output_set_service: sym(lib, "obs_output_set_service").ok(),
@@ -2821,6 +2831,8 @@ mod live {
         saved_seen: u32,
         /// Why we gave up on it (sent once it has stopped).
         failure: Option<String>,
+        /// Bytes written, as last sent to OBS Next.
+        bytes_sent: u64,
     }
     unsafe impl Send for OutputSession {}
 
@@ -3123,6 +3135,7 @@ mod live {
             replay: matches!(spec.target, OutputTarget::Replay { .. }),
             saved_seen: 0,
             failure: None,
+            bytes_sent: 0,
         };
         // Built step by step; anything that fails frees what was made.
         let built: Result<(), String> = (|| {
@@ -3377,6 +3390,15 @@ mod live {
         let mut ended: Vec<(u64, Option<String>)> = Vec::new();
         for (&id, o) in outputs.iter_mut() {
             let is_active = active(o.output);
+            // Bytes written (obs-websocket outputBytes), also while a
+            // delayed stream plays out.
+            if let Some(total) = api.output_total_bytes {
+                let bytes = total(o.output);
+                if bytes != o.bytes_sent {
+                    o.bytes_sent = bytes;
+                    emit(&HostEvent::OutputBytes { id, bytes });
+                }
+            }
             if let Some(since) = o.stopping {
                 // Asked to stop: done once inactive (files are finalized).
                 let grace = std::time::Duration::from_secs(10 + o.delay_sec as u64);
@@ -3937,6 +3959,38 @@ mod live {
                         _ => None,
                     };
                 }
+            }
+            HostCmd::MediaSeek { id, ms } => {
+                let source = st
+                    .sources
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&id).map(|s| s.source));
+                if let (Some(src), Some(f)) = (source, api.props.media_set_time) {
+                    f(src, ms.max(0));
+                }
+            }
+            HostCmd::MediaQuery { id } => {
+                let source = st
+                    .sources
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&id).map(|s| s.source));
+                let p = &api.props;
+                let (state, time_ms, duration_ms) = match source {
+                    Some(src) => (
+                        p.media_get_state.map_or(0, |f| f(src)),
+                        p.media_get_time.map_or(-1, |f| f(src)),
+                        p.media_get_duration.map_or(-1, |f| f(src)),
+                    ),
+                    None => (0, -1, -1),
+                };
+                emit(&HostEvent::MediaStatus {
+                    id,
+                    state,
+                    time_ms,
+                    duration_ms,
+                });
             }
             HostCmd::SetFilterEnabled {
                 id,

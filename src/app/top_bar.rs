@@ -1,6 +1,7 @@
 //! Top bar: brand, Studio / Settings / Help navigation, live timers,
 //! profile chip and the main menu (import, panels, layouts).
 
+use crate::ui::widgets::Named;
 use super::*;
 use crate::ui::icons::Icon;
 use crate::ui::theme::*;
@@ -53,7 +54,8 @@ impl ObsNextApp {
                 let drag = ui.interact(
                     full.expand2(vec2(18.0, 0.0)),
                     ui.id().with("title_bar_drag"),
-                    Sense::click_and_drag(),
+                    // Not in the Tab order: there's nothing to do there by keyboard.
+                    Sense::CLICK | Sense::DRAG,
                 );
                 let near_top_edge = ctx
                     .input(|i| i.pointer.press_origin())
@@ -138,6 +140,7 @@ impl ObsNextApp {
     fn profile_chip(&mut self, ui: &mut Ui) {
         let live = self.is_streaming();
         let (rect, resp) = ui.allocate_exact_size(vec2(178.0, 42.0), Sense::click());
+        widgets::accessible(ui, rect, &resp, "Account and profile");
         if ui.is_rect_visible(rect) {
             let p = ui.painter();
             if resp.hovered() {
@@ -329,7 +332,7 @@ impl ObsNextApp {
                         egui::TextEdit::singleline(&mut self.layout_name_buf)
                             .hint_text("Layout name")
                             .desired_width(widgets::MENU_WIDTH - 84.0),
-                    );
+                    ).named("Layout name");
                     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if ui.button("Save").clicked() || enter {
                         action = Some(MenuAction::SaveLayout);
@@ -448,8 +451,10 @@ fn toggle_maximized(ctx: &Context) {
 fn window_controls(ui: &mut Ui, ctx: &Context) {
     let h = ui.available_height();
     let maximized = is_maximized(ctx);
-    // Right-to-left: close is added first so it ends up rightmost.
-    for (icon, tip, is_close) in [
+    // Right-to-left: close is added first so it ends up rightmost. The
+    // places are taken first and the buttons made left to right, so Tab
+    // visits them in the order they're seen.
+    let buttons = [
         (Icon::Close, "Close", true),
         (
             if maximized {
@@ -461,8 +466,14 @@ fn window_controls(ui: &mut Ui, ctx: &Context) {
             false,
         ),
         (Icon::WinMinimize, "Minimize", false),
-    ] {
-        let (rect, resp) = ui.allocate_exact_size(vec2(46.0, h), Sense::click());
+    ];
+    let rects: Vec<Rect> = buttons
+        .iter()
+        .map(|_| ui.allocate_exact_size(vec2(46.0, h), Sense::hover()).0)
+        .collect();
+    for ((icon, tip, is_close), rect) in buttons.into_iter().zip(rects).rev() {
+        let resp = ui.interact(rect, ui.id().with(("window_control", tip)), Sense::click());
+        widgets::accessible(ui, rect, &resp, tip);
         let hovered = resp.hovered();
         let p = ui.painter();
         if hovered {

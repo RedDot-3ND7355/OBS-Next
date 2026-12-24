@@ -327,9 +327,45 @@ pub fn icon_hit(
 
 /// Screen readers get the label (the focus ring is `paint_focus_ring`).
 pub fn accessible(ui: &Ui, _rect: Rect, resp: &Response, label: &str) {
+    accessible_as(ui, resp, egui::WidgetType::Button, None, label);
+}
+
+/// Give a widget the name screen readers say (for fields whose label is
+/// separate text beside them: text boxes, combo boxes, sliders…).
+pub trait Named {
+    fn named(self, label: impl Into<String>) -> Self;
+}
+
+impl Named for Response {
+    fn named(self, label: impl Into<String>) -> Self {
+        let label = label.into();
+        self.ctx.accesskit_node_builder(self.id, |node| node.set_label(label));
+        self
+    }
+}
+
+impl<T> Named for egui::InnerResponse<T> {
+    fn named(mut self, label: impl Into<String>) -> Self {
+        self.response = self.response.named(label);
+        self
+    }
+}
+
+/// Like `accessible`, for other kinds of widget; `selected` for tabs,
+/// check boxes and switches.
+pub fn accessible_as(
+    ui: &Ui,
+    resp: &Response,
+    kind: egui::WidgetType,
+    selected: Option<bool>,
+    label: &str,
+) {
     let enabled = ui.is_enabled();
     let text = label.to_string();
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &text));
+    resp.widget_info(|| match selected {
+        Some(on) => egui::WidgetInfo::selected(kind, enabled, on, &text),
+        None => egui::WidgetInfo::labeled(kind, enabled, &text),
+    });
 }
 
 /// While moving around with Tab: a ring around whatever has keyboard focus
@@ -376,6 +412,12 @@ pub fn popup_menu<R>(
     }
     egui::popup::popup_below_widget(ui, id, resp, close, |ui| {
         ui.set_min_width(MENU_WIDTH);
+        // Screen readers: the popup's area (egui's `<popup id>.with("move")`)
+        // is a menu.
+        ui.ctx().accesskit_node_builder(id.with("move"), |node| {
+            node.set_role(egui::accesskit::Role::Menu);
+            node.set_label("Menu");
+        });
         // Down to the window's bottom edge. Little room below (a button low
         // in the window, like the mixer's): the whole window's height, and
         // the menu is moved up to fit, instead of a tiny scrolling box.
@@ -409,6 +451,9 @@ fn menu_scroll_within<R>(ui: &mut Ui, room: f32, add: impl FnOnce(&mut Ui) -> R)
         .max_height(room)
         .min_scrolled_height(room)
         .auto_shrink([true, true])
+        // Wheel / scroll bar only: dragging the menu's rows would scroll it,
+        // and the drag also put the scroll area in the Tab order.
+        .drag_to_scroll(false)
         .show(ui, add)
         .inner
 }
@@ -493,6 +538,7 @@ pub fn menu_check(ui: &mut Ui, checked: bool, label: &str) -> Response {
         }
         menu_text(ui, rect, rect.left() + 38.0, label, TEXT, &resp);
     }
+    accessible_as(ui, &resp, egui::WidgetType::Checkbox, Some(checked), label);
     resp
 }
 
@@ -637,6 +683,11 @@ pub fn action_button_w(
             }
         }
     }
+    // Icon-only buttons: the caller names it with `accessible`.
+    if !label.is_empty() {
+        let on = (tone == Tone::Toggled).then_some(true);
+        accessible_as(ui, &resp, egui::WidgetType::Button, on, label);
+    }
     resp
 }
 
@@ -648,6 +699,7 @@ pub fn nav_tab(ui: &mut Ui, icon: Icon, label: &str, active: bool) -> Response {
         .layout_no_wrap(label.to_owned(), f.clone(), TEXT);
     let w = 18.0 + 8.0 + measure.size().x + 28.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, ui.available_height()), Sense::click());
+    accessible_as(ui, &resp, egui::WidgetType::SelectableLabel, Some(active), label);
     if ui.is_rect_visible(rect) {
         let color = if active {
             ACCENT
@@ -683,6 +735,7 @@ pub fn nav_tab(ui: &mut Ui, icon: Icon, label: &str, active: bool) -> Response {
 /// Settings sidebar row.
 pub fn side_nav_item(ui: &mut Ui, icon: Icon, label: &str, active: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
+    accessible_as(ui, &resp, egui::WidgetType::SelectableLabel, Some(active), label);
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         if active {
@@ -720,14 +773,15 @@ pub fn side_nav_item(ui: &mut Ui, icon: Icon, label: &str, active: bool) -> Resp
     resp
 }
 
-/// iOS-style switch.
-pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> Response {
+/// iOS-style switch; `label` is what screen readers say for it.
+pub fn toggle_switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     let size = vec2(44.0, 24.0);
     let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
+    accessible_as(ui, &resp, egui::WidgetType::Checkbox, Some(*on), label);
     if ui.is_rect_visible(rect) {
         let t = ui.ctx().animate_bool(resp.id, *on);
         let p = ui.painter();

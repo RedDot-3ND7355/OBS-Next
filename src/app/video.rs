@@ -1,6 +1,7 @@
 //! Settings → Video: base (canvas) resolution, output (scaled) resolution and
 //! frame rate. Saved with the profile, like OBS Studio.
 
+use crate::ui::widgets::Named;
 use super::settings::settings_card;
 use super::ObsNextApp;
 use crate::core::capture::CaptureKind;
@@ -97,8 +98,8 @@ impl ObsNextApp {
                                             draft.base_h = h;
                                         }
                                     }
-                                });
-                            size_fields(ui, &mut draft.base_w, &mut draft.base_h);
+                                }).named("Base (canvas) resolution");
+                            size_fields(ui, "Base", &mut draft.base_w, &mut draft.base_h);
                             // A new canvas: keep the output at the same scale step.
                             if (draft.base_w, draft.base_h) != before {
                                 let k = before.0 as f32 / draft.out_w.max(1) as f32;
@@ -139,8 +140,8 @@ impl ObsNextApp {
                                             draft.out_h = h;
                                         }
                                     }
-                                });
-                            size_fields(ui, &mut draft.out_w, &mut draft.out_h);
+                                }).named("Output (scaled) resolution");
+                            size_fields(ui, "Output", &mut draft.out_w, &mut draft.out_h);
                         });
                         ui.end_row();
 
@@ -161,7 +162,7 @@ impl ObsNextApp {
                                         draft.fps_den = den;
                                     }
                                 }
-                            });
+                            }).named("Frame rate");
                         ui.end_row();
 
                         // Downscale filter (canvas → output).
@@ -173,7 +174,7 @@ impl ObsNextApp {
                                 for f in video::ScaleFilter::DOWNSCALE {
                                     ui.selectable_value(&mut draft.downscale, f, f.label());
                                 }
-                            })
+                            }).named("Downscale filter")
                             .response
                             .on_hover_text(
                                 "How the canvas is scaled to the output resolution (built-in \
@@ -192,7 +193,7 @@ impl ObsNextApp {
                                 for c in video::ColorSpace::ALL {
                                     ui.selectable_value(&mut draft.color_space, c, c.label());
                                 }
-                            })
+                            }).named("Color space")
                             .response
                             .on_hover_text(
                                 "How colours are encoded in streams, recordings and the virtual \
@@ -209,7 +210,7 @@ impl ObsNextApp {
                                 for r in video::ColorRange::ALL {
                                     ui.selectable_value(&mut draft.color_range, r, r.label());
                                 }
-                            })
+                            }).named("Color range")
                             .response
                             .on_hover_text(
                                 "Limited (16–235) is what video players and platforms expect. \
@@ -283,10 +284,10 @@ impl ObsNextApp {
 }
 
 /// Width × height number fields.
-fn size_fields(ui: &mut Ui, w: &mut u32, h: &mut u32) {
-    ui.add(egui::DragValue::new(w).range(64..=8192).speed(2.0));
+fn size_fields(ui: &mut Ui, what: &str, w: &mut u32, h: &mut u32) {
+    ui.add(egui::DragValue::new(w).range(64..=8192).speed(2.0)).named(format!("{what} width"));
     ui.label(RichText::new("×").color(TEXT_DIM));
-    ui.add(egui::DragValue::new(h).range(64..=8192).speed(2.0));
+    ui.add(egui::DragValue::new(h).range(64..=8192).speed(2.0)).named(format!("{what} height"));
 }
 
 /// The canvas divided by `k`, rounded to even pixels.

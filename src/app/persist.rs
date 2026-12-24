@@ -564,7 +564,25 @@ impl ObsNextApp {
         let saved: SavedScenes = match serde_json::from_str(&text) {
             Ok(s) => s,
             Err(e) => {
-                self.notify(format!("Couldn't read saved scenes: {e}"));
+                // Autosave would write the scenes on screen over the file
+                // next: keep a copy of what couldn't be read.
+                let path = super::library::collection_path(&self.collection_name);
+                let kept = fs::read_to_string(&path)
+                    .is_ok_and(|t| t == text)
+                    .then(|| {
+                        let stamp = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs());
+                        path.with_extension(format!("json.unreadable-{stamp}"))
+                    })
+                    .filter(|copy| fs::copy(&path, copy).is_ok());
+                match kept {
+                    Some(copy) => self.notify(format!(
+                        "Couldn't read saved scenes: {e}. The file was kept as {}",
+                        copy.display()
+                    )),
+                    None => self.notify(format!("Couldn't read saved scenes: {e}")),
+                }
                 return;
             }
         };

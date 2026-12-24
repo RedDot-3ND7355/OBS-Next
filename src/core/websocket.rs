@@ -63,6 +63,7 @@ pub mod status {
     pub const STUDIO_MODE_NOT_ACTIVE: u16 = 506;
     pub const RESOURCE_NOT_FOUND: u16 = 600;
     pub const INVALID_RESOURCE_STATE: u16 = 604;
+    pub const REQUEST_PROCESSING_FAILED: u16 = 702;
 }
 
 /// Answer to one request.

@@ -181,6 +181,8 @@ struct Session {
     dropped: u64,
     /// Last few lines ffmpeg wrote to stderr, for error messages.
     log: Arc<Mutex<Vec<String>>>,
+    /// Bytes FFmpeg has written out (its `-progress` `total_size`).
+    bytes: Arc<std::sync::atomic::AtomicU64>,
     /// Replay buffer sessions: their segments.
     replay: Option<ReplayRing>,
     /// Recordings: the files written (none known when splitting).
@@ -262,6 +264,55 @@ pub struct EncodeManager {
     /// Split recordings with MP4 copies (folders), and when recording began.
     record_scan: Vec<String>,
     record_since: Option<std::time::SystemTime>,
+    /// Bytes written by sessions that already ended (paused or split
+    /// recording parts), per kind, until that kind is stopped.
+    carried_bytes: Vec<(SessionKind, u64)>,
+}
+
+/// Sessions to start, prepared by `EncodeManager::plan_start`.
+pub struct StartPlan {
+    kind: SessionKind,
+    groups: Vec<(Vec<Output>, Option<Arc<HwVideo>>)>,
+    audio: Arc<AudioBus>,
+}
+
+/// Sessions started from a `StartPlan`, for `finish_start` / `finish_split`.
+pub struct Spawned {
+    kind: SessionKind,
+    done: Vec<(Vec<Output>, Result<Session, String>)>,
+}
+
+impl StartPlan {
+    /// Start FFmpeg (and the GPU encoder) for each group. Slow (~0.1 s):
+    /// done without holding the manager, so the render thread keeps
+    /// feeding the running sessions meanwhile.
+    pub fn spawn(self) -> Spawned {
+        let kind = self.kind;
+        let done = self
+            .groups
+            .into_iter()
+            .map(|(group, hw)| {
+                let refs: Vec<&Output> = group.iter().collect();
+                let attempt = match hw {
+                    Some(hw) => match spawn_session(kind, &refs, &self.audio, Some(hw)) {
+                        Ok(s) => Ok(s),
+                        Err(e) => {
+                            eprintln!(
+                                "hardware encoder failed ({e}); falling back to FFmpeg encoding"
+                            );
+                            encoder_log(&format!(
+                                "hardware encoder failed ({e}); falling back to FFmpeg encoding"
+                            ));
+                            spawn_session(kind, &refs, &self.audio, None)
+                        }
+                    },
+                    None => spawn_session(kind, &refs, &self.audio, None),
+                };
+                (group, attempt)
+            })
+            .collect();
+        Spawned { kind, done }
+    }
 }
 
 impl EncodeManager {
@@ -277,7 +328,31 @@ impl EncodeManager {
             paused: Vec::new(),
             record_scan: Vec::new(),
             record_since: None,
+            carried_bytes: Vec::new(),
         }
+    }
+
+    /// Bytes the outputs of `kind` have written since they started
+    /// (obs-websocket `outputBytes`): running sessions, plus the paused /
+    /// split parts before them.
+    pub fn output_bytes(&self, kind: SessionKind) -> u64 {
+        let carried: u64 = self
+            .carried_bytes
+            .iter()
+            .filter(|(k, _)| *k == kind)
+            .map(|(_, b)| b)
+            .sum();
+        carried
+            + self
+                .sessions
+                .iter()
+                .filter(|s| s.kind == kind)
+                .map(|s| s.bytes.load(Ordering::Relaxed))
+                .sum::<u64>()
+    }
+
+    fn carry_bytes(&mut self, kind: SessionKind, bytes: u64) {
+        self.carried_bytes.push((kind, bytes));
     }
 
     /// Pause recording: the files so far are finished (FFmpeg exits);
@@ -460,13 +535,17 @@ impl EncodeManager {
             .fold((0, 0), |(a, b), s| (a + s.sent, b + s.dropped))
     }
 
-    /// Start encoding for `outputs`. Returns per-output results by name.
-    pub fn start(
-        &mut self,
-        kind: SessionKind,
-        outputs: &[&Output],
-    ) -> Vec<(String, Result<(), String>)> {
-        let mut results = Vec::new();
+    /// Start encoding for `outputs`, first step, with the manager: the encoder groups and
+    /// their GPU encoder. `StartPlan::spawn` then starts FFmpeg without the
+    /// manager (see `Engine::start_encoding`), and `finish_start` adds the
+    /// sessions.
+    pub fn plan_start(&mut self, kind: SessionKind, outputs: &[&Output]) -> StartPlan {
+        // A fresh start (not a resume after pause or a split): count anew.
+        if !self.sessions.iter().any(|s| s.kind == kind)
+            && (kind != SessionKind::Record || self.paused.is_empty())
+        {
+            self.carried_bytes.retain(|(k, _)| *k != kind);
+        }
         let (shared, independent): (Vec<&Output>, Vec<&Output>) = outputs
             .iter()
             .copied()
@@ -478,25 +557,31 @@ impl EncodeManager {
         }
         groups.extend(independent.into_iter().map(|o| vec![o]));
 
-        for group in groups {
+        let groups = groups
+            .into_iter()
+            .map(|group| {
+                // Hardware presets try the zero-copy path first, then fall
+                // back. AV1 goes through FFmpeg's encoders (no Media
+                // Foundation path).
+                let wants_hw =
+                    group[0].encoder.codec != "x264" && !is_av1(&group[0].encoder.codec);
+                let hw = if wants_hw { self.ensure_hw() } else { None };
+                (group.into_iter().cloned().collect(), hw)
+            })
+            .collect();
+        StartPlan {
+            kind,
+            groups,
+            audio: self.audio.clone(),
+        }
+    }
+
+    /// Last step of `start`: the sessions that started join the manager.
+    pub fn finish_start(&mut self, spawned: Spawned) -> Vec<(String, Result<(), String>)> {
+        let kind = spawned.kind;
+        let mut results = Vec::new();
+        for (group, attempt) in spawned.done {
             let names: Vec<String> = group.iter().map(|o| o.name.clone()).collect();
-            // Hardware presets try the zero-copy path first, then fall back.
-            // AV1 goes through FFmpeg's encoders (no Media Foundation path).
-            let wants_hw = group[0].encoder.codec != "x264" && !is_av1(&group[0].encoder.codec);
-            let hw = if wants_hw { self.ensure_hw() } else { None };
-            let attempt = match hw {
-                Some(hw) => match spawn_session(kind, &group, &self.audio, Some(hw)) {
-                    Ok(s) => Ok(s),
-                    Err(e) => {
-                        eprintln!("hardware encoder failed ({e}); falling back to FFmpeg encoding");
-                        encoder_log(&format!(
-                            "hardware encoder failed ({e}); falling back to FFmpeg encoding"
-                        ));
-                        spawn_session(kind, &group, &self.audio, None)
-                    }
-                },
-                None => spawn_session(kind, &group, &self.audio, None),
-            };
             match attempt {
                 Ok(session) => {
                     for n in &names {
@@ -535,6 +620,7 @@ impl EncodeManager {
     /// if asked (see `take_recording_notes`).
     pub fn stop(&mut self, kind: SessionKind) {
         let ended = self.end_sessions(kind);
+        self.carried_bytes.retain(|(k, _)| *k != kind);
         if kind != SessionKind::Record {
             for (mut child, _) in ended {
                 std::thread::spawn(move || {
@@ -566,28 +652,27 @@ impl EncodeManager {
     /// FFmpeg starts before the old one finishes, so nothing is lost in
     /// between. If a new one can't start, recording carries on in the old
     /// files.
-    pub fn split_recording(&mut self, outputs: &[&Output]) -> Result<usize, String> {
+    ///
+    /// First step of a split: what to start (None: nothing is recording).
+    /// The old files keep recording until `finish_split`.
+    pub fn plan_split(&mut self, outputs: &[&Output]) -> Result<Option<StartPlan>, String> {
         if !self.paused.is_empty() {
             return Err("recording is paused".into());
         }
-        let (old, keep): (Vec<Session>, Vec<Session>) = self
-            .sessions
-            .drain(..)
-            .partition(|s| s.kind == SessionKind::Record);
-        self.sessions = keep;
-        if old.is_empty() {
-            return Ok(0);
+        if !self.sessions.iter().any(|s| s.kind == SessionKind::Record) {
+            return Ok(None);
         }
-        let results = self.start(SessionKind::Record, outputs);
-        if let Some(e) = results.iter().find_map(|(_, r)| r.as_ref().err()) {
-            // Undo: end the new ones (and their files), keep the old.
+        Ok(Some(self.plan_start(SessionKind::Record, outputs)))
+    }
+
+    /// Last step of a split: the new files take over and the old ones are
+    /// finished; if any new one didn't start, they're dropped and the old
+    /// ones carry on.
+    pub fn finish_split(&mut self, spawned: Spawned) -> Result<usize, String> {
+        if let Some(e) = spawned.done.iter().find_map(|(_, r)| r.as_ref().err()) {
             let e = e.clone();
-            let (new, keep): (Vec<Session>, Vec<Session>) = self
-                .sessions
-                .drain(..)
-                .partition(|s| s.kind == SessionKind::Record);
-            self.sessions = keep;
-            for mut s in new {
+            for (_, r) in spawned.done {
+                let Ok(mut s) = r else { continue };
                 s.tx = None;
                 s.hw_tx = None;
                 s.audio_stop.store(true, Ordering::SeqCst);
@@ -601,9 +686,14 @@ impl EncodeManager {
                     }
                 });
             }
-            self.sessions.extend(old);
             return Err(e);
         }
+        let (old, keep): (Vec<Session>, Vec<Session>) = self
+            .sessions
+            .drain(..)
+            .partition(|s| s.kind == SessionKind::Record);
+        self.sessions = keep;
+        self.finish_start(spawned);
         let n = old.len();
         let mut finish = Finish {
             children: Vec::new(),
@@ -615,6 +705,8 @@ impl EncodeManager {
             s.tx = None;
             s.hw_tx = None;
             s.audio_stop.store(true, Ordering::SeqCst);
+            self.carried_bytes
+                .push((SessionKind::Record, s.bytes.load(Ordering::Relaxed)));
             finish.children.push(s.child);
             finish.files.extend(s.files);
         }
@@ -632,6 +724,10 @@ impl EncodeManager {
             self.sessions.drain(..).partition(|s| s.kind == kind);
         self.sessions = keep;
         let mut out = Vec::new();
+        for s in &stopping {
+            let b = s.bytes.load(Ordering::Relaxed);
+            self.carry_bytes(kind, b);
+        }
         for mut s in stopping {
             // Closing the frame channel ends the writer thread, which closes
             // ffmpeg's stdin → ffmpeg flushes and exits cleanly.
@@ -703,6 +799,14 @@ impl EncodeManager {
                 s.audio_stop.store(true, Ordering::SeqCst);
                 if let Some(r) = &s.replay {
                     let _ = std::fs::remove_dir_all(&r.dir);
+                }
+                // FFmpeg has exited: a file it never wrote to (encoder
+                // failed to open, e.g. AV1 on a GPU without it) isn't a
+                // recording.
+                for f in &s.files {
+                    if std::fs::metadata(&f.path).is_ok_and(|m| m.len() == 0) {
+                        let _ = std::fs::remove_file(&f.path);
+                    }
                 }
                 if self.sessions.is_empty() {
                     self.audio.stop();
@@ -899,7 +1003,37 @@ fn default_recordings_dir() -> std::path::PathBuf {
         .unwrap_or_else(|| "recordings".into())
 }
 
+/// Local "YYYY-MM-DD HH-MM-SS" for file names (recordings, replays,
+/// screenshots), like OBS. It was UTC: files were named hours off the
+/// clock, and differently from FFmpeg's own `-strftime` split files.
+#[cfg(windows)]
+pub(crate) fn timestamp() -> String {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocalTime(t: *mut SystemTime);
+    }
+    let mut t = SystemTime::default();
+    unsafe { GetLocalTime(&mut t) };
+    format!(
+        "{:04}-{:02}-{:02} {:02}-{:02}-{:02}",
+        t.year, t.month, t.day, t.hour, t.minute, t.second
+    )
+}
+
 /// UTC "YYYY-MM-DD HH-MM-SS" without pulling in a date crate.
+#[cfg(not(windows))]
 pub(crate) fn timestamp() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -967,6 +1101,11 @@ fn spawn_session(
         "-hide_banner".into(),
         "-loglevel".into(),
         "level+warning".into(),
+        // Bytes written so far, on stdout once a second (outputBytes).
+        "-progress".into(),
+        "pipe:1".into(),
+        "-stats_period".into(),
+        "1".into(),
     ];
     let hevc = is_hevc(&lead.encoder.codec);
     if hw.is_some() {
@@ -974,15 +1113,16 @@ fn spawn_session(
         // no timestamps, and without them FFmpeg stops reading the audio
         // after a few seconds (no sound) and holds the stream back: each
         // packet is stamped with the time it arrives. Probing is kept
-        // short (the first packet carries everything needed).
+        // short (the first packet carries everything needed). No
+        // `-fflags +nobuffer`: it threw away the packets read while probing,
+        // so GPU-encoded files started at the second keyframe (the first
+        // second had sound but no picture).
         args.extend(
             [
                 "-thread_queue_size",
                 "64",
                 "-use_wallclock_as_timestamps",
                 "1",
-                "-fflags",
-                "+nobuffer",
                 "-probesize",
                 "1000000",
                 "-analyzeduration",
@@ -1017,13 +1157,9 @@ fn spawn_session(
             },
             "-framerate".into(),
             rate_arg(),
-            "-color_range".into(),
-            super::video::color_range().ffmpeg().into(),
-            "-colorspace".into(),
-            super::video::color_space().ffmpeg_tags().0.into(),
-            "-i".into(),
-            "-".into(),
         ]);
+        args.extend(super::video::ffmpeg_input_color_args());
+        args.extend(["-i".to_string(), "-".into()]);
     }
     // Audio tracks: every track any output here carries, in order; each
     // destination then takes its own (tee `select`).
@@ -1079,6 +1215,9 @@ fn spawn_session(
     }
     if hw.is_some() {
         args.extend(["-c:v".to_string(), "copy".into()]);
+        if let Some(bsf) = super::video::vui_bsf(hevc) {
+            args.extend(["-bsf:v".to_string(), bsf]);
+        }
     } else {
         // Own output size: FFmpeg scales the NV12 frames (CPU).
         if let Some((w, h)) = own_size {
@@ -1117,11 +1256,11 @@ fn spawn_session(
     if rate != SAMPLE_RATE {
         args.extend(["-ar".to_string(), rate.to_string()]);
     }
-    // `-shortest` holds packets back to line the streams up (latency);
-    // the GPU path ends video and audio together anyway.
-    if hw.is_none() {
-        args.push("-shortest".into());
-    }
+    // No `-shortest`: stopping ends video and audio together anyway (the
+    // frame channel and the audio link close at once, see `end_sessions`),
+    // and with a live audio socket it made FFmpeg stop reading the audio
+    // after a fraction of a second: CPU-encoded recordings came out cut to
+    // under a second (FFmpeg 7.1 and 8.1 alike).
 
     let replay = if kind == SessionKind::Replay {
         Some(replay_ring(lead)?)
@@ -1268,7 +1407,7 @@ fn spawn_session(
     let mut cmd = Command::new(ffmpeg_path());
     cmd.args(&args)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
     {
@@ -1283,6 +1422,23 @@ fn spawn_session(
             format!("Couldn't start FFmpeg: {e}")
         }
     })?;
+
+    // stdout: `-progress` reports; keep the bytes written (read to the end,
+    // or FFmpeg would block on a full pipe).
+    let bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    if let Some(stdout) = child.stdout.take() {
+        let bytes = bytes.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Some(n) = line
+                    .strip_prefix("total_size=")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                {
+                    bytes.store(n, Ordering::Relaxed);
+                }
+            }
+        });
+    }
 
     // stderr → rolling log for error reporting.
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -1401,6 +1557,7 @@ fn spawn_session(
         sent: 0,
         dropped: 0,
         log,
+        bytes,
         replay,
         files,
         spawned: Instant::now(),

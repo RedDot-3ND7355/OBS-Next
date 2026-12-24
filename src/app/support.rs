@@ -1,6 +1,7 @@
 //! Crash prompt, log viewer and updates (the app side of `core::crash` and
 //! `core::updater`).
 
+use crate::ui::widgets::Named;
 use super::*;
 use crate::core::{crash, updater};
 use crate::ui::theme::*;
@@ -227,7 +228,7 @@ impl ObsNextApp {
                         egui::TextEdit::singleline(&mut v.filter)
                             .hint_text("Show lines containing…")
                             .desired_width(260.0),
-                    );
+                    ).named("Filter");
                     if ui.button("Refresh").clicked() {
                         refresh = true;
                     }

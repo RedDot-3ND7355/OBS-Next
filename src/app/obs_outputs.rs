@@ -37,6 +37,15 @@ pub(crate) struct ObsPipeline {
 }
 
 impl ObsPipeline {
+    /// Bytes the running OBS-encoder outputs of `kind` have written.
+    pub(crate) fn output_bytes(&self, kind: SessionKind) -> u64 {
+        self.running
+            .iter()
+            .filter(|(_, _, k)| *k == kind)
+            .map(|(id, _, _)| plugin_runtime::output_bytes(*id))
+            .sum()
+    }
+
     fn start(bus: Arc<crate::core::audio_bus::AudioBus>) -> Self {
         let size = crate::core::video::canvas();
         plugin_runtime::attach_feed(PROGRAM_FEED, "OBS Next Program", size, true, Vec::new());

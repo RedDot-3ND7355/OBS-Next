@@ -2,6 +2,7 @@
 //! Next's scenes, sources, mixer and outputs. Runs on the UI thread, which
 //! owns that state; the server threads only move messages.
 
+use crate::ui::widgets::Named;
 use super::*;
 use crate::core::audio::{db_to_lin, lin_to_db};
 use crate::core::capture::CaptureKind;
@@ -56,6 +57,8 @@ struct Snapshot {
     preview: Option<String>,
     studio: bool,
     streaming: bool,
+    /// Stopped, but a delayed stream is still playing out.
+    stream_stopping: bool,
     recording: bool,
     record_paused: bool,
     replay: bool,
@@ -91,6 +94,8 @@ const REQUESTS: &[&str] = &[
     "SetSceneItemEnabled",
     "GetSceneItemLocked",
     "SetSceneItemLocked",
+    "GetSceneItemBlendMode",
+    "SetSceneItemBlendMode",
     "GetInputList",
     "GetInputMute",
     "SetInputMute",
@@ -113,6 +118,9 @@ const REQUESTS: &[&str] = &[
     "GetInputSettings",
     "SetInputSettings",
     "TriggerMediaInputAction",
+    "GetMediaInputStatus",
+    "SetMediaInputCursor",
+    "OffsetMediaInputCursor",
     "GetVirtualCamStatus",
     "StartVirtualCam",
     "StopVirtualCam",
@@ -241,6 +249,9 @@ impl ObsNextApp {
             },
             studio: self.studio_mode,
             streaming: self.is_streaming(),
+            stream_stopping: !self.is_streaming()
+                && (crate::core::stream_delay::any_running()
+                    || self.obs_outputs_running(SessionKind::Stream)),
             recording: self.record_started.is_some(),
             record_paused: self.is_record_paused(),
             replay: self.replay_started.is_some(),
@@ -273,6 +284,24 @@ impl ObsNextApp {
     /// Compare with the last frame and tell clients what changed (whatever
     /// changed it: the UI, a hotkey or another remote client).
     fn remote_events(&mut self) {
+        // A split's new file: FFmpeg creates it a moment after the split.
+        if let Some(at) = self.record_split_at {
+            let new_file = self
+                .newest_recording()
+                .filter(|(created, _)| *created >= at)
+                .map(|(_, path)| path);
+            let waited = at.elapsed().unwrap_or_default() > Duration::from_secs(10);
+            if new_file.is_some() || waited || self.record_started.is_none() {
+                self.record_split_at = None;
+            }
+            if let (Some(path), Some(server)) = (new_file, &self.remote.server) {
+                server.emit(
+                    sub::OUTPUTS,
+                    "RecordFileChanged",
+                    json!({ "newOutputPath": path }),
+                );
+            }
+        }
         let Some(server) = &self.remote.server else {
             return;
         };
@@ -322,17 +351,32 @@ impl ObsNextApp {
                 "OBS_WEBSOCKET_OUTPUT_STOPPED"
             }
         };
-        if prev.streaming != now.streaming {
+        // A delayed stream: STOPPING when stopped, STOPPED once the delay
+        // has played out (like OBS).
+        let stream_event = if prev.streaming != now.streaming {
+            Some(if now.streaming {
+                (true, "OBS_WEBSOCKET_OUTPUT_STARTED")
+            } else if now.stream_stopping {
+                (true, "OBS_WEBSOCKET_OUTPUT_STOPPING")
+            } else {
+                (false, "OBS_WEBSOCKET_OUTPUT_STOPPED")
+            })
+        } else if prev.stream_stopping && !now.stream_stopping && !now.streaming {
+            Some((false, "OBS_WEBSOCKET_OUTPUT_STOPPED"))
+        } else {
+            None
+        };
+        if let Some((active, state)) = stream_event {
             server.emit(
                 sub::OUTPUTS,
                 "StreamStateChanged",
-                json!({ "outputActive": now.streaming, "outputState": output_state(now.streaming) }),
+                json!({ "outputActive": active, "outputState": state }),
             );
         }
         if prev.recording != now.recording {
             let mut data = json!({ "outputActive": now.recording, "outputState": output_state(now.recording) });
             if !now.recording {
-                data["outputPath"] = json!(self.recording_folder());
+                data["outputPath"] = json!(self.recorded_file());
             }
             server.emit(sub::OUTPUTS, "RecordStateChanged", data);
         }
@@ -413,6 +457,53 @@ impl ObsNextApp {
             .rev()
             .map(|(i, s)| json!({ "sceneName": s.name, "sceneUuid": scene_uuid(&s.name), "sceneIndex": n - 1 - i }))
             .collect()
+    }
+
+    /// The file the recording that just stopped wrote (obs-websocket's
+    /// `outputPath` is the file, not the folder): the most recently created
+    /// recording in the Recording output's folder. The folder if there's none.
+    fn recorded_file(&self) -> String {
+        self.newest_recording()
+            .map_or_else(|| self.recording_folder(), |(_, path)| path)
+    }
+
+    /// The most recently created recording in the Recording folder, and
+    /// when it was created.
+    fn newest_recording(&self) -> Option<(std::time::SystemTime, String)> {
+        let folder = self.recording_folder();
+        const MEDIA: [&str; 6] = ["mkv", "mp4", "mov", "flv", "ts", "m3u8"];
+        std::fs::read_dir(&folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                e.path()
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|x| MEDIA.contains(&x.to_ascii_lowercase().as_str()))
+            })
+            // Created, not modified: after a split the old file is still
+            // being finished (written) while the new one is the current.
+            .filter_map(|e| {
+                let m = e.metadata().ok()?;
+                Some((m.created().or_else(|_| m.modified()).ok()?, e.path()))
+            })
+            .max_by_key(|(t, _)| *t)
+            .map(|(t, p)| (t, p.to_string_lossy().into_owned()))
+    }
+
+    /// Bytes written by the outputs of `kind`: built-in (FFmpeg) and OBS
+    /// encoders (plugin host).
+    fn output_bytes(&self, kind: SessionKind) -> u64 {
+        let builtin = self
+            .engine
+            .as_ref()
+            .map_or(0, |e| e.encoders().output_bytes(kind));
+        let obs = self
+            .obs_pipeline
+            .as_ref()
+            .map_or(0, |p| p.output_bytes(kind));
+        builtin + obs
     }
 
     fn recording_folder(&self) -> String {
@@ -587,15 +678,33 @@ impl ObsNextApp {
                 }))
             }
             "GetStats" => {
-                let total = (stream_time.max(record_time).as_secs_f64() * fps) as u64;
+                // The Stats panel's numbers (they used to be zeros here).
+                self.cpu.update();
+                let render = self
+                    .engine
+                    .as_ref()
+                    .map(|e| e.render_stats())
+                    .unwrap_or_default();
+                let sent: u64 = self.engine.as_ref().map_or(0, |e| {
+                    let enc = e.encoders();
+                    enc.frame_counts(SessionKind::Stream).0
+                        + enc.frame_counts(SessionKind::Record).0
+                });
+                // OBS-encoder outputs aren't counted by ours: their time × fps.
+                let total = if sent > 0 {
+                    sent
+                } else {
+                    (stream_time.max(record_time).as_secs_f64() * fps) as u64
+                };
+                let disk = super::stats::disk_free_mb(&self.recording_folder()).unwrap_or(0.0);
                 Reply::ok(json!({
-                    "cpuUsage": 0.0,
-                    "memoryUsage": 0.0,
-                    "availableDiskSpace": 0.0,
-                    "activeFps": fps,
-                    "averageFrameRenderTime": 0.0,
-                    "renderSkippedFrames": 0,
-                    "renderTotalFrames": total,
+                    "cpuUsage": self.cpu.percent,
+                    "memoryUsage": super::stats::process_memory_mb().unwrap_or(0.0),
+                    "availableDiskSpace": disk,
+                    "activeFps": if render.fps > 0.0 { render.fps } else { fps },
+                    "averageFrameRenderTime": render.avg_render_ms,
+                    "renderSkippedFrames": render.late_total,
+                    "renderTotalFrames": render.frames_total,
                     "outputSkippedFrames": self.dropped_frames(),
                     "outputTotalFrames": total,
                     "webSocketSessionIncomingMessages": 0,
@@ -730,10 +839,16 @@ impl ObsNextApp {
                     );
                 }
                 match &self.engine {
-                    Some(e) => {
-                        e.screenshot(Canvas::Program, std::path::PathBuf::from(path));
-                        Reply::done()
-                    }
+                    // Written before the reply, like OBS (clients open the file
+                    // right away).
+                    Some(e) => match e.screenshot_wait(
+                        Canvas::Program,
+                        std::path::PathBuf::from(path),
+                        Duration::from_secs(3),
+                    ) {
+                        Ok(_) => Reply::done(),
+                        Err(why) => Reply::err(status::REQUEST_PROCESSING_FAILED, why),
+                    },
                     None => Reply::err(status::GENERIC_ERROR, "No renderer"),
                 }
             }
@@ -762,7 +877,7 @@ impl ObsNextApp {
                             "isGroup": null,
                             "sceneItemEnabled": it.visible,
                             "sceneItemLocked": it.locked,
-                            "sceneItemBlendMode": "OBS_BLEND_NORMAL",
+                            "sceneItemBlendMode": blend_name(it.blend),
                         })
                     })
                     .collect();
@@ -805,6 +920,24 @@ impl ObsNextApp {
             "GetSceneItemLocked" => {
                 let (s, i) = tryr!(self.find_item(d));
                 Reply::ok(json!({ "sceneItemLocked": self.compositor.scenes[s].items[i].locked }))
+            }
+            "GetSceneItemBlendMode" => {
+                let (s, i) = tryr!(self.find_item(d));
+                Reply::ok(json!({
+                    "sceneItemBlendMode": blend_name(self.compositor.scenes[s].items[i].blend)
+                }))
+            }
+            "SetSceneItemBlendMode" => {
+                let (s, i) = tryr!(self.find_item(d));
+                let Some(mode) = str_field(d, "sceneItemBlendMode").and_then(blend_from_name)
+                else {
+                    return Reply::err(
+                        status::INVALID_REQUEST_FIELD_TYPE,
+                        "Unknown sceneItemBlendMode",
+                    );
+                };
+                self.compositor.scenes[s].items[i].blend = mode;
+                Reply::done()
             }
             "SetSceneItemLocked" => {
                 let (s, i) = tryr!(self.find_item(d));
@@ -1147,6 +1280,65 @@ impl ObsNextApp {
                 Reply::done()
             }
 
+            "GetMediaInputStatus" => {
+                let src = tryr!(self.find_input(d));
+                if !src.is_plugin() {
+                    return Reply::err(status::INVALID_RESOURCE_STATE, "Not a media input");
+                }
+                let Some((state, time, length)) =
+                    crate::core::plugin_runtime::media_status(src.id, Duration::from_millis(500))
+                else {
+                    return Reply::err(
+                        status::REQUEST_PROCESSING_FAILED,
+                        "The plugin host didn't answer",
+                    );
+                };
+                let ms = |v: i64| if v < 0 { Value::Null } else { json!(v) };
+                Reply::ok(json!({
+                    "mediaState": media_state_name(state),
+                    "mediaDuration": ms(length),
+                    "mediaCursor": ms(time),
+                }))
+            }
+            "SetMediaInputCursor" | "OffsetMediaInputCursor" => {
+                let src = tryr!(self.find_input(d));
+                if !src.is_plugin() {
+                    return Reply::err(status::INVALID_RESOURCE_STATE, "Not a media input");
+                }
+                let target = if request == "SetMediaInputCursor" {
+                    match d.get("mediaCursor").and_then(Value::as_f64) {
+                        Some(v) if v >= 0.0 => v as i64,
+                        _ => {
+                            return Reply::err(
+                                status::MISSING_REQUEST_FIELD,
+                                "Missing mediaCursor (ms, 0 or more)",
+                            )
+                        }
+                    }
+                } else {
+                    let Some(offset) = d.get("mediaCursorOffset").and_then(Value::as_f64) else {
+                        return Reply::err(
+                            status::MISSING_REQUEST_FIELD,
+                            "Missing mediaCursorOffset",
+                        );
+                    };
+                    let now = crate::core::plugin_runtime::media_status(
+                        src.id,
+                        Duration::from_millis(500),
+                    )
+                    .map_or(-1, |(_, t, _)| t);
+                    if now < 0 {
+                        return Reply::err(
+                            status::INVALID_RESOURCE_STATE,
+                            "The media's position isn't known",
+                        );
+                    }
+                    (now + offset as i64).max(0)
+                };
+                crate::core::plugin_runtime::media_seek(src.id, target);
+                Reply::done()
+            }
+
             // ---- Outputs ----
             "GetVirtualCamStatus" => Reply::ok(json!({ "outputActive": self.virtual_cam })),
             "StartVirtualCam" if self.virtual_cam => {
@@ -1161,11 +1353,18 @@ impl ObsNextApp {
             }
             "GetStreamStatus" => Reply::ok(json!({
                 "outputActive": self.is_streaming(),
-                "outputReconnecting": false,
+                // Back to "connecting" after the first seconds: a retry.
+                "outputReconnecting": self.is_streaming()
+                    && stream_time >= Duration::from_secs(5)
+                    && self.outputs.iter().any(|o| {
+                        o.enabled
+                            && o.service.session() == SessionKind::Stream
+                            && o.status == crate::core::output::OutputStatus::Connecting
+                    }),
                 "outputTimecode": timecode(stream_time),
                 "outputDuration": stream_time.as_millis() as u64,
                 "outputCongestion": 0.0,
-                "outputBytes": 0,
+                "outputBytes": self.output_bytes(SessionKind::Stream),
                 "outputSkippedFrames": self.dropped_frames(),
                 "outputTotalFrames": (stream_time.as_secs_f64() * fps) as u64,
             })),
@@ -1188,7 +1387,7 @@ impl ObsNextApp {
                 "outputPaused": self.is_record_paused(),
                 "outputTimecode": timecode(record_time),
                 "outputDuration": record_time.as_millis() as u64,
-                "outputBytes": 0,
+                "outputBytes": self.output_bytes(SessionKind::Record),
             })),
             "StartRecord" if self.record_started.is_some() => {
                 Reply::err(status::OUTPUT_RUNNING, "Already recording")
@@ -1202,7 +1401,7 @@ impl ObsNextApp {
             }
             "StopRecord" => {
                 self.toggle_recording();
-                Reply::ok(json!({ "outputPath": self.recording_folder() }))
+                Reply::ok(json!({ "outputPath": self.recorded_file() }))
             }
             "ToggleRecord" => {
                 self.toggle_recording();
@@ -1282,7 +1481,7 @@ impl ObsNextApp {
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if widgets::toggle_switch(ui, &mut r.settings.enabled).clicked() {
+                if widgets::toggle_switch(ui, &mut r.settings.enabled, "Enable WebSocket server").clicked() {
                     changed = true;
                 }
             });
@@ -1296,7 +1495,7 @@ impl ObsNextApp {
                 ui.label(RichText::new("Port").color(TEXT_DIM));
                 let mut port = r.settings.port;
                 if ui
-                    .add(egui::DragValue::new(&mut port).range(1024..=65535))
+                    .add(egui::DragValue::new(&mut port).range(1024..=65535)).named("Port")
                     .changed()
                 {
                     r.settings.port = port;
@@ -1309,7 +1508,7 @@ impl ObsNextApp {
                         egui::TextEdit::singleline(&mut r.settings.password)
                             .password(!r.show_password)
                             .desired_width(220.0),
-                    );
+                    ).named("Password");
                     if ui
                         .small_button(if r.show_password { "Hide" } else { "Show" })
                         .clicked()
@@ -1458,5 +1657,33 @@ fn apply_transform_json(t: &mut crate::core::transform::Transform, v: &Value) {
             "OBS_BOUNDS_MAX_ONLY" => Bounds::MaxOnly,
             _ => Bounds::None,
         };
+    }
+}
+
+/// obs-websocket's name for a blend mode (`OBS_BLEND_SCREEN`…).
+fn blend_name(b: crate::core::gpu::BlendMode) -> String {
+    let lower = serde_json::to_value(b)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "normal".into());
+    format!("OBS_BLEND_{}", lower.to_ascii_uppercase())
+}
+
+fn blend_from_name(name: &str) -> Option<crate::core::gpu::BlendMode> {
+    let lower = name.strip_prefix("OBS_BLEND_")?.to_ascii_lowercase();
+    serde_json::from_value(json!(lower)).ok()
+}
+
+/// obs-websocket's `ObsMediaInputState` for libobs's `obs_media_state`.
+fn media_state_name(state: i32) -> &'static str {
+    match state {
+        1 => "OBS_MEDIA_STATE_PLAYING",
+        2 => "OBS_MEDIA_STATE_OPENING",
+        3 => "OBS_MEDIA_STATE_BUFFERING",
+        4 => "OBS_MEDIA_STATE_PAUSED",
+        5 => "OBS_MEDIA_STATE_STOPPED",
+        6 => "OBS_MEDIA_STATE_ENDED",
+        7 => "OBS_MEDIA_STATE_ERROR",
+        _ => "OBS_MEDIA_STATE_NONE",
     }
 }

@@ -108,6 +108,7 @@ impl ObsNextApp {
             vec2(110.0, 30.0),
         );
         let resp = ui.interact(chip, ui.id().with("canvas_opts"), Sense::click());
+        widgets::accessible(ui, chip, &resp, "Canvas options");
         let p = ui.painter();
         p.rect(
             chip,
@@ -223,6 +224,7 @@ impl ObsNextApp {
         // Transition button between the two canvases.
         let btn = Rect::from_center_size(pos2(area.center().x, left.center().y), vec2(72.0, 64.0));
         let resp = ui.interact(btn, ui.id().with("transition_btn"), Sense::click());
+        widgets::accessible(ui, btn, &resp, "Transition to program");
         let enabled = !same;
         let p = ui.painter();
         let (bg, fg) = match (enabled, resp.hovered()) {
@@ -328,6 +330,7 @@ impl ObsNextApp {
             );
             let hit = track.expand2(vec2(14.0, 6.0));
             let tr = ui.interact(hit, ui.id().with("tbar"), Sense::drag());
+            widgets::accessible_as(ui, &tr, egui::WidgetType::Slider, None, "Transition bar");
             let t = self.tbar.unwrap_or(0.0);
             let p = ui.painter();
             p.rect_filled(track, 5.0, SUNKEN);
@@ -530,6 +533,7 @@ impl ObsNextApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let more =
                     widgets::action_button(ui, Some(Icon::More), None, "", Tone::Secondary, h);
+                widgets::accessible(ui, more.rect, &more, "More actions");
                 let id = ui.make_persistent_id("bar_more");
                 widgets::popup_menu(ui, &more, id, PopupCloseBehavior::CloseOnClick, |ui| {
                     if widgets::menu_item(ui, Some(Icon::Gear), "Output settings").clicked() {

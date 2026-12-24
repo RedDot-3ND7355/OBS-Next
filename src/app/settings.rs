@@ -1,6 +1,7 @@
 //! Settings view (sidebar + pages; the Output page follows the mockup) and
 //! the Help view.
 
+use crate::ui::widgets::Named;
 use super::*;
 use crate::core::encode::ENCODER_CHOICES;
 use crate::ui::icons::{self, Icon};
@@ -616,13 +617,14 @@ impl ObsNextApp {
 
         // Enabled switch.
         let c1 = cell(1);
+        let label = format!("Enable {}", self.outputs_draft[i].name);
         let enabled = &mut self.outputs_draft[i].enabled;
         let mut cell_ui = ui.new_child(
             UiBuilder::new()
                 .max_rect(c1)
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        if widgets::toggle_switch(&mut cell_ui, enabled).changed() {
+        if widgets::toggle_switch(&mut cell_ui, enabled, &label).changed() {
             changed = true;
         }
 
@@ -653,11 +655,13 @@ impl ObsNextApp {
             vec2(36.0, 36.0),
         );
         let gear = ui.interact(gear_rect, ui.id().with(("out_gear", i)), Sense::click());
+        widgets::accessible(ui, gear_rect, &gear, "Edit output");
         boxed_icon(ui, gear_rect, Icon::Gear, gear.hovered(), expanded);
         if gear.on_hover_text("Edit output").clicked() {
             *action = Some(RowAction::ToggleExpand(i));
         }
         let more = ui.interact(more_rect, ui.id().with(("out_more", i)), Sense::click());
+        widgets::accessible(ui, more_rect, &more, "Output options");
         boxed_icon(ui, more_rect, Icon::MoreVertical, more.hovered(), false);
         let id = ui.make_persistent_id(("out_more_popup", i));
         widgets::popup_menu(ui, &more, id, PopupCloseBehavior::CloseOnClick, |ui| {
@@ -719,7 +723,7 @@ impl ObsNextApp {
                         .show(ui, |ui| {
                             ui.label(RichText::new("Name").color(TEXT_DIM));
                             changed |= ui
-                                .add(egui::TextEdit::singleline(&mut o.name).desired_width(320.0))
+                                .add(egui::TextEdit::singleline(&mut o.name).desired_width(320.0)).named("Name")
                                 .changed();
                             ui.end_row();
 
@@ -731,7 +735,7 @@ impl ObsNextApp {
                                             egui::TextEdit::singleline(server)
                                                 .hint_text("rtmp://…, srt://… or https://… (WHIP)")
                                                 .desired_width(420.0),
-                                        )
+                                        ).named("Server")
                                         .changed();
                                     ui.end_row();
 
@@ -743,7 +747,7 @@ impl ObsNextApp {
                                                     .password(!reveal)
                                                     .hint_text("Paste from your dashboard")
                                                     .desired_width(380.0),
-                                            )
+                                            ).named("Stream key")
                                             .changed();
                                         if widgets::icon_button(
                                             ui,
@@ -765,7 +769,7 @@ impl ObsNextApp {
                                                 egui::TextEdit::singleline(path)
                                                     .hint_text("Choose where recordings are saved")
                                                     .desired_width(380.0),
-                                            )
+                                            ).named("Folder")
                                             .changed();
                                         if ui.button("Browse…").clicked() {
                                             if let Some(dir) = rfd::FileDialog::new().pick_folder()
@@ -793,7 +797,7 @@ impl ObsNextApp {
                                                             )
                                                             .changed();
                                                     }
-                                                });
+                                                }).named("Format");
                                             if !o.format.crash_safe() {
                                                 ui.label(
                                                     RichText::new(
@@ -822,7 +826,7 @@ impl ObsNextApp {
                                                             .range(1..=24 * 60)
                                                             .speed(0.2)
                                                             .suffix(" min"),
-                                                    )
+                                                    ).named("Split every (minutes)")
                                                     .changed();
                                             }
                                             if o.encoder.obs_encoder().is_some() {
@@ -839,7 +843,7 @@ impl ObsNextApp {
                                                                 .range(10..=1_000_000)
                                                                 .speed(5.0)
                                                                 .suffix(" MB"),
-                                                        )
+                                                        ).named("Split at size (MB)")
                                                         .changed();
                                                 }
                                             }
@@ -869,7 +873,7 @@ impl ObsNextApp {
                                                     .range(crate::core::output::REPLAY_SECONDS)
                                                     .speed(0.5)
                                                     .suffix(" s"),
-                                            )
+                                            ).named("Keep last (seconds)")
                                             .on_hover_text(
                                                 "How much \"Save Replay\" writes to a file",
                                             )
@@ -887,7 +891,7 @@ impl ObsNextApp {
                                         .range(500..=50_000)
                                         .speed(50.0)
                                         .suffix(" kbps"),
-                                )
+                                ).named("Bitrate")
                                 .changed();
                             ui.end_row();
 
@@ -970,7 +974,7 @@ impl ObsNextApp {
                                         .range(1..=20)
                                         .speed(0.05)
                                         .suffix(" s"),
-                                )
+                                ).named("Keyframe interval")
                                 .on_hover_text("Twitch and YouTube want 2 s")
                                 .changed();
                             ui.end_row();
@@ -989,7 +993,7 @@ impl ObsNextApp {
                                             )
                                             .changed();
                                     }
-                                });
+                                }).named("Audio bitrate");
                             ui.end_row();
 
                             // Audio tracks: a stream carries one, files
@@ -1059,7 +1063,7 @@ impl ObsNextApp {
                                                     egui::DragValue::new(w)
                                                         .range(16..=8192)
                                                         .speed(2.0),
-                                                )
+                                                ).named("Output width")
                                                 .changed();
                                             ui.label("×");
                                             changed |= ui
@@ -1067,7 +1071,7 @@ impl ObsNextApp {
                                                     egui::DragValue::new(h)
                                                         .range(16..=8192)
                                                         .speed(2.0),
-                                                )
+                                                ).named("Output height")
                                                 .changed();
                                         }
                                         None => {
@@ -1337,7 +1341,7 @@ impl ObsNextApp {
                                             changed = true;
                                         }
                                     }
-                                });
+                                }).named("Transition type");
                         }
                     });
                     ui.end_row();
@@ -1956,7 +1960,7 @@ fn encoder_combo(
                     }
                 }
             }
-        });
+        }).named("Encoder");
     changed
 }
 
@@ -2043,7 +2047,7 @@ impl ObsNextApp {
                                         [320.0, 28.0],
                                         egui::TextEdit::singleline(server)
                                             .hint_text("rtmp://…, srt://… or https://… (WHIP)"),
-                                    )
+                                    ).named("Server")
                                     .changed();
                                 changed |= ui
                                     .add_sized(
@@ -2051,7 +2055,7 @@ impl ObsNextApp {
                                         egui::TextEdit::singleline(key)
                                             .password(reveal != Some(i))
                                             .hint_text("Stream key"),
-                                    )
+                                    ).named("Stream key")
                                     .changed();
                                 let shown = reveal == Some(i);
                                 if widgets::icon_button(
@@ -2100,7 +2104,7 @@ impl ObsNextApp {
                     .spacing(vec2(16.0, 8.0))
                     .show(ui, |ui| {
                         ui.label(RichText::new("Tries").color(TEXT_DIM));
-                        ui.add(egui::DragValue::new(&mut rc.max_tries).range(1..=100).speed(0.2));
+                        ui.add(egui::DragValue::new(&mut rc.max_tries).range(1..=100).speed(0.2)).named("Reconnect tries");
                         ui.end_row();
                         ui.label(RichText::new("First wait").color(TEXT_DIM));
                         ui.add(
@@ -2108,7 +2112,7 @@ impl ObsNextApp {
                                 .range(1..=30)
                                 .speed(0.1)
                                 .suffix(" s"),
-                        )
+                        ).named("First wait")
                         .on_hover_text("Doubles after each try (up to 30 s) for built-in encoders; OBS encoders wait this long each time");
                         ui.end_row();
                     });
@@ -2143,7 +2147,7 @@ impl ObsNextApp {
                             .range(1..=crate::core::stream_delay::MAX_SECONDS)
                             .speed(0.3)
                             .suffix(" s"),
-                    );
+                    ).named("Delay (seconds)");
                 });
             });
             // The delay is held in memory: each stream keeps its last
@@ -2243,7 +2247,7 @@ impl ObsNextApp {
                                     format!("{:.1} kHz", r as f32 / 1000.0),
                                 );
                             }
-                        });
+                        }).named("Sample rate");
                 });
             });
             if busy {
@@ -2298,7 +2302,7 @@ impl ObsNextApp {
                                         pick = Some(dev);
                                     }
                                 }
-                            });
+                            }).named(format!("{} device", src.name));
                         if let Some(dev) = pick {
                             if dev != src.device {
                                 src.set_device(dev);
@@ -2346,7 +2350,7 @@ impl ObsNextApp {
                             let label = name.clone();
                             ui.selectable_value(&mut device, Some(name), label);
                         }
-                    });
+                    }).named("Monitoring device");
             });
             ui.add_space(8.0);
             if ui.button("Advanced Audio Properties…").clicked() {

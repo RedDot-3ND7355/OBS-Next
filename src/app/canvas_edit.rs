@@ -3,6 +3,7 @@
 //! center), drag a corner to resize (keeps the aspect ratio; Shift frees
 //! it), arrow keys nudge 1 px (Shift: 10 px). Locked items can't move.
 
+use crate::ui::widgets::Named;
 use super::*;
 use crate::core::transform::{
     fit_transform, Bounds, Transform, ALIGN_BOTTOM, ALIGN_LEFT, ALIGN_RIGHT, ALIGN_TOP,
@@ -504,6 +505,13 @@ impl ObsNextApp {
             hit,
             ui.id().with(("edit_canvas", scene)),
             Sense::click_and_drag(),
+        );
+        widgets::accessible_as(
+            ui,
+            &resp,
+            egui::WidgetType::Other,
+            None,
+            "Scene canvas (arrow keys move the selected source)",
         );
         let mouse = resp.interact_pointer_pos().or(resp.hover_pos());
         let shift = ui.input(|i| i.modifiers.shift);
@@ -1379,13 +1387,13 @@ impl ObsNextApp {
                                         .speed(1.0)
                                         .prefix("x ")
                                         .suffix(" px"),
-                                );
+                                ).named("Position X");
                                 ui.add(
                                     egui::DragValue::new(&mut t.pos[1])
                                         .speed(1.0)
                                         .prefix("y ")
                                         .suffix(" px"),
-                                );
+                                ).named("Position Y");
                             });
                             ui.end_row();
 
@@ -1395,7 +1403,7 @@ impl ObsNextApp {
                                     .speed(0.5)
                                     .range(-360.0..=360.0)
                                     .suffix("°"),
-                            );
+                            ).named("Rotation");
                             ui.end_row();
 
                             label(ui, "Size");
@@ -1409,14 +1417,14 @@ impl ObsNextApp {
                                             .range(1.0..=16384.0)
                                             .prefix("w ")
                                             .suffix(" px"),
-                                    );
+                                    ).named("Size width");
                                     let b = ui.add(
                                         egui::DragValue::new(&mut bh)
                                             .speed(1.0)
                                             .range(1.0..=16384.0)
                                             .prefix("h ")
                                             .suffix(" px"),
-                                    );
+                                    ).named("Size height");
                                     a.changed() || b.changed()
                                 })
                                 .inner;
@@ -1433,7 +1441,7 @@ impl ObsNextApp {
                                     for (v, n) in ALIGNMENTS {
                                         ui.selectable_value(&mut align, v, n);
                                     }
-                                });
+                                }).named("Positional alignment");
                             if align != t.align {
                                 // Keep the item where it is; only the anchor moves.
                                 let r = t.box_rect(w, h);
@@ -1456,7 +1464,7 @@ impl ObsNextApp {
                                     for (b, n) in BOUNDS {
                                         ui.selectable_value(&mut bt, b, n);
                                     }
-                                });
+                                }).named("Bounding box");
                             if bt != t.bounds_type {
                                 // Start the bounds at the item's current box.
                                 let r = t.box_rect(w, h);
@@ -1482,7 +1490,7 @@ impl ObsNextApp {
                                         for (v, n) in ALIGNMENTS {
                                             ui.selectable_value(&mut ba, v, n);
                                         }
-                                    });
+                                    }).named("Bounds alignment");
                                 t.bounds_align = ba;
                                 ui.end_row();
                             }
@@ -1495,7 +1503,7 @@ impl ObsNextApp {
                                         egui::DragValue::new(&mut t.crop[k])
                                             .range(0..=max.saturating_sub(1))
                                             .prefix(*p),
-                                    );
+                                    ).named(["Crop left", "Crop top", "Crop right", "Crop bottom"][k]);
                                 }
                             });
                             ui.end_row();
@@ -1507,7 +1515,7 @@ impl ObsNextApp {
                                     for mode in crate::core::gpu::BlendMode::ALL {
                                         ui.selectable_value(&mut blend, mode, mode.label());
                                     }
-                                });
+                                }).named("Blend mode");
                             ui.end_row();
 
                             label(ui, "Scale filtering");
@@ -1517,7 +1525,7 @@ impl ObsNextApp {
                                     for f in crate::core::video::ScaleFilter::ALL {
                                         ui.selectable_value(&mut scale_filter, f, f.label());
                                     }
-                                })
+                                }).named("Scale filtering")
                                 .response
                                 .on_hover_text(
                                     "How it's resampled when scaled: Point keeps hard pixels \

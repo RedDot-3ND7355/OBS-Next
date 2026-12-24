@@ -14,7 +14,7 @@ use crate::ui::theme::*;
 use egui::{
     pos2, vec2, Align, Layout, Pos2, Rect, RichText, Sense, Vec2, ViewportBuilder, ViewportId,
 };
-use egui_dock::SurfaceIndex;
+use egui_dock::{Node, NodeIndex, Split, SurfaceIndex, TabIndex};
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct FloatingPanel {
@@ -257,6 +257,49 @@ mod desktop {
     }
 }
 
+/// Where a tab dropped on a window goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DropZone {
+    /// Into this tab group.
+    Tabs(NodeIndex),
+    /// Beside this tab group, on that side.
+    Split(NodeIndex, Split),
+}
+
+/// The drop zone under `p` (window coordinates) in `dock`'s main surface,
+/// and the area it would take (for the highlight): a group's middle adds
+/// the tab to it, its outer quarter on a side splits it there.
+fn drop_zone(dock: &DockState<Panel>, p: Pos2) -> Option<(DropZone, Rect)> {
+    for (i, node) in dock.main_surface().iter().enumerate() {
+        let Node::Leaf { rect, .. } = node else { continue };
+        if !rect.contains(p) || !rect.is_positive() {
+            continue;
+        }
+        let node = NodeIndex(i);
+        let rel = (p - rect.min) / rect.size();
+        let (dist, split) = [
+            (rel.x, Split::Left),
+            (1.0 - rel.x, Split::Right),
+            (rel.y, Split::Above),
+            (1.0 - rel.y, Split::Below),
+        ]
+        .into_iter()
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+        if dist >= 0.25 {
+            return Some((DropZone::Tabs(node), *rect));
+        }
+        let r = *rect;
+        let area = match split {
+            Split::Left => Rect::from_min_max(r.min, pos2(r.left() + r.width() * 0.4, r.bottom())),
+            Split::Right => Rect::from_min_max(pos2(r.right() - r.width() * 0.4, r.top()), r.max),
+            Split::Above => Rect::from_min_max(r.min, pos2(r.right(), r.top() + r.height() * 0.4)),
+            Split::Below => Rect::from_min_max(pos2(r.left(), r.bottom() - r.height() * 0.4), r.max),
+        };
+        return Some((DropZone::Split(node, split), area));
+    }
+    None
+}
+
 impl ObsNextApp {
     /// Desktop position of this viewport's content area.
     fn viewport_origin(ctx: &Context) -> Pos2 {
@@ -309,55 +352,43 @@ impl ObsNextApp {
         dock: &mut DockState<Panel>,
         me: WinId,
     ) -> Option<(Panel, Pos2)> {
-        let (pressed, released, origin) = ctx.input(|i| {
-            (
-                i.pointer.any_pressed(),
-                i.pointer.any_released(),
-                i.pointer.press_origin(),
-            )
-        });
-        // Was the press on a tab bar? Checked at the press and again when the
-        // drag starts (egui_dock focuses the grabbed tab's leaf by then).
-        let on_tab_bar = |dock: &mut DockState<Panel>| {
-            origin
-                .zip(dock.find_active_focused().map(|(r, _)| r))
-                .is_some_and(|(p, body)| {
-                    let band = Rect::from_min_max(
-                        pos2(
-                            body.left() - 12.0,
-                            body.top() - theme::DOCK_TAB_BAR_HEIGHT - theme::DOCK_BODY_MARGIN - 8.0,
-                        ),
-                        pos2(body.right() + 12.0, body.top() + 4.0),
-                    );
-                    band.contains(p)
-                })
-        };
+        let (pressed, released) =
+            ctx.input(|i| (i.pointer.any_pressed(), i.pointer.any_released()));
+        // The tab egui_dock reported under the press (any tab group, not
+        // just the focused one).
+        let grabbed = self
+            .tab_grab
+            .as_ref()
+            .filter(|(w, _)| *w == me)
+            .map(|(_, t)| t.clone());
         if pressed {
-            let hit = on_tab_bar(dock);
-            self.tab_press.insert(me, hit);
+            self.tab_press.insert(me, grabbed.is_some());
             self.tab_dragging.insert(me, false);
         }
-        if ctx.dragged_id().is_some() && self.tab_dragging.get(&me) != Some(&true) {
-            if self.tab_press.get(&me) != Some(&true) && on_tab_bar(dock) {
-                self.tab_press.insert(me, true);
-            }
-            if self.tab_press.get(&me) == Some(&true) {
-                self.tab_dragging.insert(me, true);
-            }
+        if ctx.dragged_id().is_some() && grabbed.is_some() {
+            self.tab_press.insert(me, true);
+            self.tab_dragging.insert(me, true);
         }
         if !released {
             return None;
+        }
+        if self.tab_grab.as_ref().is_some_and(|(w, _)| *w == me) {
+            self.tab_grab = None;
         }
         let was_tab_drag =
             self.tab_press.remove(&me) == Some(true) && self.tab_dragging.remove(&me) == Some(true);
         if !was_tab_drag {
             return None;
         }
-        let at = desktop::cursor(ctx.pixels_per_point())?;
+        // The OS cursor; egui's pointer if there's none (not Windows).
+        let at = desktop::cursor(ctx.pixels_per_point()).or_else(|| {
+            ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()))
+                .map(|p| Self::viewport_origin(ctx) + p.to_vec2())
+        })?;
         if self.drops_on_self(at, me) {
             return None; // dropped inside: egui_dock handled it
         }
-        let tab = dock.find_active_focused().map(|(_, t)| t.clone())?;
+        let tab = grabbed?;
         // Just this tab (its leaf and an emptied floating surface go too).
         // Not `retain_tabs`: it treats every split node as an empty leaf
         // and removes it, which emptied the whole main window.
@@ -368,7 +399,7 @@ impl ObsNextApp {
     /// Torn-off tabs: into the window they were dropped on, else a new window.
     fn place_torn(&mut self, torn: Torn, from: WinId) {
         match torn.drop.and_then(|p| self.window_at(p, from)) {
-            Some(target) => self.dock_into(target, torn.tabs),
+            Some(target) => self.dock_into(target, torn.tabs, torn.drop),
             None => self.pop_out(torn.tabs, torn.rect),
         }
     }
@@ -382,6 +413,18 @@ impl ObsNextApp {
     }
 
     /// Topmost OBS Next window under a desktop point (pop-outs over main).
+    /// The window under `p` other than `except`, including floating windows
+    /// that are being drawn right now (taken out of `self.floating`).
+    fn window_under(&self, p: Pos2, except: WinId) -> Option<WinId> {
+        self.window_at(p, except).filter(|t| *t != WinId::Main).or_else(|| {
+            self.window_rects
+                .iter()
+                .find(|(id, r)| matches!(id, WinId::Float(_)) && **id != except && r.contains(p))
+                .map(|(id, _)| *id)
+                .or_else(|| self.window_at(p, except))
+        })
+    }
+
     fn window_at(&self, p: Pos2, except: WinId) -> Option<WinId> {
         let hit =
             |id: WinId| id != except && self.window_rects.get(&id).is_some_and(|r| r.contains(p));
@@ -393,7 +436,11 @@ impl ObsNextApp {
             .or_else(|| hit(WinId::Main).then_some(WinId::Main))
     }
 
-    fn dock_into(&mut self, target: WinId, tabs: Vec<Panel>) {
+    /// Put `tabs` into window `target` where they were dropped (`at`,
+    /// desktop): into the tab group under it, or split beside it near its
+    /// edges. Without a point: the focused group.
+    fn dock_into(&mut self, target: WinId, tabs: Vec<Panel>, at: Option<Pos2>) {
+        let origin = self.window_origins.get(&target).copied();
         let dock = match target {
             WinId::Main => self.dock_state.as_mut(),
             WinId::Float(id) => self
@@ -402,18 +449,53 @@ impl ObsNextApp {
                 .find(|f| f.id == id)
                 .map(|f| &mut f.dock),
         };
-        match dock {
-            Some(dock) => {
-                for t in tabs {
-                    if dock.find_tab(&t).is_none() {
-                        dock.push_to_focused_leaf(t);
-                    }
-                }
-            }
-            None => self.pop_out(
+        let Some(dock) = dock else {
+            self.pop_out(
                 tabs,
                 Rect::from_min_size(pos2(120.0, 120.0), vec2(480.0, 360.0)),
-            ),
+            );
+            return;
+        };
+        let tabs: Vec<Panel> = tabs
+            .into_iter()
+            .filter(|t| dock.find_tab(t).is_none())
+            .collect();
+        if tabs.is_empty() {
+            return;
+        }
+        let zone = at
+            .zip(origin)
+            .and_then(|(p, o)| drop_zone(dock, p - o.to_vec2()));
+        match zone {
+            Some((DropZone::Tabs(node), _)) => {
+                let tree = dock.main_surface_mut();
+                for t in tabs {
+                    tree[node].append_tab(t);
+                }
+                let last = tree[node].tabs_count().saturating_sub(1);
+                tree.set_active_tab(node, TabIndex(last));
+                dock.set_focused_node_and_surface((SurfaceIndex::main(), node));
+            }
+            Some((DropZone::Split(node, split), _)) => {
+                // The new group takes 40% of the space.
+                let fraction = match split {
+                    Split::Left | Split::Above => 0.4,
+                    Split::Right | Split::Below => 0.6,
+                };
+                let [_, new] =
+                    dock.main_surface_mut()
+                        .split(node, split, fraction, Node::leaf_with(tabs));
+                dock.set_focused_node_and_surface((SurfaceIndex::main(), new));
+            }
+            None => {
+                if !has_tabs(dock) {
+                    *dock = DockState::new(tabs);
+                    return;
+                }
+                for t in tabs {
+                    dock.push_to_focused_leaf(t);
+                }
+            }
         }
     }
 
@@ -424,7 +506,10 @@ impl ObsNextApp {
         if !down || ctx.dragged_id().is_none() || self.tab_press.get(&me) != Some(&true) {
             return;
         }
-        let Some(at) = desktop::cursor(ctx.pixels_per_point()) else {
+        let Some(at) = desktop::cursor(ctx.pixels_per_point()).or_else(|| {
+            ctx.input(|i| i.pointer.latest_pos())
+                .map(|p| Self::viewport_origin(ctx) + p.to_vec2())
+        }) else {
             return;
         };
         if self.drops_on_self(at, me) {
@@ -432,6 +517,7 @@ impl ObsNextApp {
         }
         if let Some(target) = self.window_at(at, me) {
             self.next_drop_target = Some(target);
+            self.next_drop_point = Some(at);
         }
     }
 
@@ -440,7 +526,21 @@ impl ObsNextApp {
         if self.drop_target != Some(me) {
             return;
         }
-        let rect = ctx.screen_rect().shrink(6.0);
+        // Where it would land: a tab group, or one side of it.
+        let dock = match me {
+            WinId::Main => self.dock_state.as_ref(),
+            WinId::Float(id) => self.floating.iter().find(|f| f.id == id).map(|f| &f.dock),
+        };
+        let origin = Self::viewport_origin(ctx);
+        let zone = self
+            .drop_point
+            .zip(dock)
+            .and_then(|(p, dock)| drop_zone(dock, p - origin.to_vec2()));
+        let (rect, label) = match zone {
+            Some((DropZone::Tabs(_), r)) => (r, "Drop to add as a tab"),
+            Some((DropZone::Split(..), r)) => (r, "Drop to place here"),
+            None => (ctx.screen_rect().shrink(6.0), "Drop to add as a tab"),
+        };
         let p = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
             egui::Id::new("drop_target"),
@@ -455,8 +555,8 @@ impl ObsNextApp {
         p.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            "Drop to add as a tab",
-            font_sb(18.0),
+            label,
+            font_sb(16.0),
             TEXT,
         );
     }
@@ -545,6 +645,7 @@ impl ObsNextApp {
     pub(super) fn floating_windows(&mut self, ctx: &Context) {
         let mut floats = std::mem::take(&mut self.floating);
         let mut docked: Vec<u64> = Vec::new();
+        let mut merge: Vec<(u64, WinId, Pos2)> = Vec::new();
         let mut torn: Vec<(Torn, WinId)> = Vec::new();
 
         for f in floats.iter_mut() {
@@ -566,6 +667,8 @@ impl ObsNextApp {
                 .with_transparent(true);
             let vid = ViewportId::from_hash_of(("obsnext-floating", f.id));
             let mut dock_now = false;
+            // Header released over another window: dock there.
+            let mut drop_on: Option<(WinId, Pos2)> = None;
             // Other windows to snap to.
             let others: Vec<Rect> = self
                 .window_rects
@@ -599,9 +702,21 @@ impl ObsNextApp {
                                 let work = desktop::work_area(c, ppp);
                                 let at = snap_window(want, outer.size(), &others, work);
                                 vctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(at));
+                                // Over another window: show where it would dock.
+                                if let Some(t) = self.window_under(c, WinId::Float(f.id)) {
+                                    self.next_drop_target = Some(t);
+                                    self.next_drop_point = Some(c);
+                                }
                             }
                         }
                         if drag.drag_stopped() {
+                            if f.drag_from.is_some() {
+                                if let Some(c) = desktop::cursor(ppp) {
+                                    drop_on = self
+                                        .window_under(c, WinId::Float(f.id))
+                                        .map(|t| (t, c));
+                                }
+                            }
                             f.drag_from = None;
                         }
                         ui.allocate_ui_with_layout(
@@ -698,11 +813,16 @@ impl ObsNextApp {
                     f.rect = [r.min.x, r.min.y, r.width(), r.height()];
                     self.window_rects.insert(WinId::Float(f.id), r);
                 }
+                if let Some(r) = vctx.input(|i| i.viewport().inner_rect) {
+                    self.window_origins.insert(WinId::Float(f.id), r.min);
+                }
             });
 
             let empty = f.dock.iter_all_tabs().next().is_none();
             if dock_now || empty {
                 docked.push(f.id);
+            } else if let Some((target, at)) = drop_on {
+                merge.push((f.id, target, at));
             }
         }
 
@@ -717,9 +837,24 @@ impl ObsNextApp {
         for (t, from) in torn {
             self.place_torn(t, from);
         }
+        // Windows dropped onto another window by their header: their tabs
+        // go where they were dropped, and the window closes.
+        for (id, target, at) in merge {
+            let Some(i) = self.floating.iter().position(|f| f.id == id) else {
+                continue;
+            };
+            if target == WinId::Float(id) {
+                continue;
+            }
+            let f = self.floating.remove(i);
+            let tabs: Vec<Panel> = f.dock.iter_all_tabs().map(|(_, t)| t.clone()).collect();
+            self.dock_into(target, tabs, Some(at));
+        }
         // Forget windows that closed.
         let alive: Vec<WinId> = self.floating.iter().map(|f| WinId::Float(f.id)).collect();
         self.window_rects
+            .retain(|id, _| *id == WinId::Main || alive.contains(id));
+        self.window_origins
             .retain(|id, _| *id == WinId::Main || alive.contains(id));
         self.apply_tab_action();
     }
@@ -785,3 +920,4 @@ impl ObsNextApp {
         self.workspace_saved = text;
     }
 }
+

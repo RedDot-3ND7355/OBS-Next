@@ -269,6 +269,7 @@ impl ObsNextApp {
             p.rect_stroke(inner, 0.0, border, StrokeKind::Outside);
             label(p, inner, &format!("{}  {}", i + 1, scene.name));
             let resp = ui.interact(inner, ui.id().with(("mv_scene", i)), Sense::click());
+            widgets::accessible(ui, inner, &resp, &format!("Scene {}", scene.name));
             if resp.double_clicked() && self.studio_mode {
                 clicked = Some(MultiviewClick::Program(i));
             } else if resp.clicked() {

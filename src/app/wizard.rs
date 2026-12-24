@@ -2,6 +2,7 @@
 //! video size and frame rate, and where to stream; the encoder follows the
 //! graphics card (NVIDIA → NVENC, AMD → AMF, Intel → QSV, else x264).
 
+use crate::ui::widgets::Named;
 use super::*;
 use crate::ui::theme::*;
 use egui::{vec2, RichText};
@@ -152,14 +153,14 @@ impl ObsNextApp {
                             [440.0, 28.0],
                             egui::TextEdit::singleline(&mut w.server)
                                 .hint_text("rtmp://… (Kick: from your dashboard)"),
-                        );
+                        ).named("Server");
                         ui.label(RichText::new("Stream key").color(TEXT_DIM));
                         ui.add_sized(
                             [440.0, 28.0],
                             egui::TextEdit::singleline(&mut w.key)
                                 .password(true)
                                 .hint_text("Can be added later in Settings → Stream"),
-                        );
+                        ).named("Stream key");
                     }
                     _ => {
                         let bitrate = stream_bitrate(w.service, w.size, w.fps);

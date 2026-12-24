@@ -8,6 +8,7 @@
 //! Both can be created (empty or as a copy), switched, renamed and deleted.
 //! Importing from OBS Studio creates new ones instead of overwriting.
 
+use crate::ui::widgets::Named;
 use super::*;
 use crate::ui::theme::*;
 use egui::{RichText, Ui};
@@ -421,7 +422,7 @@ impl ObsNextApp {
                     egui::TextEdit::singleline(&mut self.lib_edit.name)
                         .hint_text(format!("{} name", kind.noun()))
                         .desired_width(widgets::MENU_WIDTH - 96.0),
-                );
+                ).named("Name");
                 edit.request_focus();
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let label = match op {

@@ -1,5 +1,6 @@
 //! Scenes panel: thumbnail cards, right-click actions and a pinned toolbar.
 
+use crate::ui::widgets::Named;
 use super::*;
 use crate::ui::icons::Icon;
 use crate::ui::theme::*;
@@ -124,6 +125,13 @@ impl ObsNextApp {
         let thumb_w = (w * 0.44).clamp(80.0, 150.0);
         let thumb_h = thumb_w * 9.0 / 16.0;
         let (rect, resp) = ui.allocate_exact_size(vec2(w, thumb_h + 16.0), Sense::click());
+        widgets::accessible_as(
+            ui,
+            &resp,
+            egui::WidgetType::SelectableLabel,
+            Some(selected),
+            &format!("Scene {name}, {n_src} source{}", if n_src == 1 { "" } else { "s" }),
+        );
 
         if ui.is_rect_visible(rect) {
             let hovered = resp.hovered();
@@ -292,7 +300,7 @@ impl ObsNextApp {
                     egui::TextEdit::singleline(rename_buf)
                         .hint_text(name.as_str())
                         .desired_width(200.0),
-                );
+                ).named("Rename scene");
                 let enter = edit.lost_focus() && ui.input(|inp| inp.key_pressed(egui::Key::Enter));
                 if (ui.button("Apply name").clicked() || enter) && !rename_buf.trim().is_empty() {
                     *action = Some(SceneAction::Rename(i, rename_buf.trim().to_string()));

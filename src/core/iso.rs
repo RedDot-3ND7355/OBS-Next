@@ -195,8 +195,6 @@ impl IsoRecorder {
                     "64",
                     "-use_wallclock_as_timestamps",
                     "1",
-                    "-fflags",
-                    "+nobuffer",
                     "-probesize",
                     "1000000",
                     "-analyzeduration",
@@ -219,15 +217,9 @@ impl IsoRecorder {
             args.push(format!("{w}x{h}"));
             args.push("-framerate".into());
             args.push(rate);
+            args.extend(super::video::ffmpeg_input_color_args());
             args.extend(
-                [
-                    "-color_range",
-                    super::video::color_range().ffmpeg(),
-                    "-colorspace",
-                    super::video::color_space().ffmpeg_tags().0,
-                    "-i",
-                    "-",
-                ]
+                ["-i", "-"]
                 .into_iter()
                 .map(String::from),
             );
@@ -266,6 +258,9 @@ impl IsoRecorder {
         }
         if hw.is_some() {
             args.extend(["-c:v".to_string(), "copy".into()]);
+            if let Some(bsf) = super::video::vui_bsf(hevc) {
+                args.extend(["-bsf:v".to_string(), bsf]);
+            }
         } else {
             args.extend(super::ffmpeg::video_args(codec, bitrate, keyint_sec));
         }

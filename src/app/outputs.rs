@@ -69,6 +69,7 @@ impl ObsNextApp {
                         pos2(rect.right() - 32.0, rect.center().y),
                         vec2(44.0, 24.0),
                     );
+                    let label = format!("Include {}", o.name);
                     let enabled = &mut o.enabled;
                     // Child UI: doesn't move the cursor, so rows keep their spacing.
                     let mut cell_ui = ui.new_child(
@@ -76,7 +77,7 @@ impl ObsNextApp {
                             .max_rect(switch_rect)
                             .layout(Layout::left_to_right(Align::Center)),
                     );
-                    widgets::toggle_switch(&mut cell_ui, enabled)
+                    widgets::toggle_switch(&mut cell_ui, enabled, &label)
                         .on_hover_text("Include when going live / recording");
                     ui.add_space(4.0);
                 }

@@ -4,6 +4,7 @@
 //! → run actions (the same ones hotkeys run), and optionally others when
 //! the condition ends.
 
+use crate::ui::widgets::Named;
 use super::hotkeys::HotkeyAction;
 use super::settings::settings_card;
 use super::*;
@@ -432,7 +433,7 @@ fn rule_editor(
         .show(ui, |ui| {
             ui.label(RichText::new("Name").color(TEXT_DIM));
             changed |= ui
-                .add(egui::TextEdit::singleline(&mut rule.name).desired_width(260.0))
+                .add(egui::TextEdit::singleline(&mut rule.name).desired_width(260.0)).named("Name")
                 .lost_focus();
             ui.end_row();
 
@@ -466,7 +467,7 @@ fn rule_editor(
                                 changed = true;
                             }
                         }
-                    });
+                    }).named("When");
                 match &mut rule.when {
                     Trigger::WindowFocused { matches } => {
                         changed |= ui
@@ -474,25 +475,25 @@ fn rule_editor(
                                 egui::TextEdit::singleline(matches)
                                     .hint_text("Part of the title or program, e.g. cod.exe")
                                     .desired_width(260.0),
-                            )
+                            ).named("Window title or program")
                             .changed();
                     }
                     Trigger::SceneActive { scene } => {
-                        changed |= pick(ui, ("rule_scene", i), scene, scenes);
+                        changed |= pick(ui, "Scene", ("rule_scene", i), scene, scenes);
                     }
                     Trigger::TimeOfDay { hour, minute } => {
                         ui.horizontal(|ui| {
                             changed |= ui
-                                .add(egui::DragValue::new(hour).range(0..=23).prefix("hour "))
+                                .add(egui::DragValue::new(hour).range(0..=23).prefix("hour ")).named("Hour")
                                 .changed();
                             changed |= ui
-                                .add(egui::DragValue::new(minute).range(0..=59).prefix("min "))
+                                .add(egui::DragValue::new(minute).range(0..=59).prefix("min ")).named("Minute")
                                 .changed();
                         });
                     }
                     Trigger::Every { minutes } => {
                         changed |= ui
-                            .add(egui::DragValue::new(minutes).range(1..=1440).suffix(" min"))
+                            .add(egui::DragValue::new(minutes).range(1..=1440).suffix(" min")).named("Every (minutes)")
                             .changed();
                     }
                     Trigger::ChatMessage { contains } => {
@@ -501,7 +502,7 @@ fn rule_editor(
                                 egui::TextEdit::singleline(contains)
                                     .hint_text("e.g. !brb (Twitch / Kick chat, Settings → Chat)")
                                     .desired_width(260.0),
-                            )
+                            ).named("Message contains")
                             .changed();
                     }
                     Trigger::Streaming | Trigger::Recording => {}
@@ -525,7 +526,13 @@ fn rule_editor(
 
 /// A combo box over `options` (keeps a value that's gone, e.g. a renamed
 /// scene, shown as it is).
-fn pick(ui: &mut Ui, id: impl std::hash::Hash, value: &mut String, options: &[String]) -> bool {
+fn pick(
+    ui: &mut Ui,
+    label: &str,
+    id: impl std::hash::Hash,
+    value: &mut String,
+    options: &[String],
+) -> bool {
     let mut changed = false;
     egui::ComboBox::from_id_salt(id)
         .width(220.0)
@@ -537,7 +544,7 @@ fn pick(ui: &mut Ui, id: impl std::hash::Hash, value: &mut String, options: &[St
                     changed = true;
                 }
             }
-        });
+        }).named(label);
     changed
 }
 
@@ -617,24 +624,24 @@ fn action_list(
                                 changed = true;
                             }
                         }
-                    });
+                    }).named("Action");
                 match a {
                     HotkeyAction::SwitchScene(scene) => {
-                        changed |= pick(ui, (id, k, "scene"), scene, scenes);
+                        changed |= pick(ui, "Scene", (id, k, "scene"), scene, scenes);
                     }
                     HotkeyAction::ShowSource { scene, source }
                     | HotkeyAction::HideSource { scene, source } => {
-                        changed |= pick(ui, (id, k, "scene"), scene, scenes);
+                        changed |= pick(ui, "Scene", (id, k, "scene"), scene, scenes);
                         changed |= ui
                             .add(
                                 egui::TextEdit::singleline(source)
                                     .hint_text("Source name")
                                     .desired_width(150.0),
-                            )
+                            ).named("Source")
                             .changed();
                     }
                     HotkeyAction::Mute(c) | HotkeyAction::Unmute(c) => {
-                        changed |= pick(ui, (id, k, "channel"), c, channels);
+                        changed |= pick(ui, "Chat channel", (id, k, "channel"), c, channels);
                     }
                     _ => {}
                 }

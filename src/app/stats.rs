@@ -15,7 +15,7 @@ pub(crate) struct CpuSample {
 
 impl CpuSample {
     /// Refresh about once a second.
-    fn update(&mut self) {
+    pub(super) fn update(&mut self) {
         let Some(cpu) = process_cpu_seconds() else {
             return;
         };
@@ -79,6 +79,12 @@ mod sys {
             counters: *mut MemoryCounters,
             cb: u32,
         ) -> i32;
+        pub fn GetDiskFreeSpaceExW(
+            dir: *const u16,
+            free_to_caller: *mut u64,
+            total: *mut u64,
+            total_free: *mut u64,
+        ) -> i32;
     }
 }
 
@@ -106,9 +112,34 @@ fn process_cpu_seconds() -> Option<f64> {
     Some(ticks / 100.0)
 }
 
+/// Free space for this user on the drive of `dir` (MB).
+#[cfg(windows)]
+pub(super) fn disk_free_mb(dir: &str) -> Option<f64> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = std::ffi::OsStr::new(dir)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free = 0u64;
+    let ok = unsafe {
+        sys::GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then(|| free as f64 / (1024.0 * 1024.0))
+}
+
+#[cfg(not(windows))]
+pub(super) fn disk_free_mb(_dir: &str) -> Option<f64> {
+    None
+}
+
 /// Memory in use by this process (MB).
 #[cfg(windows)]
-fn process_memory_mb() -> Option<f64> {
+pub(super) fn process_memory_mb() -> Option<f64> {
     use sys::*;
     let mut m = MemoryCounters {
         cb: std::mem::size_of::<MemoryCounters>() as u32,
@@ -120,7 +151,7 @@ fn process_memory_mb() -> Option<f64> {
 }
 
 #[cfg(not(windows))]
-fn process_memory_mb() -> Option<f64> {
+pub(super) fn process_memory_mb() -> Option<f64> {
     let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
     let pages: f64 = statm.split_whitespace().nth(1)?.parse().ok()?;
     Some(pages * 4096.0 / (1024.0 * 1024.0))

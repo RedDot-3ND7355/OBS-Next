@@ -2,6 +2,7 @@
 //! (fed by `core::audio` from WASAPI input / loopback devices), a draggable
 //! fader, peak hold, dB readout, device picker and mute.
 
+use crate::ui::widgets::Named;
 use super::*;
 use crate::core::audio::{db_to_lin, list_devices, AudioDevice, MeterStatus};
 use crate::ui::icons::{self, Icon};
@@ -211,7 +212,7 @@ impl ObsNextApp {
                             for name in &outputs {
                                 ui.selectable_value(&mut device, Some(name.clone()), name);
                             }
-                        });
+                        }).named("Monitoring device");
                 });
                 ui.add_space(8.0);
                 egui::ScrollArea::both()
@@ -256,7 +257,7 @@ impl ObsNextApp {
                                                 .speed(0.1)
                                                 .fixed_decimals(1)
                                                 .suffix(" dB"),
-                                        )
+                                        ).named(format!("{} volume (dB)", src.name))
                                         .changed()
                                     {
                                         src.volume = if db <= MIN_DB { 0.0 } else { db_to_lin(db) };
@@ -285,7 +286,7 @@ impl ObsNextApp {
                                                 .range(0..=crate::core::audio::MAX_SYNC_MS)
                                                 .speed(1.0)
                                                 .suffix(" ms"),
-                                        )
+                                        ).named(format!("{} sync offset", src.name))
                                         .changed();
                                     // Off / Monitor only / Monitor and output.
                                     let mode = match (src.monitor, src.monitor_only) {
@@ -301,7 +302,7 @@ impl ObsNextApp {
                                             for (k, label) in MONITOR_MODES.iter().enumerate() {
                                                 ui.selectable_value(&mut pick, k, *label);
                                             }
-                                        });
+                                        }).named("Monitoring mode");
                                     if pick != mode {
                                         src.monitor = pick != 0;
                                         src.monitor_only = pick == 1;
@@ -576,6 +577,16 @@ fn channel_strip(
                 Sense::click_and_drag(),
             )
             .on_hover_cursor(CursorIcon::ResizeVertical);
+        {
+            let label = format!("{} volume", src.name);
+            let db = 20.0 * src.volume.max(1e-6).log10();
+            let enabled = ui.is_enabled();
+            resp.widget_info(|| {
+                let mut w = egui::WidgetInfo::labeled(egui::WidgetType::Slider, enabled, &label);
+                w.value = Some(db as f64);
+                w
+            });
+        }
         if resp.double_clicked() {
             src.volume = 1.0;
             *changed = true;
@@ -592,6 +603,35 @@ fn channel_strip(
         }
         if resp.drag_stopped() {
             *changed = true;
+        }
+        // Keyboard: Up/Right +1 dB, Down/Left -1 dB, PageUp/PageDown ±6 dB,
+        // Home 0 dB. The arrows stay with the fader while it has focus.
+        if resp.has_focus() {
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    resp.id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                )
+            });
+            let step = ui.input(|i| {
+                use egui::Key;
+                let k = |key| i.key_pressed(key) as i32;
+                (k(Key::ArrowUp) + k(Key::ArrowRight) - k(Key::ArrowDown) - k(Key::ArrowLeft)) as f32
+                    + 6.0 * (k(Key::PageUp) - k(Key::PageDown)) as f32
+            });
+            if ui.input(|i| i.key_pressed(egui::Key::Home)) {
+                src.volume = 1.0;
+                *changed = true;
+            } else if step != 0.0 {
+                let db = if src.volume <= 0.0 { MIN_DB } else { src.volume_db() };
+                let db = (db.round() + step).clamp(MIN_DB, 0.0);
+                src.volume = if db <= MIN_DB { 0.0 } else { db_to_lin(db) };
+                *changed = true;
+            }
         }
         let knob_y = y_for(src.volume_db());
         let knob =
@@ -657,6 +697,13 @@ fn channel_strip(
     };
     if let Some(mb) = mon_btn {
         let mresp = ui.interact(mb, ui.id().with(("monitor", i)), Sense::click());
+        widgets::accessible_as(
+            ui,
+            &mresp,
+            egui::WidgetType::Checkbox,
+            Some(src.monitor),
+            &format!("Monitor {}", src.name),
+        );
         // Monitor and output: accent; monitor only: amber (not in the mix).
         let on_color = if src.monitor_only { WARN } else { ACCENT };
         let (bg, stroke, fg) = if src.monitor {
@@ -688,6 +735,13 @@ fn channel_strip(
         }
     }
     let resp = ui.interact(btn, ui.id().with(("mute", i)), Sense::click());
+    widgets::accessible_as(
+        ui,
+        &resp,
+        egui::WidgetType::Checkbox,
+        Some(src.muted),
+        &format!("Mute {}", src.name),
+    );
     let (bg, stroke, fg) = if src.muted {
         (REC.linear_multiply(0.18), REC.linear_multiply(0.7), REC)
     } else if resp.hovered() {

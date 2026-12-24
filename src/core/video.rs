@@ -139,6 +139,16 @@ impl ColorSpace {
         }
     }
 
+    /// H.264 / HEVC VUI codes: (matrix, primaries, transfer).
+    pub fn vui_codes(self) -> (u8, u8, u8) {
+        match self {
+            ColorSpace::Rec709 => (1, 1, 1),
+            ColorSpace::Rec601 => (6, 6, 6),
+            // sRGB: BT.709 primaries and matrix, IEC 61966-2-1 transfer.
+            ColorSpace::Srgb => (1, 1, 13),
+        }
+    }
+
     /// libobs's `enum video_colorspace`.
     pub fn obs_value(self) -> i32 {
         match self {
@@ -462,4 +472,42 @@ mod tests {
         assert_eq!(bad.fps_num, 30);
         assert_eq!(fps_label(30000, 1001), "29.97");
     }
+}
+
+/// What raw NV12 frames are, as FFmpeg input options (before `-i`). Newer
+/// FFmpeg takes the colour description from the frames, so primaries and
+/// transfer have to be given here too: output-side `-color_primaries` /
+/// `-color_trc` alone left them "unknown" in x264 files.
+pub fn ffmpeg_input_color_args() -> Vec<String> {
+    let (matrix, primaries, trc) = color_space().ffmpeg_tags();
+    [
+        "-color_range",
+        color_range().ffmpeg(),
+        "-colorspace",
+        matrix,
+        "-color_primaries",
+        primaries,
+        "-color_trc",
+        trc,
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+/// Bitstream filter that writes Settings → Video's colour description into
+/// a hardware encoder's H.264 stream (FFmpeg only copies it, and the Media
+/// Foundation encoder tags BT.709 whatever it's told). Filler units (its CBR
+/// padding) go first: `h264_metadata` can't parse them and would reject
+/// every packet. None for HEVC: `hevc_metadata` can't read AMD's SPS and
+/// fails the whole recording, so HEVC keeps the encoder's own tags.
+pub fn vui_bsf(hevc: bool) -> Option<String> {
+    if hevc {
+        return None;
+    }
+    let (m, p, t) = color_space().vui_codes();
+    let full = u8::from(color_range() == ColorRange::Full);
+    Some(format!(
+        "filter_units=remove_types=12,h264_metadata=video_full_range_flag={full}:colour_primaries={p}:transfer_characteristics={t}:matrix_coefficients={m}"
+    ))
 }

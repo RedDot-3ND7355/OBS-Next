@@ -2,6 +2,7 @@
 //! and the look (font size, colours, names, badges, time, bubbles…), with
 //! a preview. The default is clean, dark and simple.
 
+use crate::ui::widgets::Named;
 use super::settings::settings_card;
 use super::*;
 use crate::core::chat::{self, ChatClient, ChatEvent, ChatMessage, Platform};
@@ -728,7 +729,7 @@ impl ObsNextApp {
                     egui::TextEdit::singleline(&mut self.chat.input)
                         .hint_text(format!("Send a message to {} chat", target.label()))
                         .desired_width(w),
-                );
+                ).named("Chat message");
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let text = self.chat.input.trim().to_string();
                 if (ui.button("Send").clicked() || enter) && !text.is_empty() {
@@ -782,24 +783,24 @@ impl ObsNextApp {
                 .show(ui, |ui| {
                     ui.label(RichText::new("Twitch channel").color(TEXT_DIM));
                     changed |= ui
-                        .add_sized([260.0, 26.0], egui::TextEdit::singleline(&mut s.twitch).hint_text("e.g. yourname"))
+                        .add_sized([260.0, 26.0], egui::TextEdit::singleline(&mut s.twitch).hint_text("e.g. yourname")).named("Twitch channel")
                         .lost_focus();
                     ui.end_row();
                     ui.label(RichText::new("Kick channel").color(TEXT_DIM));
                     changed |= ui
-                        .add_sized([260.0, 26.0], egui::TextEdit::singleline(&mut s.kick).hint_text("e.g. yourname"))
+                        .add_sized([260.0, 26.0], egui::TextEdit::singleline(&mut s.kick).hint_text("e.g. yourname")).named("Kick channel")
                         .lost_focus();
                     ui.end_row();
                     ui.label(RichText::new("Kick chatroom id").color(TEXT_DIM))
                         .on_hover_text("Only if Kick chat says it can't find it: open kick.com/api/v2/channels/<name> in a browser and copy chatroom → id");
                     changed |= ui
-                        .add_sized([260.0, 26.0], egui::TextEdit::singleline(&mut s.kick_chatroom).hint_text("Found automatically"))
+                        .add_sized([260.0, 26.0], egui::TextEdit::singleline(&mut s.kick_chatroom).hint_text("Found automatically")).named("Kick chatroom id")
                         .lost_focus();
                     ui.end_row();
                     ui.label(RichText::new("YouTube").color(TEXT_DIM))
                         .on_hover_text("Your @handle or channel link (chat of whatever you're live with), or a video link");
                     changed |= ui
-                        .add_sized([260.0, 26.0], egui::TextEdit::singleline(&mut s.youtube).hint_text("e.g. @yourname"))
+                        .add_sized([260.0, 26.0], egui::TextEdit::singleline(&mut s.youtube).hint_text("e.g. @yourname")).named("YouTube channel")
                         .lost_focus();
                     ui.end_row();
                 });
@@ -878,7 +879,7 @@ impl ObsNextApp {
                                 [300.0, 26.0],
                                 egui::TextEdit::singleline(&mut s.twitch_client_id)
                                     .hint_text("From dev.twitch.tv/console (hover the label)"),
-                            )
+                            ).named("Twitch client ID")
                             .lost_focus();
                         ui.end_row();
                         ui.label(RichText::new("Account").color(TEXT_DIM));
@@ -971,7 +972,7 @@ impl ObsNextApp {
                                 egui::DragValue::new(&mut st.size)
                                     .range(8.0..=48.0)
                                     .suffix(" px"),
-                            )
+                            ).named("Text size")
                             .changed();
                     });
                     ui.end_row();
@@ -1030,7 +1031,7 @@ impl ObsNextApp {
                             egui::DragValue::new(&mut st.max_messages)
                                 .range(20..=5000)
                                 .suffix(" messages"),
-                        )
+                        ).named("Keep messages")
                         .changed();
                     ui.end_row();
                 });

@@ -341,6 +341,30 @@ impl Engine {
         *lock(&self.shared.shot_request) = Some((canvas, path));
     }
 
+    /// Save a PNG of a canvas and wait until it's written (remote control:
+    /// obs-websocket clients read the file as soon as the reply comes). The
+    /// result stays queued for `take_screenshots` too. Call it from the
+    /// thread that takes the screenshots (the UI), or results can be missed.
+    pub fn screenshot_wait(
+        &self,
+        canvas: Canvas,
+        path: std::path::PathBuf,
+        timeout: Duration,
+    ) -> Result<std::path::PathBuf, String> {
+        let before = lock(&self.shared.shots).len();
+        self.screenshot(canvas, path);
+        let until = Instant::now() + timeout;
+        loop {
+            if let Some(r) = lock(&self.shared.shots).get(before) {
+                return r.clone();
+            }
+            if Instant::now() >= until {
+                return Err("the screenshot took too long".into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     /// Finished screenshots (saved file, or why not).
     pub fn take_screenshots(&self) -> Vec<Result<std::path::PathBuf, String>> {
         std::mem::take(&mut *lock(&self.shared.shots))
@@ -359,6 +383,33 @@ impl Engine {
 
     pub fn encoders(&self) -> MutexGuard<'_, EncodeManager> {
         lock(&self.shared.encoders)
+    }
+
+    /// Start built-in encoding for `outputs`. FFmpeg and the GPU encoder
+    /// start without holding the encoders' lock: the render thread takes it
+    /// every frame, so holding it would hitch the preview and stall the
+    /// outputs already running.
+    pub fn start_encoding(
+        &self,
+        kind: crate::core::ffmpeg::SessionKind,
+        outputs: &[&crate::core::output::Output],
+    ) -> Vec<(String, Result<(), String>)> {
+        let plan = self.encoders().plan_start(kind, outputs);
+        let spawned = plan.spawn();
+        self.encoders().finish_start(spawned)
+    }
+
+    /// Split the built-in recordings (see `EncodeManager::split_recording`);
+    /// the old files keep recording while the new ones start.
+    pub fn split_recording(
+        &self,
+        outputs: &[&crate::core::output::Output],
+    ) -> Result<usize, String> {
+        let Some(plan) = self.encoders().plan_split(outputs)? else {
+            return Ok(0);
+        };
+        let spawned = plan.spawn();
+        self.encoders().finish_split(spawned)
     }
 
     /// Start/stop the virtual camera (Program at the output size and rate).

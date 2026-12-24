@@ -442,6 +442,13 @@ impl ObsNextApp {
 
         let w = ui.available_width();
         let (rect, resp) = ui.allocate_exact_size(vec2(w, 52.0), Sense::click());
+        widgets::accessible_as(
+            ui,
+            &resp,
+            egui::WidgetType::SelectableLabel,
+            Some(selected),
+            &format!("Source {}", self.compositor.scenes[scene_idx].items[j].source.name),
+        );
         let row_hovered = ui.rect_contains_pointer(rect);
         let resp = match self.compositor.scenes[scene_idx].items[j].source.error() {
             Some(e) => resp.on_hover_text(e),
@@ -534,7 +541,7 @@ impl ObsNextApp {
             ui.id().with(("src_more", scene_idx, j)),
             Icon::More,
             TEXT_DIM,
-            "",
+            "Source options",
         );
 
         if locked || row_hovered {
@@ -664,6 +671,7 @@ impl ObsNextApp {
             ui.add_space(3.0);
             let w = ui.available_width();
             let (outer, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
+            widgets::accessible(ui, outer, &resp, &format!("Source {name}"));
             let rect = Rect::from_min_max(pos2(outer.left() + indent, outer.top()), outer.max);
             let resp = match &error {
                 Some(e) => resp.on_hover_text(e),
@@ -766,7 +774,7 @@ impl ObsNextApp {
                 ui.id().with(("grp_more", group, k)),
                 Icon::More,
                 TEXT_DIM,
-                "",
+                "Source options",
             );
             let mut picked = None;
             let menu = |ui: &mut Ui, picked: &mut Option<GroupAction>| {

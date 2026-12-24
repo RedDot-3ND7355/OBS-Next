@@ -133,6 +133,13 @@ fn cancel(s: &Shared) {
 
 /// Delayed streams still sending what they buffered after being stopped:
 /// how many, and the longest wait left.
+/// Any delayed stream still running (streaming, or playing out after Stop).
+pub fn any_running() -> bool {
+    relays()
+        .lock()
+        .is_ok_and(|r| r.iter().any(|s| s.running.load(Ordering::SeqCst)))
+}
+
 pub fn draining() -> Option<(usize, Duration)> {
     let r = relays().lock().ok()?;
     let mut n = 0;

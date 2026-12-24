@@ -17,7 +17,11 @@ on real hardware · `[ ]` planned
 - [x] Dockable panels (Scenes, Sources, Audio Mixer, Controls, Multi-Output)
 - [x] Pop-out panels: each in its own OS window, with tabs, snapping to
       screen edges and other windows, tab right-click "Pop out" / "Dock to main"
-- [~] Dragging tabs between windows (works most of the time; see Known issues)
+- [x] Dragging tabs between windows: drag a tab out of any window to open
+      it in its own window at the drop point; drag a tab, or a floating
+      window by its header, over a window to dock it: the middle of a panel
+      adds it as a tab, near a panel's edge splits it there (highlighted
+      before you let go). Tested by hand
 - [x] Workspace saved and restored (main dock and floating windows)
 - [x] Settings: General, Stream, Output, Audio, Video, Hotkeys, Advanced, Plugins
 - [x] Settings sidebar fits short windows (status card hides, menu scrolls)
@@ -44,7 +48,7 @@ on real hardware · `[ ]` planned
 - [x] Nested scenes, groups, filters and per-item transforms, rescaled from the
       OBS canvas
 - [x] Mixer channels (volume, mute)
-- [~] Profile → outputs (service, server, key, bitrate, encoder)
+- [x] Profile → outputs (service, server, key, bitrate, encoder)
 
 ### 5. Plugin host (OBS plugin compatibility)
 - [x] Helper process loads `obs.dll` and the plugins, lists them
@@ -92,7 +96,13 @@ on real hardware · `[ ]` planned
 - [x] obs-websocket v5 compatible server (Stream Deck, Touch Portal, …),
       with authentication
 - [~] Remote extras: item transforms, filter list/toggle, input settings,
-      media actions, virtual camera
+      media actions, blend modes, media status / seek, virtual camera.
+      Tested: transforms, filter list, input settings, media actions, item
+      visibility, GetStats (real numbers), SaveSourceScreenshot (replies
+      once the file is written), Get/SetSceneItemBlendMode,
+      GetMediaInputStatus, Set/OffsetMediaInputCursor, real `outputBytes`,
+      delayed streams report STOPPING then STOPPED once the delay has
+      played out. Virtual camera start / stop still to test
 
 ---
 
@@ -311,48 +321,54 @@ on real hardware · `[ ]` planned
       browser source pointing at one of these pages
 
 ### B. Complete the OBS importer
-- [~] Profile import: video settings (base/output resolution, frame rate)
-- [~] Audio devices by device (OBS's Windows endpoint ids → device names),
+- [x] Profile import: video settings (base/output resolution, frame rate)
+- [x] Audio devices by device (OBS's Windows endpoint ids → device names),
       not just the defaults; application audio capture kept as an OBS source
-- [~] Audio monitoring; volume/mute/monitoring of media & browser sources
-- [~] Transition (Fade/Cut + duration), Program/Preview scenes, Studio Mode
-- [~] Hotkeys: switch scene, show/hide item, mute/unmute, push-to-talk/-mute,
+- [x] Audio monitoring; volume/mute/monitoring of media & browser sources
+- [x] Transition (Fade/Cut + duration), Program/Preview scenes, Studio Mode
+- [x] Hotkeys: switch scene, show/hide item, mute/unmute, push-to-talk/-mute,
       start/stop streaming & recording, Studio Mode, transition
-- [~] Import report: what came over and what didn't (and why)
-- [~] Profile import: recording format (MKV/MP4/MOV; OBS's hybrid and
+- [x] Import report: what came over and what didn't (and why)
+- [x] Profile import: recording format (MKV/MP4/MOV; OBS's hybrid and
       fragmented MP4 → fragmented MP4; FLV/TS/HLS → MKV, noted), file
       splitting by time or size, "Automatically remux to MP4", replay buffer
       (on + length, saving next to the recordings) and reconnect settings
       (on/off, retry delay, max tries; only keys the profile has). Shown in
       the import preview and the report
-- [~] Profile import: audio sample rate (44.1 / 48 kHz), stream delay
+- [x] Profile import: audio sample rate (44.1 / 48 kHz), stream delay
       (on with its seconds, or off), manual file splitting and its
       "Split Recording" hotkey
-- [~] Audio sync offsets come over with the mixer channels (delays only)
-- [~] Tracks per source (OBS `mixers` bit mask → the channel's tracks)
+- [x] Audio sync offsets come over with the mixer channels (delays only)
+- [x] Tracks per source (OBS `mixers` bit mask → the channel's tracks)
 - [x] Balance (`balance`, see E)
-- [~] Filters on scenes and groups come over with them
+- [x] Filters on scenes and groups come over with them
 
 ### C. Video and canvas
-- [~] Choosable base (canvas) and output (scaled) resolution and frame rate,
+- [x] Choosable base (canvas) and output (scaled) resolution and frame rate,
       including 29.97/59.94; saved per profile; imported from OBS profiles;
-      scenes rescale with the canvas; locked while live
+      scenes rescale with the canvas; locked while live. Tested: 1920×1080
+      canvas → 1280×720 at 60000/1001 on x264 and AMF recordings
 - [~] Downscale filter choice (Settings → Video → Downscale filter:
       Bilinear, Area, Bicubic (default, like OBS), Lanczos), imported from
       OBS profiles (`ScaleType`). Used where the canvas is scaled to the
       output in the NV12 converter (built-in FFmpeg encoding, virtual
       camera, ISO / vertical outputs) and by libobs for OBS encoders. The
       Media Foundation GPU encoders keep scaling on the video engine
-- [~] Color format, color space and range: Settings → Video picks Rec. 709
+- [x] Color format, color space and range: Settings → Video picks Rec. 709
       / Rec. 601 / sRGB and Limited / Full range, used by the GPU NV12
       conversion, the hardware encoder, FFmpeg's colour tags, ISO recordings
       and OBS encoders; imported from an OBS profile. Format stays NV12 (HDR
-      and 10-bit formats are reported on import, not converted)
-- [~] Blend modes per item (Normal, Additive, Subtract, Screen, Multiply,
-      Lighten, Darken), imported from OBS, set in Edit Transform
-- [~] Scale filtering per item (Edit Transform → Scale filtering: Bilinear,
+      and 10-bit formats are reported on import, not converted). Tested:
+      Rec. 601 / 709 / sRGB × Limited / Full tags in x264 and AMF H.264
+      files (fixed: x264 files had "unknown" primaries / transfer, GPU
+      H.264 files always said BT.709). GPU HEVC keeps the encoder's tags
+- [x] Blend modes per item (Normal, Additive, Subtract, Screen, Multiply,
+      Lighten, Darken), imported from OBS, set in Edit Transform. Tested:
+      each mode's pixels match linear-light blending (like OBS) within ±2
+- [x] Scale filtering per item (Edit Transform → Scale filtering: Bilinear,
       Point, Bicubic, Lanczos, Area), saved with the scene and imported from
-      OBS (`scale_filter`). Shaders checked in WebGPU on a test image
+      OBS (`scale_filter`). Shaders checked in WebGPU on a test image, and
+      in the app: Point keeps hard edges, the others ramp differently
 - [x] Vertical canvas (9:16), native: Settings → Video → "Vertical canvas"
       (on, 1080×1920 / 720×1280 / 1440×2560). Vertical scenes (Scenes panel
       "Add vertical scene" button, or a scene's menu → "Vertical canvas
@@ -402,7 +418,8 @@ on real hardware · `[ ]` planned
       had on Program/Preview (384 px wide; every 3 s while on screen, see
       D); scenes not shown yet say so instead of placeholder art
 - [~] Keep thumbnails between runs: saved as small PNGs per collection on
-      exit, shown until each scene draws a fresh one
+      exit, shown until each scene draws a fresh one. Saving checked; showing
+      them on the next start still to be looked at
 
 ### D. Recording and streaming
 - [x] Replay buffer: a "Replay Buffer" output (Settings → Output → Add;
@@ -500,15 +517,21 @@ on real hardware · `[ ]` planned
       stream (reconnect takes over). OBS encoders: libobs's own delay
       (keeps the cutoff point across reconnects). Stop: the stream goes on
       until the delay has played out; pressing the button again ends it
-      at once. Vertical streams delayed too
-- [~] Manual file splitting: Split next to Pause, "Split recording file"
-      hotkey, obs-websocket SplitRecordFile. Built-in encoders start the
-      new file before closing the old one (no gap); OBS encoders use
-      libobs's split (recordings are always started ready for it)
-- [~] Audio sample rate for streams and recordings (Settings → Audio →
+      at once. Vertical streams delayed too. Tested (built-in x264, 5 s, to
+      a local RTMP server): every frame arrived, the stream ran on 5.2 s
+      after Stop. OBS-encoder delay still to test
+- [x] Manual file splitting: Split next to Pause, "Split recording file"
+      hotkey, obs-websocket SplitRecordFile (now with the RecordFileChanged
+      event). Built-in encoders start the new file before closing the old
+      one; OBS encoders use libobs's split (recordings are always started
+      ready for it). Tested: x264, AMF and OBS x264, no frame lost at the
+      split and no preview hitch (the encoders' lock is no longer held
+      while FFmpeg and the GPU encoder start)
+- [x] Audio sample rate for streams and recordings (Settings → Audio →
       Format: 48 or 44.1 kHz). The mixer stays at 48 kHz; built-in
       encoders convert when encoding, the plugin host runs libobs at the
-      chosen rate and converts what it sends back to 48 kHz
+      chosen rate and converts what it sends back to 48 kHz. Tested: 44.1 kHz
+      in x264, AMF and OBS x264 recordings
 
 ### E. Audio
 - [x] Mixer with many channels: strips keep a minimum width (96 px) and
@@ -586,7 +609,9 @@ on real hardware · `[ ]` planned
       Next's CPU and memory, and per output (stream, recording, replay)
       time and dropped frames (built-in encoders; OBS encoders count in
       libobs). Shown as tiles that flow into as many columns as fit and
-      wrap their text (a narrow panel squeezed the grid and hid values)
+      wrap their text (a narrow panel squeezed the grid and hid values).
+      Its numbers checked through obs-websocket GetStats; the panel itself
+      still to be looked at
 - [x] Quick transitions and a T-bar in Studio Mode: "Cut" and "Fade"
       (300 ms) buttons above the transition button (which now shows the
       chosen transition's name), and a T-bar below it: pull down to blend
@@ -601,10 +626,16 @@ on real hardware · `[ ]` planned
       video size and fps, service, server and key; the encoder follows the
       GPU (NVENC / AMF / QSV, else x264) and the stream bitrate the size,
       fps and service. [ ] Bandwidth test
-- [~] Keyboard navigation and screen reader labels: icon buttons and menu
-      items carry their labels for screen readers; while moving with Tab a
-      ring follows whatever has focus (every widget, built-in or custom;
-      some had none), a mouse press hides it; Help lists the shortcuts. [ ] Translations
+- [x] Keyboard navigation and screen reader labels: every button, tab,
+      scene / source row, mixer fader, mute / monitor toggle, switch, menu,
+      combo box, text box and number field has a name for screen readers
+      (with its on/off or selected state); Tab visits them in reading
+      order with a ring on whatever has focus, Enter / Space press, arrows
+      / PageUp / PageDown / Home set a fader's volume; Help lists the
+      shortcuts. Tested through UI Automation (what Narrator / NVDA read)
+      and with the keyboard on the Studio and Settings pages. Left: egui_dock's
+      panel splitters have no name, and the toolbar's right-hand buttons
+      are visited right to left. [ ] Translations
 
 - [~] Export / back up settings, profiles and collections in one file:
       Settings → General → Backup exports settings, every profile and
@@ -702,12 +733,12 @@ on real hardware · `[ ]` planned
       refresh per frame), the OBS install lookup is cached instead of
       checking folders on disk several times per frame, and the plugin
       list is shared instead of copied every frame
-- [x] UI frames paced by the compositor: each UI frame waits for the next
-      rendered canvas frame (up to one frame), so fast mouse moves and window
-      drags no longer redraw every window hundreds of times a second (they
-      did without vsync: stutter, GPU time taken from the compositor) and
-      the preview keeps an even pace (fast mouse moves can still make the
-      preview judder a little: no vsync)
+- [x] UI frames paced to the monitor: the UI draws at most once per
+      refresh of the monitor it's on (no vsync wait, so floating panels
+      don't add a refresh each), and the render thread asks for a repaint
+      per canvas frame only while a live canvas is shown. It used to wait
+      for each rendered canvas frame, which made the UI feel sluggish
+      (input waited on the canvas, and egui's repaints doubled up)
 - [x] Keep in memory: a scene's menu → "Keep in memory", a plugin
       source's menu → "Keep loaded off screen", or Settings → Advanced →
       "Keep every scene loaded": their sources keep rendering (not heard)
@@ -716,11 +747,13 @@ on real hardware · `[ ]` planned
       sources pause)
 - [~] Scenes autosave: checked every 2 s only after mouse / keyboard
       input; otherwise every 20 s (remote control, automation, hotkeys from
-      another app). Closing always saves
+      another app). Closing always saves. Tested: a remote-control change was
+      saved after 16 s. A collection that can't be read is now copied aside
+      (`.json.unreadable-…`) before autosave writes over it
 - [~] Frame-time and GPU-time measurement in the stats panel: GPU time
       per frame from timestamp queries (when the GPU has them), frame time
       (time between frames, average and longest), CPU render time
-- [~] Do no work for hidden panels and a minimized window: minimized (and
+- [x] Do no work for hidden panels and a minimized window: minimized (and
       no projector or floating panel open), the UI ticks 10 times a second
       and draws nothing, the render thread stops waking it each frame, and
       the Studio Mode preview isn't composited. Hidden dock tabs were
@@ -749,7 +782,7 @@ on real hardware · `[ ]` planned
       [ ] Results
 
 ### I. Shipping
-- [~] Installer, code signing, auto-update: Inno Setup installer
+- [x] Installer and auto-update (code signing postponed): Inno Setup installer
       (installer/obs-next.iss: per-user by default, Start menu / desktop
       shortcuts, uninstaller, FFmpeg included), exe icon and version info
       (build.rs). Tagging vX.Y.Z builds and publishes it on GitHub Releases
@@ -771,8 +804,6 @@ on real hardware · `[ ]` planned
 ---
 
 ## Known issues
-- Dragging a tab from one floating window into another only works some of
-  the time (works reliably into the main window).
 - Virtual camera in the "Discord Phoenix" client: viewers see horizontal
   streaks and green bands. Regular Discord is fine, so it's that client.
 - Plugins that build Qt docks or windows (they need OBS Studio's main

@@ -396,7 +396,9 @@ impl ObsNextApp {
         let b = Rect::from_min_size(pos2(rect.right() + 12.0, rect.top()), vec2(140.0, 30.0));
         let back = b.right() <= area.right() && {
             let r = ui
-                .interact(b, ui.id().with("vertical_back"), Sense::click())
+                .interact(b, ui.id().with("vertical_back"), Sense::click());
+            widgets::accessible(ui, b, &r, "Back to the main scene");
+            let r = r
                 .on_hover_text("Back to editing the main scene");
             let p = ui.painter();
             p.rect(
