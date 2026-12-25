@@ -2625,6 +2625,10 @@ mod live {
             });
 
             command_loop(state);
+            // OBS Next is closing: close cameras, capture cards and audio
+            // devices properly first (a camera dropped mid-stream can stay
+            // stuck until unplugged), for at most a few seconds.
+            close_devices(state, std::time::Duration::from_secs(3));
         }
         0
     }
@@ -3967,10 +3971,12 @@ mod live {
                     }
                 }
                 (api.add_audio_cb)(source, on_audio, id as usize as P);
-                if type_id == "dshow_input" {
+                if DEVICE_TYPES.contains(&type_id.as_str()) {
                     if let Ok(mut d) = device_sources().lock() {
                         d.insert(id);
                     }
+                }
+                if type_id == "dshow_input" {
                     // (Lists every camera: off this thread, see `off_thread`.)
                     off_thread(st, source, "moved-device", move |st, source| {
                         find_moved_device(st, id, source, &settings)
@@ -4177,9 +4183,19 @@ mod live {
                         // which a hung camera holds up for minutes.
                         let src = s.source as usize;
                         let release = api.source_release;
-                        let _ = std::thread::Builder::new()
-                            .name("release-device".into())
-                            .spawn(move || release(src as P));
+                        RELEASING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let spawned = std::thread::Builder::new().name("release-device".into()).spawn(move || {
+                            let t = std::time::Instant::now();
+                            release(src as P);
+                            log_line(&format!(
+                                "obs-next: device source {id} closed in {} ms",
+                                t.elapsed().as_millis()
+                            ));
+                            RELEASING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        });
+                        if spawned.is_err() {
+                            RELEASING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        }
                     } else {
                         (api.source_release)(s.source);
                     }
@@ -4441,8 +4457,39 @@ mod live {
         send_properties_of(st, id, filter, target)
     }
 
-    /// Camera sources (by OBS Next id): their plugin can block for minutes
-    /// when a camera hangs (one stuck camera holds up listing all of them).
+    /// Sources on hardware: cameras and capture cards, audio devices,
+    /// DeckLink / AJA cards.
+    const DEVICE_TYPES: [&str; 5] =
+        ["dshow_input", "wasapi_input_capture", "wasapi_output_capture", "decklink-input", "aja_source"];
+
+    /// Device releases still running (see `close_devices`).
+    static RELEASING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Closes every device source properly (each on its own thread, so a
+    /// hung one can't hold up the rest), waiting at most `limit` for them.
+    unsafe fn close_devices(st: &'static State, limit: std::time::Duration) {
+        let ids: Vec<u64> = device_sources().lock().map(|d| d.iter().copied().collect()).unwrap_or_default();
+        if ids.is_empty() && RELEASING.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let closing = ids.len() + RELEASING.load(std::sync::atomic::Ordering::SeqCst);
+        for id in &ids {
+            handle(st, HostCmd::Destroy { id: *id });
+        }
+        while RELEASING.load(std::sync::atomic::Ordering::SeqCst) > 0 && started.elapsed() < limit {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let left = RELEASING.load(std::sync::atomic::Ordering::SeqCst);
+        log_line(&if left == 0 {
+            format!("obs-next: closed {closing} device source(s) properly in {} ms", started.elapsed().as_millis())
+        } else {
+            format!("obs-next: {left} device source(s) still closing after {} s; ending anyway", limit.as_secs())
+        });
+    }
+
+    /// Device sources (by OBS Next id): their plugin can block for minutes
+    /// when a device hangs (one stuck camera holds up listing all of them).
     fn device_sources() -> &'static Mutex<std::collections::HashSet<u64>> {
         static D: std::sync::OnceLock<Mutex<std::collections::HashSet<u64>>> = std::sync::OnceLock::new();
         D.get_or_init(Default::default)

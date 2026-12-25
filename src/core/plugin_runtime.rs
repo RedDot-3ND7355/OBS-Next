@@ -199,18 +199,55 @@ pub(crate) fn last_frame_arrival() -> Option<std::time::Instant> {
     }
 }
 
+/// Ends a helper properly: closes its stdin, so it closes cameras and other
+/// devices first (one dropped mid-stream can stay stuck until unplugged),
+/// and waits up to `limit` before ending it anyway. Call without the
+/// runtime lock held (its reader thread needs it meanwhile).
+fn close_gracefully(p: Proc, limit: std::time::Duration) {
+    let Proc { mut child, input, .. } = p;
+    drop(input);
+    let started = std::time::Instant::now();
+    while started.elapsed() < limit {
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Takes the running helper out (its reader thread then lets it go).
+fn take_proc() -> Option<Proc> {
+    let mut rt = rt().lock().ok()?;
+    let p = rt.proc.take()?;
+    rt.epoch += 1;
+    Some(p)
+}
+
+/// OBS Next is closing: end the helper properly (devices closed first).
+pub fn shutdown() {
+    if let Some(p) = take_proc() {
+        close_gracefully(p, std::time::Duration::from_secs(4));
+    }
+}
+
 /// OBS Studio install to run plugins from (`None`: plugins unavailable).
 pub fn set_obs_dir(dir: Option<PathBuf>) {
+    if rt().lock().is_ok_and(|rt| rt.obs_dir == dir) {
+        return;
+    }
+    // Restart on the new install if sources are live (the old one closes
+    // its devices first, so the new one finds them free).
+    if let Some(p) = take_proc() {
+        close_gracefully(p, std::time::Duration::from_secs(3));
+    }
     let Ok(mut rt) = rt().lock() else { return };
     if rt.obs_dir == dir {
         return;
     }
     rt.obs_dir = dir;
     rt.crashes = 0;
-    // Restart on the new install if sources are live.
-    if let Some(mut p) = rt.proc.take() {
-        let _ = p.child.kill();
-    }
     if !rt.sources.is_empty() {
         spawn(&mut rt);
     }
@@ -268,11 +305,12 @@ pub fn take_transition_ended(id: u64, run: u64) -> bool {
 /// Video settings changed: restart the helper so libobs runs at the new
 /// canvas size and frame rate (sources come back by themselves).
 pub fn restart() {
+    // (The old helper closes its devices first, so the new one finds them free.)
+    if let Some(p) = take_proc() {
+        close_gracefully(p, std::time::Duration::from_secs(3));
+    }
     let Ok(mut rt) = rt().lock() else { return };
     rt.crashes = 0;
-    if let Some(mut p) = rt.proc.take() {
-        let _ = p.child.kill();
-    }
     rt.feeds = None;
     for e in rt.sources.values_mut() {
         e.ring = None;

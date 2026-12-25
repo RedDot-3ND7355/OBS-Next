@@ -2856,6 +2856,12 @@ fn ui_diag(engine: Option<&crate::core::engine::Engine>) {
 }
 
 impl eframe::App for ObsNextApp {
+    /// Closing: the plugin host closes cameras and other devices properly
+    /// before ending (a few seconds at most).
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::core::plugin_runtime::shutdown();
+    }
+
     /// Fully transparent clear: everything outside the rounded window
     /// background stays see-through.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
