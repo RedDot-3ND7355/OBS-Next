@@ -2812,6 +2812,33 @@ pub(crate) fn unique_name<'a>(
         .unwrap_or_else(|| base.to_string())
 }
 
+/// OBSNEXT_CHAT_DIAG: UI frames a second and how many showed a new canvas frame.
+fn ui_diag(engine: Option<&crate::core::engine::Engine>) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    static SINCE_MS: AtomicU64 = AtomicU64::new(0);
+    static CANVAS: AtomicU64 = AtomicU64::new(0);
+    static NEW: AtomicU64 = AtomicU64::new(0);
+    let start = *START.get_or_init(Instant::now);
+    let _ = engine;
+    let total = crate::core::engine::CANVAS_FRAMES.load(Relaxed);
+    if CANVAS.swap(total, Relaxed) != total {
+        NEW.fetch_add(1, Relaxed);
+    }
+    FRAMES.fetch_add(1, Relaxed);
+    let now = start.elapsed().as_millis() as u64;
+    let since = SINCE_MS.load(Relaxed);
+    if now - since >= 1000 {
+        SINCE_MS.store(now, Relaxed);
+        crate::core::chat_overlay::diag_log(&format!(
+            "ui diag: {} UI frames/s, {} with a new canvas frame",
+            FRAMES.swap(0, Relaxed),
+            NEW.swap(0, Relaxed)
+        ));
+    }
+}
+
 impl eframe::App for ObsNextApp {
     /// Fully transparent clear: everything outside the rounded window
     /// background stays see-through.
@@ -2849,6 +2876,9 @@ impl eframe::App for ObsNextApp {
             }
         }
         self.last_frame = Some(Instant::now());
+        if std::env::var_os("OBSNEXT_CHAT_DIAG").is_some() {
+            ui_diag(self.engine.as_ref());
+        }
         self.window_hidden = ctx.input(|i| i.viewport().minimized == Some(true))
             && self.projectors.is_empty()
             && self.floating.is_empty();

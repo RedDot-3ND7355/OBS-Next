@@ -39,6 +39,28 @@ pub enum Flow {
     Horizontal,
 }
 
+/// How often the chat redraws while something moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FrameRate {
+    /// Every canvas frame (Settings → Video).
+    #[default]
+    Canvas,
+    Fps30,
+    Fps60,
+}
+
+impl FrameRate {
+    /// Canvas frames per chat frame (never faster than the canvas).
+    fn every(self, canvas_fps: f64) -> u32 {
+        let target = match self {
+            FrameRate::Canvas => return 1,
+            FrameRate::Fps30 => 30.0,
+            FrameRate::Fps60 => 60.0,
+        };
+        ((canvas_fps / target).round() as u32).max(1)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum CardWidth {
     #[default]
@@ -95,6 +117,7 @@ pub struct ChatOverlayConfig {
     pub fade: bool,
     pub animate: bool,
     pub smooth: bool,
+    pub frame_rate: FrameRate,
 
     pub accent_mode: AccentMode,
     pub accent: u32,
@@ -194,6 +217,7 @@ impl Default for ChatOverlayConfig {
             fade: true,
             animate: true,
             smooth: true,
+            frame_rate: FrameRate::Canvas,
             accent_mode: AccentMode::PerRole,
             accent: obs(0x22d3ee),
             c_host: obs(0xff6b4a),
@@ -1789,6 +1813,15 @@ fn publish(frame: &Mutex<CapturedFrame>, img: &Img) {
     }
 }
 
+/// OBSNEXT_CHAT_DIAG: a line to chat-diag.log in the app's data folder.
+pub fn diag_log(line: &str) {
+    use std::io::Write;
+    let path = crate::app_config_dir().join("chat-diag.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
 /// Run a Multistream Chat source until `stop`. `shared` holds its settings.
 pub fn run(
     shared: Arc<Mutex<ChatOverlayConfig>>,
@@ -1804,10 +1837,17 @@ pub fn run(
     let mut dirty = true;
     let mut moving = false;
     let mut generation = chat_images::generation();
+    let diag = std::env::var_os("OBSNEXT_CHAT_DIAG").is_some();
+    let (mut frames, mut cost, mut diag_at) = (0u32, Duration::ZERO, Instant::now());
+    let (mut last_pub, mut max_gap, mut long) = (None::<Instant>, Duration::ZERO, 0u32);
     while !stop.load(Ordering::Relaxed) {
         // Wait: for the next frame while moving, else for news.
         let tick = if moving {
-            let (tick, _) = pacer.wait();
+            // 30 fps on a 60 fps canvas: every other canvas frame.
+            let mut tick = pacer.wait().0;
+            for _ in 1..feed.cfg.frame_rate.every(super::video::fps()) {
+                tick = pacer.wait().0;
+            }
             tick
         } else {
             match rx.recv_timeout(Duration::from_millis(100)) {
@@ -1856,6 +1896,29 @@ pub fn run(
         publish(&frame, &out);
         pacer.rendered(started.elapsed());
         dirty = false;
+        if diag {
+            frames += 1;
+            cost += started.elapsed();
+            let now = Instant::now();
+            if let Some(l) = last_pub {
+                let gap = now - l;
+                if gap < Duration::from_millis(200) {
+                    max_gap = max_gap.max(gap);
+                    if gap > Duration::from_secs_f64(1.5 / super::video::fps().max(1.0)) {
+                        long += 1;
+                    }
+                }
+            }
+            last_pub = Some(now);
+            if diag_at.elapsed() >= Duration::from_secs(1) {
+                diag_log(&format!(
+                    "chat diag: {frames} frames/s, {:.2} ms each, worst gap {:.1} ms, {long} gaps > 1.5 frames, moving {moving}",
+                    cost.as_secs_f64() * 1000.0 / frames.max(1) as f64,
+                    max_gap.as_secs_f64() * 1000.0
+                ));
+                (frames, cost, diag_at, max_gap, long) = (0, Duration::ZERO, now, Duration::ZERO, 0);
+            }
+        }
     }
 }
 
@@ -1982,6 +2045,17 @@ mod tests {
     }
 
     #[test]
+    fn frame_rates() {
+        assert_eq!(FrameRate::Canvas.every(60.0), 1);
+        assert_eq!(FrameRate::Fps30.every(60.0), 2);
+        assert_eq!(FrameRate::Fps30.every(59.94), 2);
+        assert_eq!(FrameRate::Fps30.every(30.0), 1);
+        assert_eq!(FrameRate::Fps60.every(60.0), 1);
+        assert_eq!(FrameRate::Fps60.every(120.0), 2);
+        assert_eq!(FrameRate::Fps60.every(30.0), 1);
+    }
+
+    #[test]
     fn icons_parse() {
         for k in [
             Kind::Msg(Role::Host),
@@ -2005,6 +2079,44 @@ mod tests {
                     assert!((-1.0..=25.0).contains(&x) && (-1.0..=25.0).contains(&y), "{k:?} {x},{y}");
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    /// Frame cost with a full chat scrolling (run with --ignored --nocapture).
+    #[test]
+    #[ignore]
+    fn frame_cost() {
+        for (name, tilt) in [("flat", 0), ("tilted", 12)] {
+            let mut cfg = ChatOverlayConfig::default();
+            cfg.tilt_y = tilt;
+            let mut feed = Feed::new(cfg);
+            for b in ["test_host", "test_mod", "test_vip", "test_viewer", "test_sub", "test_raid",
+                      "test_cheer", "test_bot", "test_youtube", "test_kick", "test_viewer", "test_host"] {
+                feed.take(BusItem::Test(b.into()));
+            }
+            feed.cards();
+            let frame = Mutex::new(CapturedFrame::default());
+            let mut t = Instant::now();
+            let (mut draw, mut conv) = (Duration::ZERO, Duration::ZERO);
+            let n = 120;
+            for _ in 0..n {
+                t += Duration::from_millis(16);
+                let a = Instant::now();
+                feed.step(t);
+                feed.render(t);
+                let out = feed.output();
+                let b = Instant::now();
+                publish(&frame, &out);
+                draw += b - a;
+                conv += b.elapsed();
+            }
+            println!("{name}: draw {:?}/frame, convert+publish {:?}/frame",
+                     draw / n, conv / n);
         }
     }
 }

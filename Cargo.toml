@@ -1,6 +1,6 @@
 [package]
 name = "obs-next"
-version = "1.0.11"
+version = "1.0.12"
 edition = "2021"
 # Two binaries (app + plugin host): `cargo run` starts the app.
 default-run = "obs-next"
@@ -79,3 +79,13 @@ win62 = { package = "windows", version = "0.62", features = [
     # Stream keys in Windows Credential Manager.
     "Win32_Security_Credentials",
 ] }
+
+# Debug builds: OBS Next draws some sources on the CPU (Multistream Chat,
+# Input Overlay) and unoptimized code is ~8x slower there (the chat fell to
+# ~22 fps). Light optimization for our code keeps builds quick and debuggable;
+# dependencies (image decoding, fonts) get the full one, built once.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

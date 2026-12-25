@@ -1431,6 +1431,18 @@ fn chat_sheet(source: &CaptureSource) -> Sheet {
                     b("smooth", "Smooth scrolling"),
                     "Turn off for a very fast chat",
                 ),
+                tip(
+                    list(
+                        "frame_rate",
+                        "Frame rate",
+                        &[
+                            ("Canvas", "Same as the canvas"),
+                            ("Fps30", "30 fps"),
+                            ("Fps60", "60 fps"),
+                        ],
+                    ),
+                    "How smoothly the chat moves. Never above the canvas's frame rate (Settings → Video); 30 fps uses about half the CPU while it moves",
+                ),
             ],
         ),
         group(

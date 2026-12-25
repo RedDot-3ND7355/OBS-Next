@@ -785,6 +785,9 @@ fn publish_clock(next: Instant, period: Duration) {
 
 /// When the compositor renders its next frame (a time on its frame grid)
 /// and its frame period; `None` before the render thread runs.
+/// Canvas frames drawn so far (diagnostics).
+pub static CANVAS_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn frame_clock() -> Option<(Instant, Duration)> {
     FRAME_CLOCK.lock().ok().and_then(|c| *c)
 }
@@ -912,6 +915,7 @@ fn render_loop(mut compositor: GpuCompositor, shared: Arc<Shared>, ctx: egui::Co
         // it draws within one screen refresh. A (tiny) delay because egui
         // answers an immediate request with two frames (the second to let
         // layout settle); a new canvas texture needs just one.
+        CANVAS_FRAMES.fetch_add(1, Ordering::Relaxed);
         if !shared.ui_idle.load(Ordering::Relaxed) {
             ctx.request_repaint_after(Duration::from_micros(1));
         }

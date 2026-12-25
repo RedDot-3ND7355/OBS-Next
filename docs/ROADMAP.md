@@ -736,6 +736,13 @@ on real hardware · `[ ]` planned
       preview and 21 test buttons (every role, emote-only, YouTube, Kick,
       every event, clear). Cards are drawn once (CPU) and only moved after:
       a message a second costs ~8% of one core, an idle chat nothing.
+      [x] Frame rate (Look): same as the canvas (default), 30 or 60 fps,
+      never above the canvas; measured at 60 fps: a new chat frame on
+      every canvas frame (30 fps: every other one, evenly), ~5 ms a frame
+      tilted. OBSNEXT_CHAT_DIAG=1 writes chat-diag.log (chat frames per
+      second and gaps, UI frames showing a new canvas frame). Debug builds
+      optimized (opt-level 1, dependencies 3): an unoptimized build drew
+      the tilted chat in 44 ms (~22 fps), now ~10 ms.
       Tested with a scripted Twitch chat (mock IRC: roles, emotes, resub,
       raid, cheer, gift bundle, bot, command) in all three styles,
       horizontal and tilted, and the test buttons. Fixed on the way: Input
