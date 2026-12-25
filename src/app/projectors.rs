@@ -39,6 +39,77 @@ fn solo_key(id: u64) -> String {
     format!("projector:{id}")
 }
 
+#[derive(Clone, Copy)]
+enum Pill {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+/// Minimize / maximize-restore / close as a translucent pill in the top
+/// right, faded in while the pointer is over the window (the projector has
+/// no title bar, so captures of it stay clean).
+fn window_pills(ctx: &Context, id: u64, restore: bool) -> Option<Pill> {
+    use crate::ui::icons::{self, Icon};
+    let over = ctx.input(|i| i.pointer.hover_pos()).is_some();
+    let a = ctx.animate_bool_with_time(egui::Id::new(("projector_pills", id)), over, 0.15);
+    if a <= 0.0 {
+        return None;
+    }
+    let (bw, bh, pad) = (30.0, 26.0, 3.0);
+    let size = vec2(bw * 3.0 + pad * 2.0, bh + pad * 2.0);
+    let screen = ctx.screen_rect();
+    let at = pos2(screen.right() - size.x - 12.0, screen.top() + 12.0);
+    let mut out = None;
+    egui::Area::new(egui::Id::new(("projector_controls", id)))
+        .order(egui::Order::Foreground)
+        .fixed_pos(at)
+        .show(ctx, |ui| {
+            let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+            ui.painter()
+                .rect_filled(r, size.y / 2.0, Color32::from_black_alpha((150.0 * a) as u8));
+            // Visible on a dark picture too.
+            ui.painter().rect_stroke(
+                r,
+                size.y / 2.0,
+                Stroke::new(1.0, Color32::from_white_alpha((40.0 * a) as u8)),
+                StrokeKind::Inside,
+            );
+            let buttons = [
+                (Icon::WinMinimize, "Minimize", Pill::Minimize),
+                (
+                    if restore { Icon::WinRestore } else { Icon::WinMaximize },
+                    if restore { "Restore" } else { "Maximize" },
+                    Pill::Maximize,
+                ),
+                (Icon::Close, "Close projector", Pill::Close),
+            ];
+            for (k, (icon, tip, pill)) in buttons.into_iter().enumerate() {
+                let b = Rect::from_min_size(
+                    pos2(r.left() + pad + k as f32 * bw, r.top() + pad),
+                    vec2(bw, bh),
+                );
+                let resp = ui.interact(b, ui.id().with(("pill", k)), Sense::click());
+                widgets::accessible(ui, b, &resp, tip);
+                let p = ui.painter();
+                if resp.hovered() {
+                    let fill = if matches!(pill, Pill::Close) {
+                        REC.gamma_multiply(0.9 * a)
+                    } else {
+                        Color32::from_white_alpha((36.0 * a) as u8)
+                    };
+                    p.rect_filled(b, bh / 2.0, fill);
+                }
+                let c = Color32::WHITE.gamma_multiply(if resp.hovered() { a } else { 0.8 * a });
+                icons::paint(p, Rect::from_center_size(b.center(), vec2(11.0, 11.0)), icon, c);
+                if resp.on_hover_text(tip).clicked() {
+                    out = Some(pill);
+                }
+            }
+        });
+    out
+}
+
 /// Scenes shown under Preview / Program in the Multiview.
 const MULTIVIEW_SCENES: usize = 8;
 
@@ -96,8 +167,11 @@ impl ObsNextApp {
         for pj in list.iter_mut() {
             let vid = ViewportId::from_hash_of(("obsnext-projector", pj.id));
             let title = format!("{} — Projector — OBS Next", pj.kind.title());
+            // No OS title bar (it would show when the window is captured or
+            // shared): its own controls appear while the pointer is over it.
             let builder = ViewportBuilder::default()
                 .with_title(title)
+                .with_decorations(false)
                 .with_inner_size(vec2(960.0, 560.0))
                 .with_min_inner_size(vec2(320.0, 180.0));
             ctx.show_viewport_immediate(vid, builder, |vctx, _class| {
@@ -127,11 +201,21 @@ impl ObsNextApp {
                     pj.fullscreen = !pj.fullscreen;
                     pj.apply_fullscreen = true;
                 }
+                let maximized = super::top_bar::is_maximized(vctx);
+                let on_edge = !pj.fullscreen && !maximized && super::top_bar::resize_edges(vctx);
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(Color32::BLACK))
                     .show(vctx, |ui| {
                         let area = ui.max_rect();
-                        let resp = ui.interact(area, ui.id().with("projector"), Sense::click());
+                        let resp =
+                            ui.interact(area, ui.id().with("projector"), Sense::click_and_drag());
+                        // Drag the picture to move the window.
+                        if resp.drag_started_by(egui::PointerButton::Primary)
+                            && !pj.fullscreen
+                            && !on_edge
+                        {
+                            vctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
                         match &pj.kind {
                             ProjectorKind::Solo(..) => self.projector_solo(ui, area, pj.id),
                             ProjectorKind::Program => {
@@ -174,6 +258,21 @@ impl ObsNextApp {
                             });
                         });
                     });
+                if let Some(action) = window_pills(vctx, pj.id, maximized || pj.fullscreen) {
+                    match action {
+                        Pill::Minimize => {
+                            vctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true))
+                        }
+                        Pill::Maximize if pj.fullscreen => {
+                            pj.fullscreen = false;
+                            pj.apply_fullscreen = true;
+                        }
+                        Pill::Maximize => {
+                            vctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized))
+                        }
+                        Pill::Close => closed.push(pj.id),
+                    }
+                }
             });
         }
         list.retain(|p| !closed.contains(&p.id));

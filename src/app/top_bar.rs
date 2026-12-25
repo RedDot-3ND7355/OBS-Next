@@ -438,7 +438,7 @@ fn sanitize_layout_name(raw: &str) -> String {
 /// Width of the invisible resize border around the undecorated window.
 const RESIZE_GRIP: f32 = 6.0;
 
-fn is_maximized(ctx: &Context) -> bool {
+pub(super) fn is_maximized(ctx: &Context) -> bool {
     ctx.input(|i| i.viewport().maximized.unwrap_or(false))
 }
 
@@ -635,8 +635,17 @@ impl ObsNextApp {
             );
         }
 
+        resize_edges(ctx);
+    }
+}
+
+/// Resizing a window without an OS frame by its edges (cursor + drag).
+/// True while the pointer is on an edge.
+pub(super) fn resize_edges(ctx: &Context) -> bool {
+    {
+        let screen = ctx.screen_rect();
         let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
-            return;
+            return false;
         };
         let g = RESIZE_GRIP;
         let left = pos.x - screen.left() < g;
@@ -663,5 +672,6 @@ impl ObsNextApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
             }
         }
+        edge.is_some()
     }
 }

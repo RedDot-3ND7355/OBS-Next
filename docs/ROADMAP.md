@@ -677,6 +677,13 @@ on real hardware · `[ ]` planned
       source's ⋯ menu → Open projector (that scene, group or source alone,
       at its own size, live; its plugin sources keep rendering while it's
       open). Tested: a plugin image source's projector shows it live
+      [x] No title bar (it showed when a projector was captured or shared,
+      e.g. a Discord screen share at 60 fps instead of the 30 fps camera):
+      minimize / maximize / close as a translucent pill in the top right,
+      faded in only while the pointer is over the projector; drag the
+      picture to move it, its edges to resize. The window keeps its title
+      for window pickers. Tested: no frame, the pill hidden until hovered,
+      close from the pill
 - [x] Stats panel (dockable, menu → Panels → Stats): canvas, rendering fps,
       render time avg / max against the frame budget, late frames, OBS
       Next's CPU and memory, and per output (stream, recording, replay)
