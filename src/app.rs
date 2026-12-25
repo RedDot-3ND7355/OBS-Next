@@ -351,6 +351,8 @@ pub struct ObsNextApp {
     startup_scan: bool,
     /// When the last UI frame started (frame cap, see `update`).
     last_frame: Option<Instant>,
+    /// The canvas frame count at the last UI frame (a new one skips the cap).
+    canvas_seen: u64,
     /// Refresh rate of the monitor the main window is on (UI frame cap),
     /// checked about once a second.
     refresh_hz: f64,
@@ -640,6 +642,7 @@ impl ObsNextApp {
             tr_settings_dirty: None,
             startup_scan: false,
             last_frame: None,
+            canvas_seen: 0,
             refresh_hz: 60.0,
             refresh_checked: None,
             window_hidden: false,
@@ -2880,12 +2883,33 @@ impl eframe::App for ObsNextApp {
             }
         }
         let min_frame = Duration::from_secs_f64(1.0 / self.refresh_hz.clamp(30.0, 500.0));
-        if let Some(last) = self.last_frame {
+        // A new canvas frame is drawn at once: waiting here put the preview
+        // on the cap's clock instead of the canvas's, and the two drifting
+        // apart (moving the mouse fast) showed some frames twice and skipped
+        // others, a visible stutter. Only input-driven frames wait.
+        let canvas = crate::core::engine::CANVAS_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        let new_canvas = canvas != self.canvas_seen;
+        self.canvas_seen = canvas;
+        if let (Some(last), false) = (self.last_frame, new_canvas) {
             let since = last.elapsed();
             // A little early is fine: the wake-up itself takes a moment.
             let target = min_frame.saturating_sub(Duration::from_micros(300));
             if since < target {
-                std::thread::sleep(target - since);
+                // In short steps, so a canvas frame arriving meanwhile is
+                // drawn right away too.
+                let wake = Instant::now() + (target - since);
+                loop {
+                    let now = Instant::now();
+                    if now >= wake {
+                        break;
+                    }
+                    std::thread::sleep((wake - now).min(Duration::from_millis(1)));
+                    let c = crate::core::engine::CANVAS_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+                    if c != self.canvas_seen {
+                        self.canvas_seen = c;
+                        break;
+                    }
+                }
             }
         }
         self.last_frame = Some(Instant::now());
