@@ -225,16 +225,12 @@ fn add_source_menu(
         if !plugins.is_empty() {
             ui.add_space(4.0);
             widgets::menu_label(ui, "FROM OBS & PLUGINS");
-            egui::ScrollArea::vertical()
-                .id_salt("plugin_source_types")
-                .max_height(220.0)
-                .show(ui, |ui| {
-                    for (type_id, name) in plugins {
-                        if widgets::menu_item(ui, Some(Icon::Layers), name).clicked() {
-                            *action = Some(SourceAction::AddPlugin(type_id.clone(), name.clone()));
-                        }
-                    }
-                });
+            // (The whole menu scrolls: no scroll area of its own here.)
+            for (type_id, name) in plugins {
+                if widgets::menu_item(ui, Some(Icon::Layers), name).clicked() {
+                    *action = Some(SourceAction::AddPlugin(type_id.clone(), name.clone()));
+                }
+            }
         }
     });
 }
