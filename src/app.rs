@@ -1232,7 +1232,9 @@ impl ObsNextApp {
                     keep_alpha: it.source.is_plugin()
                         || matches!(
                             it.source.kind,
-                            CaptureKind::InputOverlay { .. } | CaptureKind::Chat { .. }
+                            CaptureKind::InputOverlay { .. }
+                                | CaptureKind::Chat { .. }
+                                | CaptureKind::Widget { .. }
                         ),
                     // Native sources: GPU filters in the compositor.
                     fx: match (&it.source.obs_origin, it.source.is_plugin()) {
@@ -1919,6 +1921,7 @@ impl ObsNextApp {
 
     /// Plugin sources that play audio (media, browser with "Control audio
     /// via OBS"…) get their own mixer channel; it goes when the source does.
+    /// So do alerts boxes with sounds on.
     fn sync_plugin_audio(&mut self) {
         use crate::core::audio::AudioDevice;
         let with_audio = crate::core::plugin_runtime::sources_with_audio();
@@ -1938,6 +1941,16 @@ impl ObsNextApp {
                     present.push(it.source.name.clone());
                 }
                 if with_audio.contains(&it.source.id) && !wanted.contains(&it.source.name) {
+                    wanted.push(it.source.name.clone());
+                }
+            }
+            // Alerts boxes' sounds: a channel of their own.
+            for it in scene.items.iter().filter(|it| alert_sounds(&it.source)) {
+                it.source.sync_widget_name();
+                if !present.contains(&it.source.name) {
+                    present.push(it.source.name.clone());
+                }
+                if !wanted.contains(&it.source.name) {
                     wanted.push(it.source.name.clone());
                 }
             }
@@ -1974,7 +1987,7 @@ impl ObsNextApp {
             for it in c
                 .items
                 .iter()
-                .filter(|it| it.visible && it.source.is_plugin())
+                .filter(|it| it.visible && (it.source.is_plugin() || alert_sounds(&it.source)))
             {
                 live.push(it.source.name.as_str());
             }
@@ -2949,6 +2962,13 @@ impl eframe::App for ObsNextApp {
         self.handle_ended_sessions();
         self.poll_obs_outputs();
         self.poll_settings_fixed();
+        crate::core::chat_overlay::widgets::set_live_since(self.stream_started.map(|t| {
+            let ago = t.elapsed().as_millis() as u64;
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64)
+                .saturating_sub(ago)
+        }));
         self.poll_replay_saves();
         self.poll_stream_retries();
         self.check_dropped_frames();
@@ -3135,4 +3155,13 @@ pub(crate) enum Solo {
 /// Extra canvases have even sizes (NV12); round down to match.
 fn even((w, h): (u32, u32)) -> (u32, u32) {
     (w.max(2) & !1, h.max(2) & !1)
+}
+
+/// An alerts box that plays sounds (they go to a mixer channel of its own).
+fn alert_sounds(source: &CaptureSource) -> bool {
+    matches!(
+        &source.kind,
+        crate::core::capture::CaptureKind::Widget { config }
+            if config.kind == crate::core::chat_overlay::widgets::WidgetKind::Alerts && config.sound
+    )
 }

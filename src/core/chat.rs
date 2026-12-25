@@ -76,6 +76,9 @@ pub struct Extra {
     pub said: String,
     /// One of the subs of a gift bundle (the bundle has its own event).
     pub in_bundle: bool,
+    /// The chatter's picture, when the platform sends it (YouTube); else
+    /// looked up (`chat_images::avatar`).
+    pub avatar: String,
 }
 
 /// An emote inside a message's text: its byte range there, its name and
@@ -495,8 +498,16 @@ pub fn kick(channel: &str, chatroom: &str, tx: Sender<ChatEvent>) -> ChatClient 
     }
 }
 
-/// GET kick.com/api/v2/channels/<slug> → chatroom.id.
-fn kick_chatroom_id(channel: &str) -> Result<u64, String> {
+/// A Kick user's picture (kick.com/api/v2/channels/<slug> → user.profile_pic).
+pub(crate) fn kick_avatar(slug: &str) -> Option<String> {
+    let text = kick_channel(slug).ok()?.1;
+    let i = text.find("\"profile_pic\":\"")? + 15;
+    let url = text[i..].split('"').next()?.replace("\\/", "/");
+    url.starts_with("https://").then_some(url)
+}
+
+/// GET kick.com/api/v2/channels/<slug>: (status line, the whole answer).
+fn kick_channel(channel: &str) -> Result<(String, String), String> {
     let host = "kick.com";
     let tcp = TcpStream::connect((host, 443)).map_err(|e| format!("can't reach kick.com: {e}"))?;
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
@@ -510,8 +521,14 @@ fn kick_chatroom_id(channel: &str) -> Result<u64, String> {
     s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
     let mut body = Vec::new();
     let _ = s.read_to_end(&mut body);
-    let text = String::from_utf8_lossy(&body);
+    let text = String::from_utf8_lossy(&body).into_owned();
     let status = text.lines().next().unwrap_or_default().to_string();
+    Ok((status, text))
+}
+
+/// GET kick.com/api/v2/channels/<slug> → chatroom.id.
+fn kick_chatroom_id(channel: &str) -> Result<u64, String> {
+    let (status, text) = kick_channel(channel)?;
     // The JSON may be chunked; find `"chatroom":{"id":N` anywhere.
     let id = text
         .find("\"chatroom\"")

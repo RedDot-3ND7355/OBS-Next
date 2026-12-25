@@ -872,6 +872,7 @@ impl ObsNextApp {
                 Loaded::Badges(id, b)
                     if c.room_id.as_ref() == Some(&id) || (id.is_empty() && c.room_id.is_none()) =>
                 {
+                    crate::core::chat_bus::set_badges(&b);
                     c.badges = b
                 }
                 Loaded::TwitchEmotes(id, list) if c.room_id.as_ref() == Some(&id) => {

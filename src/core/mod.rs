@@ -27,6 +27,7 @@ pub mod mf_encoder;
 #[path = "mf_encoder_stub.rs"]
 pub mod mf_encoder;
 pub mod native_filters;
+pub mod now_playing;
 pub mod obs_config;
 pub mod output;
 pub mod overlay_server;

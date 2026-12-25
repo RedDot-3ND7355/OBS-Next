@@ -55,6 +55,8 @@ pub enum Icon {
     Headphones,
     Gamepad,
     Chat,
+    Clock,
+    Music,
 }
 
 struct Pen<'a> {
@@ -387,6 +389,15 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             pen.line(&[(4.5, 11.0), (4.0, 14.0), (7.5, 11.0)]);
             pen.line(&[(4.8, 5.6), (11.2, 5.6)]);
             pen.line(&[(4.8, 8.0), (9.2, 8.0)]);
+        }
+        Icon::Clock => {
+            pen.circle(8.0, 8.5, 6.0);
+            pen.line(&[(8.0, 5.0), (8.0, 8.5), (10.5, 10.0)]);
+        }
+        Icon::Music => {
+            pen.line(&[(6.0, 12.0), (6.0, 3.5), (13.5, 2.0), (13.5, 10.5)]);
+            pen.circle(4.3, 12.2, 1.9);
+            pen.circle(11.8, 10.7, 1.9);
         }
         Icon::Headphones => {
             pen.arc(8.0, 9.0, 5.5, PI, 2.0 * PI);

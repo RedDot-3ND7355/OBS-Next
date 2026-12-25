@@ -142,6 +142,13 @@ impl ObsNextApp {
             }
             self.scenes_activity = true;
         }
+        // Goal bars counted up: saved with the scene.
+        for (id, count) in crate::core::chat_overlay::widgets::take_goal_progress() {
+            if let Some(source) = self.source_by_id(id) {
+                source.set_goal_count(count);
+                self.scenes_activity = true;
+            }
+        }
     }
 
     /// The source whose properties show it live (a Multistream Chat).
@@ -151,8 +158,21 @@ impl ObsNextApp {
             return None;
         }
         self.source_by_id_ref(w.source_id)
-            .filter(|s| matches!(s.kind, CaptureKind::Chat { .. }))
+            .filter(|s| matches!(s.kind, CaptureKind::Chat { .. } | CaptureKind::Widget { .. }))
             .map(|s| s.id)
+    }
+
+    /// The first Multistream Chat's settings ("Copy look from a chat source").
+    fn first_chat_config(&self) -> Option<crate::core::chat_overlay::ChatOverlayConfig> {
+        self.compositor
+            .scenes
+            .iter()
+            .chain(self.compositor.groups.iter())
+            .flat_map(|s| s.items.iter())
+            .find_map(|it| match &it.source.kind {
+                CaptureKind::Chat { config } => Some(config.clone()),
+                _ => None,
+            })
     }
 
     fn source_by_id_ref(&self, id: u64) -> Option<&CaptureSource> {
@@ -206,7 +226,7 @@ impl ObsNextApp {
         let title = source.name.clone();
         // Native sources (display capture): settings + GPU filters, local.
         let native = !source.is_plugin();
-        let is_chat = matches!(source.kind, CaptureKind::Chat { .. });
+        let is_chat = matches!(source.kind, CaptureKind::Chat { .. } | CaptureKind::Widget { .. });
         let running = native || source.active;
         let filter_types: Vec<(String, String)> = if native {
             crate::core::native_filters::NATIVE_FILTERS
@@ -328,6 +348,8 @@ impl ObsNextApp {
         let mut refresh = false;
         // Settings given to a shared source, for its other items.
         let mut shared_settings: Option<(String, String, Value)> = None;
+        let chat_look = self.first_chat_config();
+        let mut notice: Option<String> = None;
         if let Some(source) = self.source_by_id(id) {
             for c in changes {
                 match c {
@@ -345,6 +367,12 @@ impl ObsNextApp {
                                 if let CaptureKind::Chat { config } = &source.kind {
                                     let next = config.with_settings(&v);
                                     source.set_chat(next);
+                                }
+                            }
+                            None if native && matches!(source.kind, CaptureKind::Widget { .. }) => {
+                                if let CaptureKind::Widget { config } = &source.kind {
+                                    let next = config.with_settings(&v);
+                                    source.set_widget(next);
                                 }
                             }
                             None if native => {
@@ -372,6 +400,34 @@ impl ObsNextApp {
                     {
                         crate::core::chat_overlay::test(&name)
                     }
+                    Change::Button(name)
+                        if native && matches!(source.kind, CaptureKind::Widget { .. }) =>
+                    {
+                        let CaptureKind::Widget { config } = &source.kind else {
+                            continue;
+                        };
+                        let mut next = config.clone();
+                        match name.as_str() {
+                            "goal_add1" => next.goal_current += 1,
+                            "goal_add5" => next.goal_current += 5,
+                            "goal_sub1" => next.goal_current = next.goal_current.saturating_sub(1),
+                            "goal_reset" => next.goal_current = 0,
+                            t if t.starts_with("timer_") => {
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_or(0, |d| d.as_millis() as u64);
+                                next.timer_button(t, now);
+                            }
+                            "copy_chat_look" => match &chat_look {
+                                Some(c) => next.copy_look(c),
+                                None => {
+                                    notice = Some("Add a Multistream Chat source first: its look is copied from there".into())
+                                }
+                            },
+                            test => crate::core::chat_overlay::test(&format!("w:{test}")),
+                        }
+                        source.set_widget(next);
+                    }
                     Change::Button(name) => plugin_runtime::press_button(id, w.selected, &name),
                     Change::AddFilter(tid, name) => {
                         let f = ObsFilter::new(tid, name, json!({}), true);
@@ -384,6 +440,9 @@ impl ObsNextApp {
                     Change::EnableFilter(f, on) => source.set_filter_enabled(f, on),
                 }
             }
+        }
+        if let Some(n) = notice {
+            self.notify(n);
         }
         // The other items of the same source (same name and type, in any
         // scene) save the same settings: the plugin host already runs them
@@ -1103,6 +1162,7 @@ fn native_sheet(source: &CaptureSource, selected: Option<u64>) -> Sheet {
             input_overlay_sheet(source)
         }
         None if matches!(source.kind, CaptureKind::Chat { .. }) => chat_sheet(source),
+        None if matches!(source.kind, CaptureKind::Widget { .. }) => widget_sheet(source),
         None => {
             let (index, hide) = match source.kind {
                 CaptureKind::Display { index, hide_cursor } => (index, hide_cursor),
@@ -1510,6 +1570,11 @@ fn chat_sheet(source: &CaptureSource) -> Sheet {
                     b("pronouns", "Pronouns (Twitch)"),
                     "From pronouns.alejo.io, the pronouns chatters set there",
                 ),
+                tip(
+                    b("avatars", "Profile pictures"),
+                    "In place of the role icon. Twitch's come from api.ivr.fi, Kick's from kick.com; YouTube sends them",
+                ),
+                tip(b("badge_images", "Badge images (Twitch)"), "Twitch's own badges before the name"),
             ],
         ),
         group(
@@ -1629,6 +1694,417 @@ fn chat_sheet(source: &CaptureSource) -> Sheet {
             ],
         ),
     ];
+    Sheet {
+        props,
+        settings,
+        revision: 0,
+    }
+}
+
+/// Alerts box, goal bar and events ticker settings, in the chat sheet's
+/// sections.
+fn widget_sheet(source: &CaptureSource) -> Sheet {
+    use crate::core::chat_overlay::widgets::{Sound, WidgetAccent, WidgetConfig, WidgetKind};
+    use crate::core::chat_overlay::CardStyle;
+    use crate::plugin_protocol::ListItem;
+    let CaptureKind::Widget { config } = &source.kind else {
+        return Sheet {
+            props: Vec::new(),
+            settings: json!({}),
+            revision: 0,
+        };
+    };
+    let c: &WidgetConfig = config;
+    let p = |name: &str, label: &str, kind: PropKind| Prop {
+        name: name.into(),
+        label: label.into(),
+        tooltip: String::new(),
+        visible: true,
+        enabled: true,
+        kind,
+    };
+    let hidden = |mut x: Prop, show: bool| {
+        x.visible = show;
+        x
+    };
+    let tip = |mut x: Prop, t: &str| {
+        x.tooltip = t.into();
+        x
+    };
+    let int = |name: &str, label: &str, min: i64, max: i64, step: i64, suffix: &str| {
+        p(
+            name,
+            label,
+            PropKind::Int {
+                min,
+                max,
+                step,
+                slider: true,
+                suffix: suffix.into(),
+            },
+        )
+    };
+    let num = |name: &str, label: &str, min: i64, max: i64, suffix: &str| {
+        p(
+            name,
+            label,
+            PropKind::Int {
+                min,
+                max,
+                step: 1,
+                slider: false,
+                suffix: suffix.into(),
+            },
+        )
+    };
+    let b = |name: &str, label: &str| p(name, label, PropKind::Bool);
+    let color = |name: &str, label: &str| p(name, label, PropKind::Color { alpha: false });
+    let text = |name: &str, label: &str| p(name, label, PropKind::Text { mode: 0 });
+    let list = |name: &str, label: &str, items: &[(&str, &str)]| {
+        p(
+            name,
+            label,
+            PropKind::List {
+                editable: false,
+                format: 3,
+                items: items
+                    .iter()
+                    .map(|(v, l)| ListItem {
+                        label: (*l).into(),
+                        value: json!(v),
+                        disabled: false,
+                    })
+                    .collect(),
+            },
+        )
+    };
+    let group = |name: &str, label: &str, props: Vec<Prop>| {
+        p(
+            name,
+            label,
+            PropKind::Group {
+                checkable: false,
+                props,
+            },
+        )
+    };
+    let button = |name: &str, label: &str| p(name, label, PropKind::Button);
+    let path = |name: &str, label: &str| {
+        p(
+            name,
+            label,
+            PropKind::Path {
+                mode: 0,
+                filter: "Sounds (*.wav *.mp3 *.ogg *.m4a *.flac)".into(),
+                default_path: String::new(),
+            },
+        )
+    };
+    let mut fonts: Vec<(&str, &str)> = crate::core::chat_overlay_draw::FONTS
+        .iter()
+        .map(|f| (f.0, f.0))
+        .collect();
+    fonts.push(("Custom file", "Font file…"));
+    let one = c.accent_mode == WidgetAccent::OneColor;
+    let halo = c.style == CardStyle::Halo;
+    let kind = c.kind;
+    let alerts = kind == WidgetKind::Alerts;
+    let goal = kind == WidgetKind::Goal;
+    let ticker = kind == WidgetKind::Ticker;
+    let timer = kind == WidgetKind::Timer;
+    let np = kind == WidgetKind::NowPlaying;
+    // Timer and Now Playing: no events, one accent colour.
+    let plain = timer || np;
+    let countdown = c.timer_mode == crate::core::chat_overlay::widgets::TimerMode::Countdown;
+    let mut settings = c.to_settings();
+    settings["_about"] = json!(match kind {
+        WidgetKind::Alerts =>
+            "Follows, subs, gifts, cheers, raids, redemptions, Super Chats and memberships from \
+             the channels in Settings → Chat, one at a time. Sounds play on this source's own \
+             mixer channel (turn on monitoring there to hear them yourself). Follows and \
+             redemptions need Twitch sign-in.",
+        WidgetKind::Goal =>
+            "Fills up with new subs, follows or bits from the channels in Settings → Chat. The \
+             count is saved with the scene; test alerts never count toward it.",
+        WidgetKind::Ticker =>
+            "The latest follows, subs, gifts, cheers, raids, redemptions, Super Chats and \
+             memberships in a row, newest on the right.",
+        WidgetKind::Timer =>
+            "A countdown (Start, Pause, Reset and a minute more or less under Controls) or the \
+             time since the stream started.",
+        WidgetKind::NowPlaying =>
+            "The song Windows' media controls show (the volume pop-up): Spotify, browsers, \
+             YouTube Music and other players, with its cover. Nothing to sign in to.",
+    });
+
+    let mut look = vec![
+        list(
+            "style",
+            "Style",
+            &[
+                ("Halo", "Halo (glowing cards)"),
+                ("Bubbles", "Bubbles"),
+                ("Minimal", "Minimal (text only)"),
+            ],
+        ),
+    ];
+    if alerts {
+        look.push(list(
+            "entrance",
+            "Comes in",
+            &[
+                ("Drop", "Drop from the top"),
+                ("Rise", "Rise from the bottom"),
+                ("Slide", "Slide from the side"),
+                ("Fade", "Fade"),
+            ],
+        ));
+        look.push(int("duration", "Shown for", 1, 30, 1, " s"));
+        look.push(int("pause", "Pause between alerts", 0, 10, 1, " s"));
+    }
+    look.extend([
+        num("width", "Source width", 64, 3840, " px"),
+        num("height", "Source height", 64, 3840, " px"),
+        int("zoom", "Zoom", 60, 300, 5, "%"),
+        hidden(int("glow", "Glow strength", 0, 100, 5, "%"), halo),
+        int("radius", "Corner roundness", 0, 40, 1, " px"),
+        int("opacity", "Card opacity", 0, 100, 5, "%"),
+        int("transparency", "Transparency", 0, 100, 5, "%"),
+        b("icons", if plain { "Icon" } else { "Event icons" }),
+    ]);
+    if !goal && !plain {
+        look.push(b("platform", "Platform name"));
+    }
+    if alerts {
+        look.push(b("sheen", "Sweep of light"));
+        look.push(b("timer_bar", "Time-left bar"));
+        look.push(tip(
+            b("said", "The chatter's message"),
+            "Resubs, cheers and Super Chats can carry a message",
+        ));
+    }
+    if ticker {
+        look.push(int("ticker_count", "Events shown", 1, 30, 1, ""));
+        look.push(b("fade", "Fade the oldest"));
+    }
+    look.push(tip(
+        button("copy_chat_look", "Copy chat look"),
+        "Use the style, colours and font of your Multistream Chat source",
+    ));
+
+    let mut colors = if plain {
+        vec![color("accent", "Accent")]
+    } else {
+        vec![
+            list(
+                "accent_mode",
+                "Accent colours",
+                &[("PerEvent", if goal { "By goal type" } else { "Per event" }), ("OneColor", "One colour for everything")],
+            ),
+            hidden(color("accent", "Accent"), one),
+        ]
+    };
+    if plain {
+    } else if goal {
+        colors.extend([
+            hidden(color("c_subev", "Sub goal colour"), !one),
+            hidden(color("c_follow", "Follow goal colour"), !one),
+            hidden(color("c_cheer", "Bits goal colour"), !one),
+        ]);
+    } else {
+        colors.extend([
+            hidden(color("c_follow", "Follow"), !one),
+            hidden(color("c_subev", "Sub / gift / member"), !one),
+            hidden(color("c_cheer", "Cheer"), !one),
+            hidden(color("c_raid", "Raid"), !one),
+            hidden(color("c_redeem", "Redemption"), !one),
+            hidden(color("c_money", "Super Chat"), !one),
+        ]);
+    }
+    colors.extend([
+        color("card_color", "Card background"),
+        color("text_color", "Text"),
+        hidden(b("outline", "Card outline"), halo),
+    ]);
+
+    let mut props = vec![p("_about", "", PropKind::Text { mode: 3 })];
+    if !plain {
+        props.push(group(
+            "g_platforms",
+            "Platforms",
+            vec![b("twitch", "Twitch"), b("youtube", "YouTube"), b("kick", "Kick")],
+        ));
+    }
+    if timer {
+        props.push(group(
+            "g_timer",
+            "Timer",
+            vec![
+                list("timer_mode", "Shows", &[("Countdown", "A countdown"), ("Uptime", "Time since going live")]),
+                hidden(tip(num("countdown_secs", "Length", 1, 86_400, " s"), "300 s = 5 minutes"), countdown),
+                hidden(text("countdown_title", "Title"), countdown),
+                hidden(tip(text("end_text", "At zero, show"), "Empty: stays at 00:00"), countdown),
+                hidden(b("timer_bar", "Progress bar"), countdown),
+                hidden(text("uptime_title", "Title"), !countdown),
+                hidden(b("hide_offline", "Hide while not streaming"), !countdown),
+                int("clock_size", "Clock size", 16, 200, 2, " px"),
+            ],
+        ));
+    }
+    if np {
+        props.push(group(
+            "g_np",
+            "Now Playing",
+            vec![
+                b("np_art", "Album art"),
+                b("np_progress", "Progress bar"),
+                b("np_hide_paused", "Hide while paused"),
+            ],
+        ));
+    }
+    if goal {
+        props.push(group(
+            "g_goal",
+            "Goal",
+            vec![
+                list(
+                    "goal_kind",
+                    "Counts",
+                    &[("Subs", "Subs, gifted subs and members"), ("Follows", "Follows (Twitch sign-in)"), ("Bits", "Bits")],
+                ),
+                text("goal_title", "Title"),
+                num("goal_target", "Target", 1, 10_000_000, ""),
+                num("goal_current", "Now at", 0, 10_000_000, ""),
+            ],
+        ));
+    }
+    props.push(group("g_look", "Look", look));
+    props.push(group("g_colors", "Colours", colors));
+    props.push(group(
+        "g_text",
+        "Text",
+        vec![
+            list("font", "Font", &fonts),
+            hidden(
+                p(
+                    "font_file",
+                    "Font file",
+                    PropKind::Path {
+                        mode: 0,
+                        filter: "Fonts (*.ttf *.otf *.ttc)".into(),
+                        default_path: String::new(),
+                    },
+                ),
+                c.font == "Custom file",
+            ),
+            int("name_size", if goal || plain { "Title size" } else { "Name size" }, 8, 48, 1, " px"),
+            hidden(int("text_size", if np { "Artist size" } else { "Event text size" }, 8, 48, 1, " px"), !goal && !timer),
+        ],
+    ));
+    if !goal && !plain {
+        props.push(group(
+            "g_events",
+            "Events",
+            vec![
+                tip(b("ev_follow", "Follows"), "Needs Twitch sign-in"),
+                b("ev_sub", "Subscriptions"),
+                b("ev_gift", "Gifted subs / memberships"),
+                b("ev_cheer", "Cheers"),
+                hidden(num("min_bits", "Smallest cheer", 1, 100000, " bits"), c.ev_cheer),
+                b("ev_raid", "Raids"),
+                hidden(num("min_raid", "Smallest raid", 1, 100000, " viewers"), c.ev_raid),
+                tip(b("ev_redeem", "Channel point redemptions"), "Needs Twitch sign-in"),
+                b("ev_money", "Super Chats and Super Stickers"),
+                b("ev_member", "New YouTube members"),
+                tip(
+                    text("t_follow", "Follow text"),
+                    "{name}, {amount}, {months}, {tier}, {reward} are filled in",
+                ),
+                text("t_sub", "Sub text"),
+                text("t_resub", "Resub text"),
+                text("t_gift", "Gift text"),
+                text("t_cheer", "Cheer text"),
+                text("t_raid", "Raid text"),
+                text("t_redeem", "Redemption text"),
+                text("t_money", "Super Chat text"),
+            ],
+        ));
+    }
+    if alerts {
+        let sounds: &[(&str, &str)] = &[
+            ("Chime", "Soft chime"),
+            ("Sparkle", "Sparkle"),
+            ("Coins", "Coins"),
+            ("Horn", "Horn"),
+            ("Pop", "Pop"),
+            ("File", "Sound file…"),
+            ("None", "None"),
+        ];
+        let mut s = vec![
+            b("sound", "Play sounds"),
+            hidden(int("volume", "Volume", 0, 100, 5, "%"), c.sound),
+        ];
+        for (key, label, now) in [
+            ("follow", "Follow", c.s_follow),
+            ("sub", "Sub / resub", c.s_sub),
+            ("gift", "Gifted subs", c.s_gift),
+            ("cheer", "Cheer", c.s_cheer),
+            ("raid", "Raid", c.s_raid),
+            ("redeem", "Redemption", c.s_redeem),
+            ("money", "Super Chat", c.s_money),
+            ("member", "Member", c.s_member),
+        ] {
+            s.push(hidden(list(&format!("s_{key}"), label, sounds), c.sound));
+            s.push(hidden(
+                path(&format!("f_{key}"), &format!("{label} sound file")),
+                c.sound && now == Sound::File,
+            ));
+        }
+        props.push(group("g_sounds", "Sounds", s));
+    }
+    if timer {
+        props.push(hidden(
+            group(
+                "g_test",
+                "Controls",
+                vec![
+                    button("timer_start", "Start / pause"),
+                    button("timer_reset", "Reset"),
+                    button("timer_add", "Add a minute"),
+                    button("timer_take", "Take a minute"),
+                ],
+            ),
+            countdown,
+        ));
+    }
+    if !plain {
+    props.push(group(
+        "g_test",
+        "Test",
+        if goal {
+            vec![
+                button("goal_add1", "Add 1"),
+                button("goal_add5", "Add 5"),
+                button("goal_sub1", "Take 1 away"),
+                button("goal_reset", "Start over"),
+            ]
+        } else {
+            vec![
+                button("test_follow", "Follow"),
+                button("test_sub_event", "Subscription"),
+                button("test_resub", "Resub"),
+                button("test_gift", "Gifted subs"),
+                button("test_cheer", "Cheer"),
+                button("test_raid", "Raid"),
+                button("test_redeem", "Redemption"),
+                button("test_superchat", "Super Chat"),
+                button("test_member", "Member"),
+                button("test_kick_gift", "Kick gift"),
+                button("test_clear", if alerts { "Clear queue" } else { "Clear" }),
+            ]
+        },
+    ));
+    }
     Sheet {
         props,
         settings,
@@ -2218,6 +2694,47 @@ impl ObsNextApp {
         let _ = changes; // encoder sheets have no buttons that matter here
         if open {
             self.enc_props_window = Some(ew);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::chat_overlay::widgets::WidgetKind;
+
+    fn names(props: &[Prop], out: &mut Vec<(String, bool)>) {
+        for p in props {
+            match &p.kind {
+                PropKind::Group { props, .. } => names(props, out),
+                PropKind::Button => out.push((p.name.clone(), true)),
+                _ => out.push((p.name.clone(), false)),
+            }
+        }
+    }
+
+    /// Every control of the widget sheets is a real setting, and every
+    /// button does something.
+    #[test]
+    fn widget_sheets_match_their_settings() {
+        for kind in [WidgetKind::Alerts, WidgetKind::Goal, WidgetKind::Ticker, WidgetKind::Timer, WidgetKind::NowPlaying] {
+            let source = CaptureSource::widget("W", kind);
+            let sheet = widget_sheet(&source);
+            let mut all = Vec::new();
+            names(&sheet.props, &mut all);
+            assert!(all.len() > 12, "{kind:?}");
+            for (name, button) in all {
+                if button {
+                    let known = name.starts_with("goal_")
+                        || name.starts_with("timer_")
+                        || name == "copy_chat_look"
+                        || name == "test_clear"
+                        || crate::core::chat_overlay::widgets::is_widget_test(&name);
+                    assert!(known, "{kind:?}: button {name}");
+                } else {
+                    assert!(sheet.settings.get(&name).is_some(), "{kind:?}: {name} isn't a setting");
+                }
+            }
         }
     }
 }

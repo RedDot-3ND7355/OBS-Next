@@ -311,8 +311,14 @@ fn message(r: &Value, event: bool, head: Option<String>, body: &Value) -> ChatMe
         .and_then(|t| t.parse::<u64>().ok())
         .map(|us| std::time::UNIX_EPOCH + Duration::from_micros(us))
         .unwrap_or_else(std::time::SystemTime::now);
+    // The picture's last (largest) size.
+    let avatar = r["authorPhoto"]["thumbnails"]
+        .as_array()
+        .and_then(|t| t.iter().rev().find_map(|t| t["url"].as_str()))
+        .map(|u| if u.starts_with("//") { format!("https:{u}") } else { u.to_string() })
+        .unwrap_or_default();
     ChatMessage {
-        extra: Default::default(),
+        extra: crate::core::chat::Extra { avatar, ..Default::default() },
         platform: Platform::YouTube,
         user: r["authorName"]["simpleText"]
             .as_str()

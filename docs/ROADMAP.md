@@ -769,6 +769,45 @@ on real hardware · `[ ]` planned
       horizontal and tilted, and the test buttons. Fixed on the way: Input
       Overlay frames reached the compositor straight-alpha though it takes
       them premultiplied (soft edges came out too bright)
+- [x] Alerts Box, Goal Bar and Events Ticker (Add Source): drawn by OBS
+      Next in the Multistream Chat's styles (Halo / Bubbles / Minimal, its
+      card drawing, colours and fonts; "Copy chat look" copies a chat
+      source's), fed by the same events (`chat_overlay::widgets`).
+      Alerts: one at a time, the rest queued (pause between, shown for N
+      s), drop / rise / slide / fade in, sweep of light, time-left bar,
+      the chatter's message; sounds per event (five built in, made in
+      code, or any file: WAV read directly, others through FFmpeg) on the
+      source's own mixer channel (volume, monitoring, tracks like any
+      channel). Goal: subs (gifts and memberships count), follows or bits
+      toward a target, the count saved with the scene; Add / Take away /
+      Start over buttons; test alerts never count. Ticker: the latest
+      events in a row, newest on the right, fading the oldest. Widget test
+      buttons reach only the widgets (the chat's only the chat). Tested
+      with the scripted Twitch chat at 60 fps: alerts queued and shown in
+      turn, their sounds in a recording with the other channels muted
+      (~1 s every 6.5 s, silence between), the goal counting 1 + 5 + 1 + 5
+      and saving, the ticker scrolling; frames of all three in every style
+      checked (`widget_shots`)
+- [x] Stream Timer and Now Playing (Add Source), in the same styles.
+      Timer: a countdown (Start / pause, Reset, a minute more or less; it
+      keeps running across restarts, since it's saved as "running since"
+      and shows its own words at zero) or the time since going live
+      (optionally hidden while offline). Now Playing: the song Windows'
+      media controls show (Spotify, browsers, other players; no sign-in):
+      title, artist, cover, progress, sliding in when the song changes,
+      optionally hidden while paused; read once a second only while a
+      source asks (`core::now_playing`). Tested: the countdown, uptime and
+      end text in a running instance; the media session read with its
+      cover and length; frames in every style
+- [x] Chat profile pictures and badge images (Multistream Chat options):
+      the chatter's picture in place of the role icon (YouTube sends it;
+      Twitch's from api.ivr.fi, Kick's from kick.com, looked up once per
+      chatter), Twitch's own badge images before the name (the Chat
+      panel's set, else the global one). Tested: real lookups, frames in
+      every style
+- [ ] Kick: Kicks gifts and pinned messages (their chat events aren't
+      documented: log unknown ones to capture real examples first);
+      pinned messages on Twitch / YouTube
 - [x] ISO recordings: a scene's right-click menu → "Record separately
       (ISO)" (scene card shows an ISO badge). While recording, each such
       scene is also drawn into its own canvas (whatever is on Program),

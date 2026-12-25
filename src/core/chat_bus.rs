@@ -30,6 +30,43 @@ static SUBSCRIBERS: Mutex<Vec<Sender<BusItem>>> = Mutex::new(Vec::new());
 #[allow(clippy::type_complexity)]
 static THIRD: Mutex<Option<(Arc<EmoteMap>, Arc<EmoteMap>, bool)>> = Mutex::new(None);
 
+/// Twitch's badge images ("set/version" → (url, title)), shared by the
+/// Chat panel; until then, the global ones (asked once).
+static BADGES: Mutex<Option<Arc<chat_extras::Badges>>> = Mutex::new(None);
+static BADGES_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_badges(b: &chat_extras::Badges) {
+    if !b.is_empty() {
+        if let Ok(mut g) = BADGES.lock() {
+            *g = Some(Arc::new(b.clone()));
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn badges_for_test(b: chat_extras::Badges) {
+    BADGES_ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut g) = BADGES.lock() {
+        *g = Some(Arc::new(b));
+    }
+}
+
+pub fn badges() -> Option<Arc<chat_extras::Badges>> {
+    let b = BADGES.lock().ok().and_then(|g| g.clone());
+    if b.is_none() && !BADGES_ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        std::thread::spawn(|| {
+            let global = chat_extras::badges("", None);
+            if let Ok(mut g) = BADGES.lock() {
+                if g.is_none() && !global.is_empty() {
+                    *g = Some(Arc::new(global));
+                }
+            }
+            super::chat_images::bump_generation();
+        });
+    }
+    b
+}
+
 /// Receive everything from now on (until the receiver is dropped).
 pub fn subscribe() -> Receiver<BusItem> {
     let (tx, rx) = channel();

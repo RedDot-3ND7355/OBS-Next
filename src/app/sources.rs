@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::core::capture::CaptureKind;
+use crate::core::chat_overlay::widgets::WidgetKind;
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::*;
 use egui::{
@@ -19,10 +20,15 @@ enum NewSource {
     Image,
     InputOverlay,
     Chat,
+    Alerts,
+    Goal,
+    Ticker,
+    Timer,
+    NowPlaying,
 }
 
 impl NewSource {
-    const ALL: [NewSource; 7] = [
+    const ALL: [NewSource; 12] = [
         NewSource::Display,
         NewSource::Window,
         NewSource::Camera,
@@ -30,6 +36,11 @@ impl NewSource {
         NewSource::Image,
         NewSource::InputOverlay,
         NewSource::Chat,
+        NewSource::Alerts,
+        NewSource::Goal,
+        NewSource::Ticker,
+        NewSource::Timer,
+        NewSource::NowPlaying,
     ];
 
     fn label(self) -> &'static str {
@@ -41,6 +52,11 @@ impl NewSource {
             NewSource::Image => "Image",
             NewSource::InputOverlay => "Input Overlay",
             NewSource::Chat => "Multistream Chat",
+            NewSource::Alerts => "Alerts Box",
+            NewSource::Goal => "Goal Bar",
+            NewSource::Ticker => "Events Ticker",
+            NewSource::Timer => "Stream Timer",
+            NewSource::NowPlaying => "Now Playing",
         }
     }
 
@@ -53,6 +69,11 @@ impl NewSource {
             NewSource::Image => Icon::Image,
             NewSource::InputOverlay => Icon::Gamepad,
             NewSource::Chat => Icon::Chat,
+            NewSource::Alerts => Icon::Bell,
+            NewSource::Goal => Icon::Sliders,
+            NewSource::Ticker => Icon::Layers,
+            NewSource::Timer => Icon::Clock,
+            NewSource::NowPlaying => Icon::Music,
         }
     }
 }
@@ -166,6 +187,13 @@ fn kind_style(kind: &CaptureKind) -> (Icon, Color32) {
         CaptureKind::Group { .. } => (Icon::Folder, ACCENT),
         CaptureKind::InputOverlay { .. } => (Icon::Gamepad, TEAL),
         CaptureKind::Chat { .. } => (Icon::Chat, VIOLET),
+        CaptureKind::Widget { config } => match config.kind {
+            WidgetKind::Alerts => (Icon::Bell, VIOLET),
+            WidgetKind::Goal => (Icon::Sliders, VIOLET),
+            WidgetKind::Ticker => (Icon::Layers, VIOLET),
+            WidgetKind::Timer => (Icon::Clock, VIOLET),
+            WidgetKind::NowPlaying => (Icon::Music, VIOLET),
+        },
     }
 }
 
@@ -1006,6 +1034,11 @@ impl ObsNextApp {
                     NewSource::Image => CaptureSource::image(name, ""),
                     NewSource::InputOverlay => CaptureSource::input_overlay(name),
                     NewSource::Chat => CaptureSource::chat(name),
+                    NewSource::Alerts => CaptureSource::widget(name, WidgetKind::Alerts),
+                    NewSource::Goal => CaptureSource::widget(name, WidgetKind::Goal),
+                    NewSource::Ticker => CaptureSource::widget(name, WidgetKind::Ticker),
+                    NewSource::Timer => CaptureSource::widget(name, WidgetKind::Timer),
+                    NewSource::NowPlaying => CaptureSource::widget(name, WidgetKind::NowPlaying),
                 };
                 let id = source.id;
                 if source.kind.is_local() {

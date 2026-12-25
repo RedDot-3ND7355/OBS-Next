@@ -66,6 +66,8 @@ struct Cache {
     /// Pronoun id → "He/Him".
     pronoun_names: Option<HashMap<String, (String, String, bool)>>,
     names_asked: bool,
+    /// Avatars: "t:login" / "k:slug" → picture URL ("" none), None while asking.
+    avatars: HashMap<String, Option<String>>,
 }
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
@@ -74,6 +76,22 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)
+}
+
+/// Tests: an image and a chatter's picture, as if loaded.
+#[cfg(test)]
+pub fn put(url: &str, frame: Frame, avatar_of: Option<&str>) {
+    with(|c| {
+        c.slots.insert(url.to_string(), Slot::Ready(Arc::new(Anim { frames: vec![frame], total: 0.0 })));
+        if let Some(key) = avatar_of {
+            c.avatars.insert(key.to_string(), Some(url.to_string()));
+        }
+    });
+}
+
+/// Something cards wait for arrived (draw them again).
+pub fn bump_generation() {
+    GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
 fn with<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
@@ -222,6 +240,47 @@ fn get_json(url: &str) -> Option<serde_json::Value> {
     r.ok().then(|| r.json())
 }
 
+/// A chatter's picture URL, once known (`Some("")`: none). Twitch from
+/// api.ivr.fi (public), Kick from its channel page; YouTube sends it with
+/// each message. Looked up once per chatter.
+pub fn avatar(platform: super::chat::Platform, login: &str) -> Option<String> {
+    use super::chat::Platform;
+    let login = login.to_lowercase();
+    let prefix = match platform {
+        Platform::Twitch => "t",
+        Platform::Kick => "k",
+        Platform::YouTube => return Some(String::new()),
+    };
+    if login.is_empty() || !login.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Some(String::new());
+    }
+    let key = format!("{prefix}:{login}");
+    let ask = with(|c| match c.avatars.get(&key) {
+        Some(known) => Err(known.clone()),
+        None if c.avatars.len() > 5000 => Err(Some(String::new())),
+        None => {
+            c.avatars.insert(key.clone(), None);
+            Ok(())
+        }
+    });
+    if let Err(known) = ask {
+        return known;
+    }
+    std::thread::spawn(move || {
+        let url = match platform {
+            Platform::Twitch => get_json(&format!("https://api.ivr.fi/v2/twitch/user?login={login}"))
+                .and_then(|v| v[0]["logo"].as_str().map(str::to_string))
+                // The small size (70 px) is plenty.
+                .map(|u| u.replace("-300x300.", "-70x70."))
+                .unwrap_or_default(),
+            _ => super::chat::kick_avatar(&login.replace('_', "-")).unwrap_or_default(),
+        };
+        with(|c| c.avatars.insert(key, Some(url)));
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+    });
+    None
+}
+
 /// A Twitch chatter's pronouns ("She/Her"), once known; `Some("")` when
 /// they haven't set any.
 pub fn pronouns(login: &str) -> Option<String> {
@@ -302,4 +361,26 @@ pub fn pronouns(login: &str) -> Option<String> {
         });
     }
     known.flatten()
+}
+
+#[cfg(test)]
+mod avatar_tests {
+    /// Looks up two public accounts' pictures (network).
+    #[test]
+    #[ignore]
+    fn looks_up_avatars() {
+        use crate::core::chat::Platform;
+        for (p, login) in [(Platform::Twitch, "twitch"), (Platform::Kick, "kick")] {
+            let mut url = super::avatar(p, login);
+            for _ in 0..100 {
+                if url.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                url = super::avatar(p, login);
+            }
+            let url = url.unwrap_or_default();
+            println!("{p:?}: found {}, https {}", !url.is_empty(), url.starts_with("https://"));
+        }
+    }
 }

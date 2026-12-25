@@ -161,6 +161,13 @@ fn input_kind(kind: &CaptureKind) -> String {
         CaptureKind::Group { .. } => "group".into(),
         CaptureKind::InputOverlay { .. } => "obs_next_input_overlay".into(),
         CaptureKind::Chat { .. } => "obs_next_chat".into(),
+        CaptureKind::Widget { config } => match config.kind {
+            crate::core::chat_overlay::widgets::WidgetKind::Alerts => "obs_next_alerts".into(),
+            crate::core::chat_overlay::widgets::WidgetKind::Goal => "obs_next_goal".into(),
+            crate::core::chat_overlay::widgets::WidgetKind::Ticker => "obs_next_ticker".into(),
+            crate::core::chat_overlay::widgets::WidgetKind::Timer => "obs_next_timer".into(),
+            crate::core::chat_overlay::widgets::WidgetKind::NowPlaying => "obs_next_now_playing".into(),
+        },
     }
 }
 

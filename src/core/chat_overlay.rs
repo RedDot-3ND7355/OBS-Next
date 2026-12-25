@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+pub mod widgets;
+
 // ---- Settings ------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -143,6 +145,10 @@ pub struct ChatOverlayConfig {
     /// "name:tag, name2:tag2".
     pub custom_tags: String,
     pub pronouns: bool,
+    /// The chatter's picture in place of the role icon.
+    pub avatars: bool,
+    /// Twitch's badge images before the name.
+    pub badge_images: bool,
 
     pub max_messages: u32,
     /// Seconds (0: stay).
@@ -189,6 +195,15 @@ pub struct ChatOverlayConfig {
     pub t_raid: String,
     pub t_redeem: String,
     pub t_money: String,
+
+    /// Used by the events ticker (`widgets`), never saved: events without
+    /// the chatter's words.
+    #[serde(skip)]
+    pub compact: bool,
+    /// Used by the alerts box and ticker (`widgets`), never saved: take the
+    /// widgets' test buttons ("w:test_…"), not the chat's.
+    #[serde(skip)]
+    pub widget: bool,
 }
 
 impl Default for ChatOverlayConfig {
@@ -240,6 +255,8 @@ impl Default for ChatOverlayConfig {
             tier_tags: true,
             custom_tags: String::new(),
             pronouns: false,
+            avatars: false,
+            badge_images: false,
             max_messages: 20,
             hide_after: 0,
             max_lines: 0,
@@ -281,6 +298,8 @@ impl Default for ChatOverlayConfig {
             t_raid: "is raiding with {amount} viewers!".into(),
             t_redeem: "redeemed {reward}".into(),
             t_money: "sent {amount}!".into(),
+            compact: false,
+            widget: false,
         }
     }
 }
@@ -394,6 +413,9 @@ struct Entry {
     pos: Option<(f32, f32)>,
     /// Fading out since.
     leaving: Option<(Instant, f32)>,
+    /// The picture the platform sent ("": look it up), and Twitch's badges.
+    avatar: String,
+    badges: Vec<String>,
 }
 
 /// A drawn card.
@@ -561,6 +583,8 @@ fn entry(m: &ChatMessage, cfg: &ChatOverlayConfig, test: bool) -> Option<Entry> 
         card: None,
         pos: None,
         leaving: None,
+        avatar: m.extra.avatar.clone(),
+        badges: if m.platform == Platform::Twitch { m.badges.clone() } else { Vec::new() },
     };
     match ev {
         Some(ev) => {
@@ -600,8 +624,13 @@ fn entry(m: &ChatMessage, cfg: &ChatOverlayConfig, test: bool) -> Option<Entry> 
                 // Other platform events: their own words.
                 _ => m.text.split(" — ").next().unwrap_or_default().to_string(),
             };
-            e.text = text;
-            e.emotes = emotes;
+            if cfg.compact {
+                e.text = String::new();
+                e.emotes = Vec::new();
+            } else {
+                e.text = text;
+                e.emotes = emotes;
+            }
             e.kind = Kind::Event(ev);
         }
         None => {
@@ -647,6 +676,8 @@ fn feed_entry(f: &super::eventsub::FeedEvent, cfg: &ChatOverlayConfig) -> Option
         card: None,
         pos: None,
         leaving: None,
+        avatar: String::new(),
+        badges: Vec::new(),
     })
 }
 
@@ -1072,8 +1103,86 @@ fn text(img: &mut Img, fonts: &Fonts, s: &str, x: f32, baseline: f32, size: f32,
     end + ox
 }
 
+/// An image in a rounded square (`r` = half the size: a circle).
+fn rounded_image(img: &mut Img, f: &chat_images::Frame, x: f32, y: f32, s: f32, r: f32) {
+    let n = s.ceil() as usize;
+    if n == 0 {
+        return;
+    }
+    let mut t = Img::new(n, n);
+    t.image(f, 0.0, 0.0, s, s, 1.0);
+    let rr = r.min(s / 2.0);
+    for py in 0..n {
+        for px in 0..n {
+            let qx = (px as f32 + 0.5 - s / 2.0).abs() - (s / 2.0 - rr);
+            let qy = (py as f32 + 0.5 - s / 2.0).abs() - (s / 2.0 - rr);
+            let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - rr;
+            let k = (0.5 - d).clamp(0.0, 1.0);
+            for c in t.px[py * n + px].iter_mut() {
+                *c *= k;
+            }
+        }
+    }
+    img.blit(&t, x, y, 1.0);
+}
+
+/// A chatter's picture, if shown and loaded (`waiting` while it loads).
+fn avatar_of(e: &Entry, waiting: &mut bool) -> Option<Arc<chat_images::Anim>> {
+    let url = if e.avatar.is_empty() {
+        match chat_images::avatar(e.platform, &e.login) {
+            Some(u) => u,
+            None => {
+                *waiting = true;
+                return None;
+            }
+        }
+    } else {
+        e.avatar.clone()
+    };
+    if url.is_empty() {
+        return None;
+    }
+    match chat_images::get(&url) {
+        Ok(Some(a)) => Some(a),
+        Ok(None) => {
+            *waiting = true;
+            None
+        }
+        Err(()) => None,
+    }
+}
+
+/// Twitch's badge images for a chatter, those loaded (`waiting` for the rest).
+fn badge_images(e: &Entry, waiting: &mut bool) -> Vec<Arc<chat_images::Anim>> {
+    if e.badges.is_empty() {
+        return Vec::new();
+    }
+    let Some(set) = super::chat_bus::badges() else {
+        *waiting = true;
+        return Vec::new();
+    };
+    e.badges
+        .iter()
+        .filter_map(|b| set.get(b))
+        .filter_map(|(url, _)| match chat_images::get(url) {
+            Ok(Some(a)) => Some(a),
+            Ok(None) => {
+                *waiting = true;
+                None
+            }
+            Err(()) => None,
+        })
+        .take(4)
+        .collect()
+}
+
 fn icon_into(img: &mut Img, kind: Kind, x: f32, y: f32, size: f32, color: Rgba, glow: Option<(Rgba, f32)>) {
-    let paths = draw::parse_path(icon(kind));
+    path_into(img, icon(kind), x, y, size, color, glow)
+}
+
+/// A stroked 24-unit SVG path, `size` px, with an optional glow.
+fn path_into(img: &mut Img, d: &str, x: f32, y: f32, size: f32, color: Rgba, glow: Option<(Rgba, f32)>) {
+    let paths = draw::parse_path(d);
     let pad = glow.map_or(2.0, |g| g.1 * 2.0 + 2.0).ceil();
     let ox = (x - pad).floor();
     let oy = (y - pad).floor();
@@ -1097,9 +1206,13 @@ fn build_card(e: &Entry, look: &Look, fonts: &Fonts, avail: f32) -> Card {
     let z = look.z;
     let style = cfg.style;
     let halo = style == CardStyle::Halo;
-    let tile = halo && cfg.icons;
-    let inline_icon = !halo && cfg.icons;
     let event = matches!(e.kind, Kind::Event(_));
+    let mut waiting = false;
+    let pic = if cfg.avatars && !event { avatar_of(e, &mut waiting) } else { None };
+    let tile = halo && (cfg.icons || pic.is_some());
+    let inline_pic = pic.is_some() && !tile;
+    let inline_icon = !halo && cfg.icons && !inline_pic;
+    let badge_imgs = if cfg.badge_images && !event { badge_images(e, &mut waiting) } else { Vec::new() };
     let a = look.accent(e);
     let g = if halo { look.glow } else { 0.0 };
     let minimal = style == CardStyle::Minimal;
@@ -1118,7 +1231,6 @@ fn build_card(e: &Entry, look: &Look, fonts: &Fonts, avail: f32) -> Card {
     let tile_s = 40.0 * z;
     let gap = 12.0 * z;
     let lead = if tile { tile_s + gap } else { 0.0 };
-    let mut waiting = false;
 
     // Header pieces.
     let name = if cfg.uppercase { e.name.to_uppercase() } else { e.name.clone() };
@@ -1160,7 +1272,16 @@ fn build_card(e: &Entry, look: &Look, fonts: &Fonts, avail: f32) -> Card {
     };
     let time = format!("{:02}:{:02}", e.time.0, e.time.1);
     let time_w = if cfg.timestamps { fonts.width(&time, small, false) } else { 0.0 };
-    let icon_w = if inline_icon { name_size * 1.15 + 6.0 * z } else { 0.0 };
+    let av_s = (name_size * 1.4).round();
+    let icon_w = if inline_pic {
+        av_s + 7.0 * z
+    } else if inline_icon {
+        name_size * 1.15 + 6.0 * z
+    } else {
+        0.0
+    };
+    let badge_s = (name_size * 1.05).round();
+    let icon_w = icon_w + badge_imgs.len() as f32 * (badge_s + 4.0 * z) + if badge_imgs.is_empty() { 0.0 } else { 2.0 * z };
     let hgap = 8.0 * z;
     let name_w = fonts.width(&name, name_size, true);
     let pron_w = if pron.is_empty() { 0.0 } else { fonts.width(&pron, small, false) + hgap };
@@ -1215,7 +1336,7 @@ fn build_card(e: &Entry, look: &Look, fonts: &Fonts, avail: f32) -> Card {
     let head_w = head_line.as_ref().map_or(0.0, |h| fonts.width(h, text_size, true));
     let body_h: f32 = if ps.is_empty() { 0.0 } else { lines.heights.iter().sum() };
     let head_h = if head_line.is_some() { line_h } else { 0.0 };
-    let header_h = (name_size * 1.35).max(small * 1.6);
+    let header_h = (name_size * 1.35).max(small * 1.6).max(if inline_pic { av_s } else { 0.0 });
     let gap_hb = 4.0 * z;
 
     let content_w = match cfg.card_width {
@@ -1282,7 +1403,15 @@ fn build_card(e: &Entry, look: &Look, fonts: &Fonts, avail: f32) -> Card {
 
     // Tile and icon.
     let tglow = |rad: f32| if g > 0.0 { Some((alpha(a, 0.85 * g), rad)) } else { None };
-    if tile {
+    if let (true, Some(an)) = (tile, &pic) {
+        let (tx, ty) = (x0 + pl, y0 + pt);
+        let r = tile_s / 2.0;
+        if g > 0.0 {
+            img.rrect_glow(tx, ty, tile_s, tile_s, r, 14.0 * z, alpha(a, 0.5 * g));
+        }
+        rounded_image(&mut img, an.at(0.0), tx, ty, tile_s, r);
+        img.rrect_stroke(tx, ty, tile_s, tile_s, r, 1.5 * z, alpha(a, 0.8));
+    } else if tile {
         let (tx, ty) = (x0 + pl, y0 + pt);
         let tr = 12.0 * z;
         if g > 0.0 {
@@ -1310,6 +1439,23 @@ fn build_card(e: &Entry, look: &Look, fonts: &Fonts, avail: f32) -> Card {
         let s = name_size * 1.15;
         icon_into(&mut img, e.kind, x, y0 + pt + (header_h - s) / 2.0, s, a, shadow(a));
         x += s + 6.0 * z;
+    }
+    if let (true, Some(an)) = (inline_pic, &pic) {
+        let ay = y0 + pt + (header_h - av_s) / 2.0;
+        rounded_image(&mut img, an.at(0.0), x, ay, av_s, av_s / 2.0);
+        if !minimal {
+            img.rrect_stroke(x, ay, av_s, av_s, av_s / 2.0, z.max(1.0), alpha(a, 0.7));
+        }
+        x += av_s + 7.0 * z;
+    }
+    for an in &badge_imgs {
+        let f = an.at(0.0);
+        let bw = (badge_s * f.w as f32 / f.h.max(1) as f32).min(badge_s * 2.0);
+        img.image(f, x, y0 + pt + (header_h - badge_s) / 2.0, bw, badge_s, 1.0);
+        x += badge_s + 4.0 * z;
+    }
+    if !badge_imgs.is_empty() {
+        x += 2.0 * z;
     }
     let room = content_w - icon_w - extras_w - if time_w > 0.0 { time_w + hgap } else { 0.0 };
     let shown_name = fonts.fit(&name, name_size, true, room.max(30.0 * z));
@@ -1539,6 +1685,12 @@ impl Feed {
                 }
             }
             BusItem::Test(kind) => {
+                // The chat takes its own tests, the widgets theirs.
+                let kind = match (self.cfg.widget, kind.strip_prefix("w:")) {
+                    (true, Some(k)) => k.to_string(),
+                    (false, None) => kind,
+                    _ => return,
+                };
                 if kind == "test_clear" {
                     self.entries.clear();
                 } else if let Some(m) = test_message(&kind) {
@@ -1828,8 +1980,18 @@ pub fn run(
     frame: Arc<Mutex<CapturedFrame>>,
     stop: Arc<AtomicBool>,
 ) {
+    run_with(move || shared.lock().ok().map(|c| c.clone()), frame, stop)
+}
+
+/// The chat's loop, with its settings from `settings` (the events ticker
+/// runs it with settings made from its own).
+fn run_with(
+    mut settings: impl FnMut() -> Option<ChatOverlayConfig>,
+    frame: Arc<Mutex<CapturedFrame>>,
+    stop: Arc<AtomicBool>,
+) {
     let rx = chat_bus::subscribe();
-    let Some(cfg) = shared.lock().ok().map(|c| c.clone()) else {
+    let Some(cfg) = settings() else {
         return;
     };
     let mut feed = Feed::new(cfg);
@@ -1865,7 +2027,7 @@ pub fn run(
             feed.take(item);
             dirty = true;
         }
-        if let Some(cfg) = shared.lock().ok().map(|c| c.clone()) {
+        if let Some(cfg) = settings() {
             if cfg != feed.cfg {
                 feed.configure(cfg);
                 dirty = true;
