@@ -127,6 +127,27 @@ enum Change {
 }
 
 impl ObsNextApp {
+    /// The source whose properties show it live (a Multistream Chat).
+    pub(super) fn props_preview(&self) -> Option<u64> {
+        let w = self.props_window.as_ref()?;
+        if w.container.is_some() {
+            return None;
+        }
+        self.source_by_id_ref(w.source_id)
+            .filter(|s| matches!(s.kind, CaptureKind::Chat { .. }))
+            .map(|s| s.id)
+    }
+
+    fn source_by_id_ref(&self, id: u64) -> Option<&CaptureSource> {
+        self.compositor
+            .scenes
+            .iter()
+            .chain(self.compositor.groups.iter())
+            .flat_map(|s| s.items.iter())
+            .map(|it| &it.source)
+            .find(|s| s.id == id)
+    }
+
     fn source_by_id(&mut self, id: u64) -> Option<&mut CaptureSource> {
         self.compositor
             .scenes
@@ -168,6 +189,7 @@ impl ObsNextApp {
         let title = source.name.clone();
         // Native sources (display capture): settings + GPU filters, local.
         let native = !source.is_plugin();
+        let is_chat = matches!(source.kind, CaptureKind::Chat { .. });
         let running = native || source.active;
         let filter_types: Vec<(String, String)> = if native {
             crate::core::native_filters::NATIVE_FILTERS
@@ -236,6 +258,14 @@ impl ObsNextApp {
         let mut open = true;
         let mut changes: Vec<Change> = Vec::new();
         let max_h = (ctx.screen_rect().height() - 160.0).max(240.0);
+        let preview = if is_chat {
+            self.canvas_shown.set(true);
+            self.engine
+                .as_ref()
+                .and_then(|e| e.iso_preview(&format!("props:{id}")))
+        } else {
+            None
+        };
         egui::Window::new(RichText::new(format!("Properties — {title}")).font(font_sb(16.0)))
             .id(egui::Id::new(("props_window", id)))
             .open(&mut open)
@@ -265,6 +295,7 @@ impl ObsNextApp {
                     &sheet,
                     max_h,
                     &mut changes,
+                    preview,
                 );
             });
 
@@ -293,6 +324,12 @@ impl ObsNextApp {
                                     source.set_input_overlay(next);
                                 }
                             }
+                            None if native && matches!(source.kind, CaptureKind::Chat { .. }) => {
+                                if let CaptureKind::Chat { config } = &source.kind {
+                                    let next = config.with_settings(&v);
+                                    source.set_chat(next);
+                                }
+                            }
                             None if native => {
                                 let index =
                                     v.get("monitor").and_then(|m| m.as_u64()).unwrap_or(0) as u32;
@@ -312,6 +349,11 @@ impl ObsNextApp {
                             Some(f) => source.set_filter_settings(f, v),
                         }
                         refresh = !native; // plugin visibility may depend on values
+                    }
+                    Change::Button(name)
+                        if native && matches!(source.kind, CaptureKind::Chat { .. }) =>
+                    {
+                        crate::core::chat_overlay::test(&name)
                     }
                     Change::Button(name) => plugin_runtime::press_button(id, w.selected, &name),
                     Change::AddFilter(tid, name) => {
@@ -545,6 +587,7 @@ impl ObsNextApp {
                     &sheet,
                     max_h,
                     &mut changes,
+                    None,
                 );
             });
 
@@ -793,6 +836,7 @@ fn sheet_ui(
     sheet: &Option<Sheet>,
     max_h: f32,
     changes: &mut Vec<Change>,
+    preview: Option<(egui::TextureId, (u32, u32))>,
 ) {
     ui.horizontal_top(|ui| {
         // ---- Left: source + filter chain ----
@@ -883,6 +927,22 @@ fn sheet_ui(
                         w.add_filter = None;
                     }
                 }
+            }
+            // A live look at the source (Multistream Chat).
+            if let Some((tex, (pw, ph))) = preview {
+                ui.add_space(14.0);
+                ui.label(RichText::new("PREVIEW").font(font_sb(10.5)).color(MUTED));
+                let aspect = pw.max(1) as f32 / ph.max(1) as f32;
+                let width = 210.0f32.min(340.0 * aspect);
+                let size = vec2(width, width / aspect);
+                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                ui.painter().rect_filled(rect, 6.0, Color32::from_rgb(10, 14, 23));
+                ui.painter().image(
+                    tex,
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
             }
         });
 
@@ -1025,6 +1085,7 @@ fn native_sheet(source: &CaptureSource, selected: Option<u64>) -> Sheet {
         None if matches!(source.kind, CaptureKind::InputOverlay { .. }) => {
             input_overlay_sheet(source)
         }
+        None if matches!(source.kind, CaptureKind::Chat { .. }) => chat_sheet(source),
         None => {
             let (index, hide) = match source.kind {
                 CaptureKind::Display { index, hide_cursor } => (index, hide_cursor),
@@ -1209,6 +1270,343 @@ fn input_overlay_sheet(source: &CaptureSource) -> Sheet {
     }
 }
 
+/// Multistream Chat settings: platforms, look, colours, tags, messages,
+/// text, events and test buttons.
+fn chat_sheet(source: &CaptureSource) -> Sheet {
+    use crate::core::chat_overlay::ChatOverlayConfig;
+    use crate::plugin_protocol::ListItem;
+    let CaptureKind::Chat { config } = &source.kind else {
+        return Sheet {
+            props: Vec::new(),
+            settings: json!({}),
+            revision: 0,
+        };
+    };
+    let c: &ChatOverlayConfig = config;
+    let p = |name: &str, label: &str, kind: PropKind| Prop {
+        name: name.into(),
+        label: label.into(),
+        tooltip: String::new(),
+        visible: true,
+        enabled: true,
+        kind,
+    };
+    let hidden = |mut x: Prop, show: bool| {
+        x.visible = show;
+        x
+    };
+    let tip = |mut x: Prop, t: &str| {
+        x.tooltip = t.into();
+        x
+    };
+    let int = |name: &str, label: &str, min: i64, max: i64, step: i64, suffix: &str| {
+        p(
+            name,
+            label,
+            PropKind::Int {
+                min,
+                max,
+                step,
+                slider: true,
+                suffix: suffix.into(),
+            },
+        )
+    };
+    let num = |name: &str, label: &str, min: i64, max: i64, suffix: &str| {
+        p(
+            name,
+            label,
+            PropKind::Int {
+                min,
+                max,
+                step: 1,
+                slider: false,
+                suffix: suffix.into(),
+            },
+        )
+    };
+    let b = |name: &str, label: &str| p(name, label, PropKind::Bool);
+    let color = |name: &str, label: &str| p(name, label, PropKind::Color { alpha: false });
+    let text = |name: &str, label: &str| p(name, label, PropKind::Text { mode: 0 });
+    let list = |name: &str, label: &str, items: &[(&str, &str)]| {
+        p(
+            name,
+            label,
+            PropKind::List {
+                editable: false,
+                format: 3,
+                items: items
+                    .iter()
+                    .map(|(v, l)| ListItem {
+                        label: (*l).into(),
+                        value: json!(v),
+                        disabled: false,
+                    })
+                    .collect(),
+            },
+        )
+    };
+    let group = |name: &str, label: &str, checkable: bool, props: Vec<Prop>| {
+        p(name, label, PropKind::Group { checkable, props })
+    };
+    let button = |name: &str, label: &str| p(name, label, PropKind::Button);
+    let mut fonts: Vec<(&str, &str)> = crate::core::chat_overlay_draw::FONTS
+        .iter()
+        .map(|f| (f.0, f.0))
+        .collect();
+    fonts.push(("Custom file", "Font file…"));
+    let one = c.accent_mode == crate::core::chat_overlay::AccentMode::OneColor;
+    let horizontal = c.flow == crate::core::chat_overlay::Flow::Horizontal;
+    let halo = c.style == crate::core::chat_overlay::CardStyle::Halo;
+    let mut settings = c.to_settings();
+    settings["_about"] = json!(
+        "Chat from the channels in Settings → Chat (Twitch, YouTube and Kick), with \
+         BTTV / FFZ / 7TV emotes when they're on there. Follows and channel point \
+         redemptions need Twitch sign-in (Settings → Chat). Use the test buttons at \
+         the bottom to see every kind of message."
+    );
+    let props = vec![
+        p("_about", "", PropKind::Text { mode: 3 }),
+        group(
+            "g_platforms",
+            "Platforms",
+            false,
+            vec![b("twitch", "Twitch"), b("youtube", "YouTube"), b("kick", "Kick")],
+        ),
+        group(
+            "g_look",
+            "Look",
+            false,
+            vec![
+                list(
+                    "style",
+                    "Style",
+                    &[
+                        ("Halo", "Halo (glowing cards)"),
+                        ("Bubbles", "Bubbles"),
+                        ("Minimal", "Minimal (text only)"),
+                    ],
+                ),
+                list(
+                    "flow",
+                    "Layout",
+                    &[
+                        ("NewestBottom", "Vertical, newest at the bottom"),
+                        ("NewestTop", "Vertical, newest at the top"),
+                        ("Horizontal", "Horizontal, newest on the right"),
+                    ],
+                ),
+                num("width", "Source width", 64, 3840, " px"),
+                num("height", "Source height", 64, 3840, " px"),
+                hidden(
+                    list(
+                        "card_width",
+                        "Card width",
+                        &[("Full", "Full width"), ("Fit", "Fit the message")],
+                    ),
+                    !horizontal,
+                ),
+                hidden(
+                    list(
+                        "align",
+                        "Align cards",
+                        &[("Left", "Left"), ("Right", "Right"), ("Center", "Center")],
+                    ),
+                    !horizontal,
+                ),
+                hidden(int("max_card_width", "Widest card", 120, 1600, 10, " px"), horizontal),
+                int("zoom", "Zoom", 60, 200, 5, "%"),
+                hidden(int("glow", "Glow strength", 0, 100, 5, "%"), halo),
+                int("radius", "Corner roundness", 0, 40, 1, " px"),
+                int("opacity", "Card opacity", 0, 100, 5, "%"),
+                int("transparency", "Chat transparency", 0, 100, 5, "%"),
+                int("tilt_y", "Tilt left / right", -40, 40, 1, "°"),
+                int("tilt_x", "Tilt back / forward", -40, 40, 1, "°"),
+                b("icons", "Role icons"),
+                b("platform", "Platform name"),
+                b("timestamps", "Timestamps"),
+                b("fade", "Fade old messages"),
+                b("animate", "Animate new messages"),
+                tip(
+                    b("smooth", "Smooth scrolling"),
+                    "Turn off for a very fast chat",
+                ),
+            ],
+        ),
+        group(
+            "g_colors",
+            "Colours",
+            false,
+            vec![
+                list(
+                    "accent_mode",
+                    "Accent colours",
+                    &[
+                        ("PerRole", "Per role"),
+                        ("OneColor", "One colour for everything"),
+                        ("ChatterColor", "Each chatter's own colour"),
+                    ],
+                ),
+                hidden(color("accent", "Accent"), one),
+                hidden(color("c_host", "Streamer"), !one),
+                hidden(color("c_mod", "Moderator"), !one),
+                hidden(color("c_vip", "VIP"), !one),
+                hidden(color("c_sub", "Subscriber / member"), !one),
+                hidden(color("c_artist", "Artist"), !one),
+                hidden(color("c_bot", "Bot"), !one),
+                hidden(color("c_viewer", "Viewer"), !one),
+                color("card_color", "Card background"),
+                color("text_color", "Message text"),
+                hidden(b("outline", "Card outline"), halo),
+            ],
+        ),
+        group(
+            "g_tags",
+            "Tags",
+            false,
+            vec![
+                b("tags", "Show role tags"),
+                text("tag_host", "Streamer tag"),
+                text("tag_mod", "Moderator tag"),
+                text("tag_vip", "VIP tag"),
+                text("tag_sub", "Subscriber tag"),
+                text("tag_artist", "Artist tag"),
+                text("tag_bot", "Bot tag"),
+                b("tier_tags", "Tier 2 / Tier 3 tags"),
+                tip(
+                    text("custom_tags", "Custom tags"),
+                    "name:tag, name2:tag2 (an empty role tag hides it)",
+                ),
+                tip(
+                    b("pronouns", "Pronouns (Twitch)"),
+                    "From pronouns.alejo.io, the pronouns chatters set there",
+                ),
+            ],
+        ),
+        group(
+            "g_messages",
+            "Messages",
+            false,
+            vec![
+                int("max_messages", "Messages kept", 1, 100, 1, ""),
+                tip(
+                    int("hide_after", "Hide after", 0, 600, 5, " s"),
+                    "0: messages stay until pushed out",
+                ),
+                tip(
+                    int("max_lines", "Lines per message", 0, 20, 1, ""),
+                    "0: no limit",
+                ),
+                b("hide_commands", "Hide commands (messages starting with !)"),
+                tip(
+                    text("ignored", "Ignored users"),
+                    "Names separated by commas",
+                ),
+                tip(
+                    text("bots", "Bots (shown with the bot tag)"),
+                    "Names separated by commas",
+                ),
+                int("emote_size", "Emote size", 16, 96, 1, " px"),
+                b("giant", "Bigger emotes in emote-only messages"),
+                hidden(int("giant_size", "Big emote size", 32, 220, 2, " px"), c.giant),
+                b("animate_emotes", "Animate GIF emotes"),
+            ],
+        ),
+        group(
+            "g_text",
+            "Text",
+            false,
+            vec![
+                list("font", "Font", &fonts),
+                hidden(
+                    p(
+                        "font_file",
+                        "Font file",
+                        PropKind::Path {
+                            mode: 0,
+                            filter: "Fonts (*.ttf *.otf *.ttc)".into(),
+                            default_path: String::new(),
+                        },
+                    ),
+                    c.font == "Custom file",
+                ),
+                int("name_size", "Name size", 8, 48, 1, " px"),
+                int("text_size", "Message size", 8, 48, 1, " px"),
+                b("uppercase", "Names in capitals"),
+            ],
+        ),
+        group(
+            "g_events",
+            "Events",
+            false,
+            vec![
+                b("events", "Show events"),
+                b("events_only", "Events only (no messages)"),
+                tip(b("ev_follow", "Follows"), "Needs Twitch sign-in"),
+                b("ev_sub", "Subscriptions"),
+                b("ev_gift", "Gifted subs / memberships"),
+                b("ev_cheer", "Cheers"),
+                hidden(num("min_bits", "Smallest cheer shown", 1, 100000, " bits"), c.ev_cheer),
+                b("ev_raid", "Raids"),
+                hidden(num("min_raid", "Smallest raid shown", 1, 100000, " viewers"), c.ev_raid),
+                tip(b("ev_redeem", "Channel point redemptions"), "Needs Twitch sign-in"),
+                b("ev_money", "Super Chats and Super Stickers"),
+                b("ev_member", "New YouTube members"),
+                hidden(color("c_follow", "Follow colour"), !one),
+                hidden(color("c_subev", "Sub / gift / member colour"), !one),
+                hidden(color("c_cheer", "Cheer colour"), !one),
+                hidden(color("c_raid", "Raid colour"), !one),
+                hidden(color("c_redeem", "Redemption colour"), !one),
+                hidden(color("c_money", "Super Chat colour"), !one),
+                tip(
+                    text("t_follow", "Follow text"),
+                    "{name}, {amount}, {months}, {tier}, {reward} are filled in",
+                ),
+                text("t_sub", "Sub text"),
+                text("t_resub", "Resub text"),
+                text("t_gift", "Gift text"),
+                text("t_cheer", "Cheer text"),
+                text("t_raid", "Raid text"),
+                text("t_redeem", "Redemption text"),
+                text("t_money", "Super Chat text"),
+            ],
+        ),
+        group(
+            "g_test",
+            "Test",
+            false,
+            vec![
+                button("test_host", "Streamer"),
+                button("test_mod", "Moderator"),
+                button("test_vip", "VIP"),
+                button("test_sub", "Subscriber"),
+                button("test_artist", "Artist"),
+                button("test_bot", "Bot"),
+                button("test_viewer", "Long message"),
+                button("test_giant", "Emotes only"),
+                button("test_youtube", "YouTube"),
+                button("test_kick", "Kick"),
+                button("test_follow", "Follow"),
+                button("test_sub_event", "Subscription"),
+                button("test_resub", "Resub"),
+                button("test_gift", "Gifted subs"),
+                button("test_cheer", "Cheer"),
+                button("test_raid", "Raid"),
+                button("test_redeem", "Redemption"),
+                button("test_superchat", "Super Chat"),
+                button("test_member", "Member"),
+                button("test_kick_gift", "Kick gift"),
+                button("test_clear", "Clear chat"),
+            ],
+        ),
+    ];
+    Sheet {
+        props,
+        settings,
+        revision: 0,
+    }
+}
+
 /// A layout's value in the Layout list (as `to_settings` writes it).
 fn config_layout_value(l: crate::core::input_overlay::OverlayLayout) -> Value {
     let c = crate::core::input_overlay::InputOverlayConfig {
@@ -1280,6 +1678,66 @@ fn prop_ui(
         }
     };
     match &p.kind {
+        // OBS Next's own sheets: "g_" groups fold (only Look starts open);
+        // a group of buttons only shows them side by side.
+        PropKind::Group {
+            checkable: false,
+            props,
+        } if p.name.starts_with("g_") => {
+            let key = egui::Id::new(("props_fold", &p.name));
+            let mut open = ui
+                .ctx()
+                .data(|d| d.get_temp::<bool>(key))
+                .unwrap_or(p.name == "g_look");
+            let head = ui
+                .horizontal(|ui| {
+                    let chevron = if open { Icon::ChevronDown } else { Icon::ChevronRight };
+                    widgets::icon(ui, chevron, 14.0, TEXT_DIM);
+                    ui.label(RichText::new(&p.label).font(font_sb(13.5)).color(TEXT));
+                })
+                .response;
+            let head = ui
+                .interact(head.rect, key.with("head"), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if head.clicked() {
+                open = !open;
+                ui.ctx().data_mut(|d| d.insert_temp(key, open));
+            }
+            ui.end_row();
+            if open {
+                if props.iter().all(|q| matches!(q.kind, PropKind::Button)) {
+                    // Three to a row, fixed size (a wrapping row inside the
+                    // grid is measured as one very tall cell).
+                    ui.label("");
+                    egui::Grid::new(key.with("buttons"))
+                        .num_columns(3)
+                        .spacing(vec2(6.0, 6.0))
+                        .show(ui, |ui| {
+                            for (i, q) in props.iter().enumerate() {
+                                let b = egui::Button::new(
+                                    RichText::new(&q.label).font(font_sb(12.0)),
+                                );
+                                if ui
+                                    .add_enabled_ui(q.enabled, |ui| ui.add_sized(vec2(108.0, 26.0), b))
+                                    .inner
+                                    .clicked()
+                                {
+                                    changes.push(Change::Button(q.name.clone()));
+                                }
+                                if i % 3 == 2 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                    ui.end_row();
+                } else {
+                    for inner in props {
+                        prop_ui(ui, inner, s, dirty, changes);
+                    }
+                }
+            }
+            return;
+        }
         PropKind::Group { checkable, props } => {
             ui.end_row();
             let mut on = s.get(&p.name).and_then(|v| v.as_bool()).unwrap_or(true);

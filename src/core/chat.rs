@@ -67,6 +67,15 @@ pub struct Extra {
     pub first: bool,
     /// Bits cheered with it.
     pub bits: u32,
+    /// Events: months subscribed, subs gifted, raiders (whichever applies).
+    pub months: u32,
+    pub amount: u32,
+    /// Events: "Tier 1/2/3", "Prime"; a Super Chat's amount ("$20.00").
+    pub tier: String,
+    /// Events: the chatter's own words (without the platform's text).
+    pub said: String,
+    /// One of the subs of a gift bundle (the bundle has its own event).
+    pub in_bundle: bool,
 }
 
 /// An emote inside a message's text: its byte range there, its name and
@@ -177,9 +186,13 @@ impl Drop for ChatClient {
     }
 }
 
-/// Where chat events arrive (one receiver for every connection).
+/// Where chat events arrive (one receiver for every connection). The
+/// Multistream Chat sources see each one first (`chat_bus`).
 pub fn events() -> (Sender<ChatEvent>, Receiver<ChatEvent>) {
-    channel()
+    let (tx_raw, rx_raw) = channel();
+    let (tx, rx) = channel();
+    super::chat_bus::tee(rx_raw, tx);
+    (tx_raw, rx)
 }
 
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
@@ -357,6 +370,23 @@ fn parse_irc(line: &str) -> Option<ChatEvent> {
         reply: tag("reply-parent-display-name")
             .filter(|n| !n.is_empty())
             .map(|n| (n, tag("reply-parent-msg-body").unwrap_or_default())),
+        months: tag("msg-param-cumulative-months")
+            .or_else(|| tag("msg-param-months"))
+            .and_then(|m| m.parse().ok())
+            .unwrap_or(0),
+        amount: tag("msg-param-mass-gift-count")
+            .or_else(|| tag("msg-param-viewerCount"))
+            .and_then(|m| m.parse().ok())
+            .unwrap_or(0),
+        tier: match tag("msg-param-sub-plan").as_deref() {
+            Some("Prime") => "Prime".into(),
+            Some("2000") => "Tier 2".into(),
+            Some("3000") => "Tier 3".into(),
+            Some(_) => "Tier 1".into(),
+            None => String::new(),
+        },
+        in_bundle: tag("msg-param-community-gift-id").is_some_and(|g| !g.is_empty())
+            && tag("msg-id").as_deref() == Some("subgift"),
         ..Default::default()
     };
     let (text, event, emotes) = match command {
@@ -375,6 +405,7 @@ fn parse_irc(line: &str) -> Option<ChatEvent> {
                 (text.to_string(), false, twitch_emotes(&emote_tag, text, 0))
             } else {
                 let system = tag("system-msg").unwrap_or_default();
+                extra.said = text.to_string();
                 if text.is_empty() {
                     (system, true, Vec::new())
                 } else {
@@ -574,8 +605,16 @@ fn kick_session(
                 }
             }
             "App\\Events\\SubscriptionEvent" | "App\\Events\\GiftedSubscriptionsEvent" => {
+                let gifted = event.contains("Gifted");
                 ChatMessage {
-                    extra: Default::default(),
+                    extra: Extra {
+                        kind: if gifted { "kickgift" } else { "kicksub" }.into(),
+                        months: data["months"].as_u64().unwrap_or(0) as u32,
+                        amount: data["gifted_usernames"]
+                            .as_array()
+                            .map_or(0, |a| a.len() as u32),
+                        ..Default::default()
+                    },
                     platform: Platform::Kick,
                     user: data["username"]
                         .as_str()

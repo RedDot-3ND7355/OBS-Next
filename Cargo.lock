@@ -2636,7 +2636,7 @@ dependencies = [
 
 [[package]]
 name = "obs-next"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "ab_glyph",
  "cpal",

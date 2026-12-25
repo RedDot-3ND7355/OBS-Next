@@ -44,6 +44,12 @@ pub enum CaptureKind {
         #[serde(default)]
         config: super::input_overlay::InputOverlayConfig,
     },
+    /// Twitch, YouTube and Kick chat in one feed, drawn by OBS Next (see
+    /// `chat_overlay`).
+    Chat {
+        #[serde(default)]
+        config: super::chat_overlay::ChatOverlayConfig,
+    },
 }
 
 impl CaptureKind {
@@ -58,6 +64,7 @@ impl CaptureKind {
             CaptureKind::Scene { .. } => "Scene",
             CaptureKind::Group { .. } => "Group",
             CaptureKind::InputOverlay { .. } => "Input Overlay",
+            CaptureKind::Chat { .. } => "Multistream Chat",
         }
     }
 
@@ -65,7 +72,9 @@ impl CaptureKind {
     pub fn is_local(&self) -> bool {
         matches!(
             self,
-            CaptureKind::Display { .. } | CaptureKind::InputOverlay { .. }
+            CaptureKind::Display { .. }
+                | CaptureKind::InputOverlay { .. }
+                | CaptureKind::Chat { .. }
         )
     }
 }
@@ -226,6 +235,7 @@ pub struct CaptureSource {
     /// Input Overlay: the settings its running thread draws with (changes
     /// apply on its next frame, without restarting it).
     overlay_config: Option<Arc<Mutex<super::input_overlay::InputOverlayConfig>>>,
+    chat_config: Option<Arc<Mutex<super::chat_overlay::ChatOverlayConfig>>>,
 }
 
 impl CaptureSource {
@@ -243,6 +253,7 @@ impl CaptureSource {
             stop_flag: None,
             window_fx: None,
             overlay_config: None,
+            chat_config: None,
         }
     }
 
@@ -378,6 +389,34 @@ impl CaptureSource {
         )
     }
 
+    /// A new Multistream Chat.
+    pub fn chat(name: impl Into<String>) -> Self {
+        Self::with_kind(
+            name.into(),
+            CaptureKind::Chat {
+                config: Default::default(),
+            },
+        )
+    }
+
+    /// Multistream Chat: new settings (redraws with them right away).
+    pub fn set_chat(&mut self, config: super::chat_overlay::ChatOverlayConfig) {
+        let CaptureKind::Chat { config: c } = &mut self.kind else {
+            return;
+        };
+        if *c == config {
+            return;
+        }
+        *c = config.clone();
+        if self.active {
+            if let Some(shared) = &self.chat_config {
+                if let Ok(mut current) = shared.lock() {
+                    *current = config;
+                }
+            }
+        }
+    }
+
     /// Input Overlay: new settings (redraws with them right away).
     pub fn set_input_overlay(&mut self, config: super::input_overlay::InputOverlayConfig) {
         let CaptureKind::InputOverlay { config: c } = &mut self.kind else {
@@ -481,6 +520,20 @@ impl CaptureSource {
                 thread::Builder::new()
                     .name("input-overlay".into())
                     .spawn(move || super::input_overlay::run(config, pixels, stop))
+                    .map_err(|e| e.to_string())?;
+                self.active = true;
+                Ok(())
+            }
+            CaptureKind::Chat { config } => {
+                let pixels = Arc::new(Mutex::new(CapturedFrame::default()));
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.latest_pixels = Some(pixels.clone());
+                self.stop_flag = Some(stop.clone());
+                let config = Arc::new(Mutex::new(config.clone()));
+                self.chat_config = Some(config.clone());
+                thread::Builder::new()
+                    .name("chat-overlay".into())
+                    .spawn(move || super::chat_overlay::run(config, pixels, stop))
                     .map_err(|e| e.to_string())?;
                 self.active = true;
                 Ok(())

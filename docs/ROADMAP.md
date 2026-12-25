@@ -708,6 +708,39 @@ on real hardware · `[ ]` planned
       Manager, and saves the current setup to `backups\` first
 
 ### G. Native features (OBS Studio needs plugins for these)
+- [x] Multistream Chat source (Add Source → Multistream Chat): Twitch,
+      YouTube and Kick chat in one feed, drawn by OBS Next (no browser
+      source, no StreamElements / third-party hub), from the Chat panel's
+      connections (`chat_bus`: handed over on the connections' threads, so
+      it keeps moving while minimized). Styles: Halo (glowing cards with a
+      role tile), Bubbles, Minimal; vertical (newest at the bottom / top)
+      or horizontal; full-width or fitted cards, aligned left / right /
+      centre; zoom, glow, corner roundness, card opacity, transparency of
+      the whole chat, perspective tilt
+      both ways; role icons, platform name, timestamps, fading old
+      messages, entry animation, smooth scrolling. Colours per role
+      (streamer, mod, VIP, subscriber, artist, bot, viewer), one colour, or
+      each chatter's own; role tags (editable), Tier 2 / 3 tags, custom
+      tags per user, pronouns (pronouns.alejo.io). Messages: how many,
+      hide after N s, lines per message, hide !commands, ignored users,
+      bot names, emote size, bigger emotes in emote-only messages
+      (Twitch's larger image), animated GIF / WebP emotes, BTTV / FFZ / 7TV
+      emotes and Twemoji, any Windows font or a font file, symbol / CJK
+      fallback fonts. Events with their own cards (colour, a sweep of
+      light): subs, resubs, gifted subs (one card per bundle), cheers (and
+      the smallest shown), raids (and the smallest), follows and channel
+      point redemptions (EventSub, signed in), Super Chats / Stickers,
+      YouTube members and gifted memberships, Kick subs / gifts; texts with
+      {name} {amount} {months} {tier} {reward}; events only. Deleted and
+      timed-out messages leave. Properties: folding sections, a live
+      preview and 21 test buttons (every role, emote-only, YouTube, Kick,
+      every event, clear). Cards are drawn once (CPU) and only moved after:
+      a message a second costs ~8% of one core, an idle chat nothing.
+      Tested with a scripted Twitch chat (mock IRC: roles, emotes, resub,
+      raid, cheer, gift bundle, bot, command) in all three styles,
+      horizontal and tilted, and the test buttons. Fixed on the way: Input
+      Overlay frames reached the compositor straight-alpha though it takes
+      them premultiplied (soft edges came out too bright)
 - [x] ISO recordings: a scene's right-click menu → "Record separately
       (ISO)" (scene card shows an ISO badge). While recording, each such
       scene is also drawn into its own canvas (whatever is on Program),

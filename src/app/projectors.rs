@@ -55,13 +55,19 @@ impl ObsNextApp {
 
     /// Single scene / source projectors: (extra canvas key, what it shows).
     pub(super) fn projector_solos(&self) -> Vec<(String, Solo)> {
-        self.projectors
+        let mut v: Vec<(String, Solo)> = self
+            .projectors
             .iter()
             .filter_map(|p| match &p.kind {
                 ProjectorKind::Solo(what, _) => Some((solo_key(p.id), what.clone())),
                 _ => None,
             })
-            .collect()
+            .collect();
+        // The Multistream Chat's properties show it live.
+        if let Some(id) = self.props_preview() {
+            v.push((format!("props:{id}"), Solo::Source(id)));
+        }
+        v
     }
 
     /// A single scene / source projector's live picture.

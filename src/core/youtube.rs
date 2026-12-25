@@ -346,19 +346,28 @@ fn parse_actions(actions: &Value) -> Vec<ChatEvent> {
             continue;
         }
         let item = &a["addChatItemAction"]["item"];
+        // (the overlay's event kind, amount, the chatter's words)
+        let tagged = |mut m: ChatMessage, kind: &str, amount: String, said: &Value| {
+            m.extra.kind = kind.into();
+            m.extra.tier = amount;
+            m.extra.said = text_of(said).0;
+            m
+        };
         let m = if let Some(r) = item.get("liveChatTextMessageRenderer") {
             message(r, false, None, &r["message"])
         } else if let Some(r) = item.get("liveChatPaidMessageRenderer") {
             let amount = text_of(&r["purchaseAmountText"]).0;
-            message(r, true, Some(format!("Super Chat {amount}")), &r["message"])
+            let m = message(r, true, Some(format!("Super Chat {amount}")), &r["message"]);
+            tagged(m, "superchat", amount, &r["message"])
         } else if let Some(r) = item.get("liveChatPaidStickerRenderer") {
             let amount = text_of(&r["purchaseAmountText"]).0;
-            message(
+            let m = message(
                 r,
                 true,
                 Some(format!("Super Sticker {amount}")),
                 &Value::Null,
-            )
+            );
+            tagged(m, "supersticker", amount, &Value::Null)
         } else if let Some(r) = item.get("liveChatMembershipItemRenderer") {
             let head = text_of(&r["headerPrimaryText"]).0;
             let sub = text_of(&r["headerSubtext"]).0;
@@ -367,7 +376,8 @@ fn parse_actions(actions: &Value) -> Vec<ChatEvent> {
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join(" · ");
-            message(r, true, Some(head), &r["message"])
+            let m = message(r, true, Some(head.clone()), &r["message"]);
+            tagged(m, "member", head, &r["message"])
         } else if let Some(r) = item.get("liveChatSponsorshipsGiftPurchaseAnnouncementRenderer") {
             let h = &r["header"]["liveChatSponsorshipsHeaderRenderer"];
             let mut m = message(h, true, Some(text_of(&h["primaryText"]).0), &Value::Null);
@@ -376,6 +386,8 @@ fn parse_actions(actions: &Value) -> Vec<ChatEvent> {
                 .as_str()
                 .unwrap_or_default()
                 .to_string();
+            m.extra.kind = "giftmember".into();
+            m.extra.tier = text_of(&h["primaryText"]).0;
             m
         } else {
             continue;

@@ -18,16 +18,18 @@ enum NewSource {
     Browser,
     Image,
     InputOverlay,
+    Chat,
 }
 
 impl NewSource {
-    const ALL: [NewSource; 6] = [
+    const ALL: [NewSource; 7] = [
         NewSource::Display,
         NewSource::Window,
         NewSource::Camera,
         NewSource::Browser,
         NewSource::Image,
         NewSource::InputOverlay,
+        NewSource::Chat,
     ];
 
     fn label(self) -> &'static str {
@@ -38,6 +40,7 @@ impl NewSource {
             NewSource::Browser => "Browser Source",
             NewSource::Image => "Image",
             NewSource::InputOverlay => "Input Overlay",
+            NewSource::Chat => "Multistream Chat",
         }
     }
 
@@ -49,6 +52,7 @@ impl NewSource {
             NewSource::Browser => Icon::Globe,
             NewSource::Image => Icon::Image,
             NewSource::InputOverlay => Icon::Gamepad,
+            NewSource::Chat => Icon::Chat,
         }
     }
 }
@@ -161,6 +165,7 @@ fn kind_style(kind: &CaptureKind) -> (Icon, Color32) {
         CaptureKind::Scene { .. } => (Icon::Layout, ACCENT),
         CaptureKind::Group { .. } => (Icon::Folder, ACCENT),
         CaptureKind::InputOverlay { .. } => (Icon::Gamepad, TEAL),
+        CaptureKind::Chat { .. } => (Icon::Chat, VIOLET),
     }
 }
 
@@ -1000,6 +1005,7 @@ impl ObsNextApp {
                     NewSource::Browser => CaptureSource::browser(name, "about:blank"),
                     NewSource::Image => CaptureSource::image(name, ""),
                     NewSource::InputOverlay => CaptureSource::input_overlay(name),
+                    NewSource::Chat => CaptureSource::chat(name),
                 };
                 let id = source.id;
                 if source.kind.is_local() {

@@ -542,6 +542,8 @@ impl<'f> Ctx<'f> {
             .unwrap_or(s.len() as f32 * px * 0.6)
     }
 
+    /// Premultiplied BGRA: the compositor takes transparent sources that
+    /// way (it un-premultiplies them), so soft edges keep their colour.
     fn to_bgra(&self) -> Vec<u8> {
         let mut out = vec![0u8; self.px.len() * 4];
         for (p, o) in self.px.iter().zip(out.chunks_exact_mut(4)) {
@@ -550,10 +552,9 @@ impl<'f> Ctx<'f> {
                 continue; // transparent (most of the image)
             }
             let a = a.min(1.0);
-            let inv = 255.0 / a;
-            o[0] = (p[2] * inv + 0.5).min(255.0) as u8;
-            o[1] = (p[1] * inv + 0.5).min(255.0) as u8;
-            o[2] = (p[0] * inv + 0.5).min(255.0) as u8;
+            o[0] = (p[2].min(a) * 255.0 + 0.5) as u8;
+            o[1] = (p[1].min(a) * 255.0 + 0.5) as u8;
+            o[2] = (p[0].min(a) * 255.0 + 0.5) as u8;
             o[3] = (a * 255.0 + 0.5) as u8;
         }
         out

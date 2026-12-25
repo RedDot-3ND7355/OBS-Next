@@ -680,19 +680,14 @@ impl Canvas {
         }
     }
 
-    /// Straight-alpha BGRA bytes (what CPU frames carry).
+    /// Premultiplied BGRA bytes: the compositor takes transparent sources
+    /// that way (it un-premultiplies them), so soft edges keep their colour.
     fn to_bgra(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.px.len() * 4);
         for p in &self.px {
             let a = p[3].clamp(0.0, 1.0);
-            let un = |c: f32| {
-                if a > 0.0 {
-                    ((c / a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8
-                } else {
-                    0
-                }
-            };
-            out.extend_from_slice(&[un(p[2]), un(p[1]), un(p[0]), (a * 255.0 + 0.5) as u8]);
+            let q = |c: f32| (c.clamp(0.0, a) * 255.0 + 0.5) as u8;
+            out.extend_from_slice(&[q(p[2]), q(p[1]), q(p[0]), (a * 255.0 + 0.5) as u8]);
         }
         out
     }

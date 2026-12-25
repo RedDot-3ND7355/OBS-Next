@@ -856,7 +856,9 @@ impl ObsNextApp {
             }
         }
         let mut redo = false;
+        let mut third_changed = false;
         while let Ok(l) = c.extras_rx.try_recv() {
+            third_changed |= matches!(l, Loaded::Global(_) | Loaded::Channel(..));
             match l {
                 Loaded::Global(m) => {
                     c.third_global = m;
@@ -877,6 +879,13 @@ impl ObsNextApp {
                 }
                 _ => {}
             }
+        }
+        if third_changed {
+            crate::core::chat_bus::set_third_party(
+                &c.third_global,
+                &c.third_channel,
+                c.settings.style.third_party,
+            );
         }
         // Messages that came before the emotes: look again.
         if redo && c.settings.style.third_party {

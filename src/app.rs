@@ -1230,7 +1230,10 @@ impl ObsNextApp {
                     frame: frame.clone(),
                     transform,
                     keep_alpha: it.source.is_plugin()
-                        || matches!(it.source.kind, CaptureKind::InputOverlay { .. }),
+                        || matches!(
+                            it.source.kind,
+                            CaptureKind::InputOverlay { .. } | CaptureKind::Chat { .. }
+                        ),
                     // Native sources: GPU filters in the compositor.
                     fx: match (&it.source.obs_origin, it.source.is_plugin()) {
                         (Some(o), false) => crate::core::native_filters::params(&o.filters, time),

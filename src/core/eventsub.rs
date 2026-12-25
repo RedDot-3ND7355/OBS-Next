@@ -247,6 +247,7 @@ fn session(
                 let kind = meta["subscription_type"].as_str().unwrap_or_default();
                 if let Some(mut ev) = parse_event(kind, &payload["event"], now_unix()) {
                     ev.id = id;
+                    super::chat_bus::observe_feed(&ev);
                     let _ = tx.send(EventSubMsg::Event(ev));
                 }
             }

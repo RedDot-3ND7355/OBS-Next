@@ -54,6 +54,7 @@ pub enum Icon {
     WinRestore,
     Headphones,
     Gamepad,
+    Chat,
 }
 
 struct Pen<'a> {
@@ -380,6 +381,12 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             pen.line(&[(3.5, 8.3), (6.5, 8.3)]);
             pen.dot(10.6, 7.4, 0.8);
             pen.dot(12.2, 9.2, 0.8);
+        }
+        Icon::Chat => {
+            pen.rrect(1.8, 2.5, 14.2, 11.0, 2.8);
+            pen.line(&[(4.5, 11.0), (4.0, 14.0), (7.5, 11.0)]);
+            pen.line(&[(4.8, 5.6), (11.2, 5.6)]);
+            pen.line(&[(4.8, 8.0), (9.2, 8.0)]);
         }
         Icon::Headphones => {
             pen.arc(8.0, 9.0, 5.5, PI, 2.0 * PI);

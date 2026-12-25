@@ -160,6 +160,7 @@ fn input_kind(kind: &CaptureKind) -> String {
         CaptureKind::Scene { .. } => "scene".into(),
         CaptureKind::Group { .. } => "group".into(),
         CaptureKind::InputOverlay { .. } => "obs_next_input_overlay".into(),
+        CaptureKind::Chat { .. } => "obs_next_chat".into(),
     }
 }
 
