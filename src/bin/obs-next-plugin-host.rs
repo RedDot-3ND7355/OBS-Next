@@ -1402,6 +1402,8 @@ mod live {
         type_display_name: unsafe extern "C" fn(*const c_char) -> *const c_char,
         source_create: unsafe extern "C" fn(*const c_char, *const c_char, P, P) -> P,
         source_release: unsafe extern "C" fn(P),
+        /// Another reference (for work on another thread).
+        source_get_ref: Option<unsafe extern "C" fn(P) -> P>,
         source_update: unsafe extern "C" fn(P, P),
         inc_showing: unsafe extern "C" fn(P),
         dec_showing: unsafe extern "C" fn(P),
@@ -2245,6 +2247,7 @@ mod live {
                 type_display_name: sym(&lib, "obs_source_get_display_name")?,
                 source_create: sym(&lib, "obs_source_create")?,
                 source_release: sym(&lib, "obs_source_release")?,
+                source_get_ref: sym(&lib, "obs_source_get_ref").ok(),
                 source_update: sym(&lib, "obs_source_update")?,
                 inc_showing: sym(&lib, "obs_source_inc_showing")?,
                 dec_showing: sym(&lib, "obs_source_dec_showing")?,
@@ -2651,7 +2654,11 @@ mod live {
             loop {
                 match rx.try_recv() {
                     Ok(line) => match serde_json::from_str::<HostCmd>(&line) {
-                        Ok(cmd) => handle(state, cmd),
+                        Ok(cmd) => {
+                            watchdog::begin(&line);
+                            handle(state, cmd);
+                            watchdog::end();
+                        }
                         Err(e) => eprintln!("bad command: {e}"),
                     },
                     Err(mpsc::TryRecvError::Empty) => break,
@@ -2747,6 +2754,75 @@ mod live {
                         }
                         TranslateMessage(&msg);
                         DispatchMessageW(&msg);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Logs a command that's taking long (a plugin waiting on something,
+    /// like a hung camera), so plugin-host.log says which one.
+    mod watchdog {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        /// (what, since, logged after so many seconds).
+        static BUSY: Mutex<Option<(String, Instant, u64)>> = Mutex::new(None);
+
+        pub fn begin(line: &str) {
+            static STARTED: std::sync::Once = std::sync::Once::new();
+            STARTED.call_once(|| {
+                let _ = std::thread::Builder::new().name("watchdog".into()).spawn(watch);
+            });
+            let what = describe(line);
+            if let Ok(mut b) = BUSY.lock() {
+                *b = Some((what, Instant::now(), 0));
+            }
+        }
+
+        pub fn end() {
+            if let Ok(mut b) = BUSY.lock() {
+                if let Some((what, since, logged)) = b.take() {
+                    if logged > 0 {
+                        super::super::log_line(&format!(
+                            "obs-next: {what} finished after {:.1} s",
+                            since.elapsed().as_secs_f32()
+                        ));
+                    }
+                }
+            }
+        }
+
+        /// "Create dshow_input (id 41)".
+        fn describe(line: &str) -> String {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
+            let Some((kind, body)) = v.as_object().and_then(|o| o.iter().next()) else {
+                return line.chars().take(40).collect();
+            };
+            let mut s = kind.clone();
+            if let Some(t) = body.get("type_id").and_then(|t| t.as_str()) {
+                s += &format!(" {t}");
+            }
+            if let Some(id) = body.get("id").and_then(|i| i.as_u64()) {
+                s += &format!(" (id {id})");
+            }
+            s
+        }
+
+        fn watch() {
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                if let Ok(mut b) = BUSY.lock() {
+                    if let Some((what, since, logged)) = b.as_mut() {
+                        let secs = since.elapsed().as_secs();
+                        // At 5 s, then every 30 s.
+                        if secs >= 5 && (*logged == 0 || secs >= *logged + 30) {
+                            *logged = secs;
+                            super::super::log_line(&format!(
+                                "obs-next: still busy with {what} after {secs} s: every other \
+                                 command waits (a plugin waiting on a device?)"
+                            ));
+                        }
                     }
                 }
             }
@@ -3892,7 +3968,13 @@ mod live {
                 }
                 (api.add_audio_cb)(source, on_audio, id as usize as P);
                 if type_id == "dshow_input" {
-                    find_moved_device(st, id, source, &settings);
+                    if let Ok(mut d) = device_sources().lock() {
+                        d.insert(id);
+                    }
+                    // (Lists every camera: off this thread, see `off_thread`.)
+                    off_thread(st, source, "moved-device", move |st, source| {
+                        find_moved_device(st, id, source, &settings)
+                    });
                 }
                 if let Ok(mut map) = st.sources.lock() {
                     map.insert(
@@ -4089,7 +4171,18 @@ mod live {
                         transition_audio(api, id, s.source, false);
                     }
                     (api.remove_audio_cb)(s.source, on_audio, id as usize as P);
-                    (api.source_release)(s.source);
+                    let device = device_sources().lock().map(|mut d| d.remove(&id)).unwrap_or(false);
+                    if device {
+                        // A camera's release waits for its device thread,
+                        // which a hung camera holds up for minutes.
+                        let src = s.source as usize;
+                        let release = api.source_release;
+                        let _ = std::thread::Builder::new()
+                            .name("release-device".into())
+                            .spawn(move || release(src as P));
+                    } else {
+                        (api.source_release)(s.source);
+                    }
                     // A scene feed's texture goes once nothing draws it.
                     if let Some((texture, tex)) = s.feed {
                         (api.enter_graphics)();
@@ -4104,7 +4197,16 @@ mod live {
                     }
                 }
             }
-            HostCmd::GetProperties { id, filter } => send_properties(st, id, filter),
+            HostCmd::GetProperties { id, filter } => {
+                let device = filter.is_none() && device_sources().lock().is_ok_and(|d| d.contains(&id));
+                match (device, target(st, id, filter)) {
+                    // A camera's properties list every camera: off this thread.
+                    (true, Some(source)) => off_thread(st, source, "device-props", move |st, source| {
+                        send_properties_of(st, id, filter, source)
+                    }),
+                    _ => send_properties(st, id, filter),
+                }
+            }
             HostCmd::EncoderProperties { encoder, settings } => {
                 send_encoder_properties(st, &encoder, &settings)
             }
@@ -4336,6 +4438,53 @@ mod live {
         let Some(target) = target(st, id, filter) else {
             return;
         };
+        send_properties_of(st, id, filter, target)
+    }
+
+    /// Camera sources (by OBS Next id): their plugin can block for minutes
+    /// when a camera hangs (one stuck camera holds up listing all of them).
+    fn device_sources() -> &'static Mutex<std::collections::HashSet<u64>> {
+        static D: std::sync::OnceLock<Mutex<std::collections::HashSet<u64>>> = std::sync::OnceLock::new();
+        D.get_or_init(Default::default)
+    }
+
+    /// Runs `f` on a thread of its own with its own reference to `source`.
+    /// On the command thread, a camera that hangs held up every command
+    /// behind it: all plugin sources and transitions stopped.
+    unsafe fn off_thread(
+        st: &'static State,
+        source: P,
+        name: &str,
+        f: impl FnOnce(&'static State, P) + Send + 'static,
+    ) {
+        let Some(get_ref) = st.api.source_get_ref else {
+            f(st, source);
+            return;
+        };
+        let r = get_ref(source);
+        if r.is_null() {
+            return;
+        }
+        let r = r as usize;
+        let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
+            #[cfg(windows)]
+            {
+                // Listing cameras is COM.
+                #[link(name = "ole32")]
+                extern "system" {
+                    fn CoInitializeEx(reserved: P, coinit: u32) -> i32;
+                }
+                CoInitializeEx(std::ptr::null_mut(), 0);
+            }
+            f(st, r as P);
+            (st.api.source_release)(r as P);
+        });
+        if spawned.is_err() {
+            (st.api.source_release)(r as P);
+        }
+    }
+
+    unsafe fn send_properties_of(st: &State, id: u64, filter: Option<u64>, target: P) {
         let pa = &st.api.props;
         let settings = (pa.get_settings)(target);
         let props = (pa.source_properties)(target);
