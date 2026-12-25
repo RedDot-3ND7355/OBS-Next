@@ -2948,6 +2948,7 @@ impl eframe::App for ObsNextApp {
         self.publish_plan();
         self.handle_ended_sessions();
         self.poll_obs_outputs();
+        self.poll_settings_fixed();
         self.poll_replay_saves();
         self.poll_stream_retries();
         self.check_dropped_frames();

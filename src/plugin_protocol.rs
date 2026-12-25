@@ -440,6 +440,12 @@ pub enum HostEvent {
         props: Vec<Prop>,
         settings: serde_json::Value,
     },
+    /// The helper changed a source's settings by itself (a webcam found
+    /// again at a new USB path): merge `settings` into the saved ones.
+    SettingsFixed {
+        id: u64,
+        settings: serde_json::Value,
+    },
     /// Settings UI description + current values (defaults filled in).
     Properties {
         id: u64,
@@ -517,4 +523,100 @@ pub struct ListItem {
     pub label: String,
     pub value: serde_json::Value,
     pub disabled: bool,
+}
+
+/// Settings keys of OBS's Video Capture Device (`dshow_input`) holding a
+/// device id.
+pub const DSHOW_DEVICE_KEYS: [&str; 2] = ["video_device_id", "audio_device_id"];
+
+/// A DirectShow device saved as `saved` ("Name:path", OBS's encoding: '#'
+/// is "#22", ':' is "#3A") that isn't in `available` (id, usable) any more:
+/// the same device at its new path, if there's exactly one.
+/// Only a renamed path counts: another camera of the same model is never
+/// taken for it (two identical webcams, one unplugged).
+///
+/// Windows renames a USB device's path when it comes back through another
+/// port or hub, or re-enumerates at boot: `…mi_00#9&3ac30af8&0&0000#…`
+/// becomes `…mi_00#a&3ac30af8&0&0000#…` (only the first field of the
+/// instance part). OBS only accepts the exact path, so the camera stayed
+/// off and the list showed it twice (the saved one greyed out).
+pub fn moved_device(saved: &str, available: &[(String, bool)]) -> Option<String> {
+    fn split(id: &str) -> Option<(String, Vec<String>)> {
+        let (name, path) = id.split_once(':')?;
+        let dec = |s: &str| s.replace("#3A", ":").replace("#3a", ":").replace("#22", "#");
+        let path = dec(path).to_ascii_lowercase();
+        Some((dec(name), path.split('#').map(str::to_string).collect()))
+    }
+    // The path without the part Windows changes.
+    fn key(seg: &[String]) -> Vec<String> {
+        seg.iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let parts: Vec<&str> = s.split('&').collect();
+                if i >= 2 && parts.len() >= 3 && parts[0].len() <= 2 {
+                    parts[1..].join("&")
+                } else {
+                    s.clone()
+                }
+            })
+            .collect()
+    }
+    if saved.is_empty() || available.iter().any(|(id, ok)| *ok && id == saved) {
+        return None;
+    }
+    let (name, seg) = split(saved)?;
+    let same_name: Vec<(&String, Vec<String>)> = available
+        .iter()
+        .filter(|(id, ok)| *ok && id != saved)
+        .filter_map(|(id, _)| split(id).filter(|(n, _)| *n == name).map(|(_, s)| (id, s)))
+        .collect();
+    // The same device: its path equal but for the renamed part.
+    let k = key(&seg);
+    let found: Vec<&String> = same_name
+        .iter()
+        .filter(|(_, s)| key(s) == k)
+        .map(|(id, _)| *id)
+        .collect();
+    (found.len() == 1).then(|| found[0].clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OLD: &str = "AnkerWork C310 Webcam:\\\\?\\usb#22vid_291a&pid_3367&mi_00#229&3ac30af8&0&0000#22{65e8773d-8f56-11d0-a3b9-00a0c9223196}\\global";
+    const NEW: &str = "AnkerWork C310 Webcam:\\\\?\\usb#22vid_291a&pid_3367&mi_00#22a&3ac30af8&0&0000#22{65e8773d-8f56-11d0-a3b9-00a0c9223196}\\global";
+    const OTHER: &str = "USB Live camera:\\\\?\\usb#22vid_0c45&pid_6366&mi_00#227&183af011&0&0000#22{65e8773d-8f56-11d0-a3b9-00a0c9223196}\\global";
+
+    fn list(ids: &[&str]) -> Vec<(String, bool)> {
+        ids.iter().map(|s| (s.to_string(), true)).collect()
+    }
+
+    #[test]
+    fn moved_webcam_is_found_again() {
+        assert_eq!(moved_device(OLD, &list(&[OTHER, NEW])), Some(NEW.to_string()));
+        // OBS lists the missing saved one greyed out.
+        let mut l = list(&[NEW, OTHER]);
+        l.push((OLD.to_string(), false));
+        assert_eq!(moved_device(OLD, &l), Some(NEW.to_string()));
+    }
+
+    #[test]
+    fn leaves_working_and_unknown_devices_alone() {
+        assert_eq!(moved_device(OLD, &list(&[OLD, NEW])), None);
+        assert_eq!(moved_device(OLD, &list(&[OTHER])), None);
+        assert_eq!(moved_device("", &list(&[NEW])), None);
+        assert_eq!(moved_device("garbage", &list(&[NEW])), None);
+    }
+
+    #[test]
+    fn two_identical_webcams_are_not_guessed() {
+        let twin = NEW.replace("3ac30af8", "11111111").replace("#22a&", "#22b&");
+        let other_twin = NEW.replace("3ac30af8", "22222222");
+        // The same one at a new path is still found…
+        assert_eq!(moved_device(OLD, &list(&[NEW, &twin])), Some(NEW.to_string()));
+        // …but never another one of that model in its place.
+        assert_eq!(moved_device(OLD, &list(&[&twin, &other_twin])), None);
+        assert_eq!(moved_device(OLD, &list(&[&twin, OTHER])), None);
+    }
 }

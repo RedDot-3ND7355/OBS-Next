@@ -106,6 +106,16 @@ on real hardware · `[ ]` planned
       them).
 - [x] Media (videos), browser, image, window/game capture, webcam and GDI+
       text sources showing in the preview
+- [x] Webcams that came back at a new USB path: Windows renames a USB
+      device's path when it re-enumerates (another port or hub, or at
+      boot: `…mi_00#9&3ac30af8&0&0000…` → `…#a&3ac30af8…`), and OBS's
+      Video Capture Device only accepts the exact path, so after a restart
+      the camera stayed off and its list showed it twice (the saved one
+      greyed out). The plugin host now looks for the saved camera / audio
+      device at its renamed path when the source starts, switches to it
+      and OBS Next saves it for every item using that source. Only a
+      renamed path counts (never another camera of the same model).
+      Tested with the matching rules (unit tests from a real renamed path)
 
 ### 6. Outputs
 - [x] Multi-output model: Twitch, YouTube, Kick, custom RTMP, recording;

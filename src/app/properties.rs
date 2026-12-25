@@ -127,6 +127,23 @@ enum Change {
 }
 
 impl ObsNextApp {
+    /// Settings the plugin host corrected (a webcam at a new USB path):
+    /// into the saved scenes, so the next start opens it straight away.
+    pub(super) fn poll_settings_fixed(&mut self) {
+        for (items, patch) in crate::core::plugin_runtime::take_settings_fixed() {
+            let Some(patch) = patch.as_object() else { continue };
+            for id in items {
+                let Some(source) = self.source_by_id(id) else { continue };
+                if let Some(o) = &mut source.obs_origin {
+                    if let Some(s) = o.settings.as_object_mut() {
+                        s.extend(patch.clone());
+                    }
+                }
+            }
+            self.scenes_activity = true;
+        }
+    }
+
     /// The source whose properties show it live (a Multistream Chat).
     pub(super) fn props_preview(&self) -> Option<u64> {
         let w = self.props_window.as_ref()?;

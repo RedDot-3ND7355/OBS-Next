@@ -126,6 +126,9 @@ struct Runtime {
     /// changes since the app last asked.
     outputs: Vec<u64>,
     output_events: Vec<(u64, OutputState)>,
+    /// Settings the helper corrected (`SettingsFixed`): the scene items
+    /// using that source, and what to merge into their saved settings.
+    settings_fixed: Vec<(Vec<u64>, serde_json::Value)>,
     /// Last `EncoderProperties` report: (encoder id, sheet).
     encoder_sheet: Option<(String, Sheet)>,
     /// Audio feeds' filter delay in ms (`AudioDelay`).
@@ -167,6 +170,7 @@ fn rt() -> &'static Mutex<Runtime> {
             output_bytes: HashMap::new(),
             outputs: Vec::new(),
             output_events: Vec::new(),
+            settings_fixed: Vec::new(),
             encoder_sheet: None,
             audio_delays: HashMap::new(),
             crashes: 0,
@@ -346,6 +350,14 @@ pub fn save_output(id: u64) {
             send(&mut rt, &HostCmd::OutputSave { id });
         }
     }
+}
+
+/// Settings the helper corrected since the last call: (scene item ids,
+/// keys to merge into their saved OBS settings).
+pub fn take_settings_fixed() -> Vec<(Vec<u64>, serde_json::Value)> {
+    rt().lock()
+        .map(|mut rt| std::mem::take(&mut rt.settings_fixed))
+        .unwrap_or_default()
 }
 
 pub fn take_output_events() -> Vec<(u64, OutputState)> {
@@ -1303,6 +1315,24 @@ fn handle_event(rt: &mut Runtime, event: HostEvent, process: isize) {
         } => {
             rt.media_status
                 .insert(id, (std::time::Instant::now(), (state, time_ms, duration_ms)));
+        }
+        HostEvent::SettingsFixed { id, settings } => {
+            let Some(e) = rt.sources.get_mut(&id) else {
+                return;
+            };
+            // A restarted helper gets the corrected settings too.
+            if let (HostCmd::Create { settings: s, .. }, Some(patch)) =
+                (&mut e.create, settings.as_object())
+            {
+                if let Some(s) = s.as_object_mut() {
+                    s.extend(patch.clone());
+                }
+            }
+            let mut items: Vec<u64> = e.members.iter().map(|(m, _)| *m).collect();
+            if !items.contains(&id) {
+                items.push(id);
+            }
+            rt.settings_fixed.push((items, settings));
         }
         HostEvent::SourceError { id, message } => {
             if let Some(e) = rt.sources.get_mut(&id) {

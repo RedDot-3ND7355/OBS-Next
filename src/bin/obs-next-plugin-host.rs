@@ -3868,6 +3868,9 @@ mod live {
                     }
                 }
                 (api.add_audio_cb)(source, on_audio, id as usize as P);
+                if type_id == "dshow_input" {
+                    find_moved_device(st, id, source, &settings);
+                }
                 if let Ok(mut map) = st.sources.lock() {
                     map.insert(
                         id,
@@ -4253,6 +4256,57 @@ mod live {
             None => Some(s.source),
             Some(fid) => s.filters.iter().find(|(f, _)| *f == fid).map(|(_, p)| *p),
         }
+    }
+
+    /// A Video Capture Device whose saved camera (or audio device) isn't
+    /// listed any more but is there at a new USB path: switch to it and
+    /// tell OBS Next, which saves it (see `plugin_protocol::moved_device`).
+    unsafe fn find_moved_device(st: &State, id: u64, source: P, settings: &serde_json::Value) {
+        let api = &st.api;
+        let pa = &api.props;
+        let saved: Vec<(&str, String)> = super::plugin_protocol::DSHOW_DEVICE_KEYS
+            .iter()
+            .filter_map(|k| {
+                let v = settings.get(*k)?.as_str()?;
+                (!v.is_empty()).then(|| (*k, v.to_string()))
+            })
+            .collect();
+        if saved.is_empty() {
+            return;
+        }
+        let props = (pa.source_properties)(source);
+        if props.is_null() {
+            return;
+        }
+        let mut patch = serde_json::Map::new();
+        for (key, old) in saved {
+            let Ok(k) = CString::new(key) else { continue };
+            let p = (pa.get)(props, k.as_ptr());
+            if p.is_null() {
+                continue;
+            }
+            let items: Vec<(String, bool)> = (0..(pa.list_count)(p))
+                .map(|i| (cstr((pa.list_item_string)(p, i)), !(pa.list_item_disabled)(p, i)))
+                .collect();
+            if let Some(new) = super::plugin_protocol::moved_device(&old, &items) {
+                let name = old.split(':').next().unwrap_or("").replace("#22", "#").replace("#3A", ":");
+                log_line(&format!(
+                    "obs-next: source {id}: \"{name}\" is at a new USB path; switched to it"
+                ));
+                patch.insert(key.to_string(), serde_json::Value::String(new));
+            }
+        }
+        (pa.destroy)(props);
+        if patch.is_empty() {
+            return;
+        }
+        let patch = serde_json::Value::Object(patch);
+        let data = settings_data(api, &patch);
+        if !data.is_null() {
+            (api.source_update)(source, data);
+            (api.data_release)(data);
+        }
+        emit(&HostEvent::SettingsFixed { id, settings: patch });
     }
 
     unsafe fn send_properties(st: &State, id: u64, filter: Option<u64>) {
