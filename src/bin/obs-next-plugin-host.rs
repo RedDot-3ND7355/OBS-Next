@@ -998,7 +998,11 @@ fn main() {
                 1
             }
         };
-        std::process::exit(code);
+        // OBS Next closed our stdin: end now. (`exit` would run every
+        // DLL's shutdown code, the browser's and plugins'; that could hang
+        // for minutes, holding the browser's profile and devices so the
+        // next session's sources failed, then crash.)
+        end_now(code);
     }
     let report = match obs_dir {
         Some(dir) => {
@@ -1017,7 +1021,26 @@ fn main() {
     let _ = writeln!(out, "{line}");
     let _ = out.flush();
     // Exit without running plugin/libobs destructors.
-    std::process::exit(0);
+    end_now(0);
+}
+
+/// Ends the process at once, without DLLs' shutdown code (nothing left to
+/// save: plugins save their settings as they go, and there's no
+/// obs_shutdown() to run).
+fn end_now(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn TerminateProcess(process: isize, code: u32) -> i32;
+        }
+        TerminateProcess(GetCurrentProcess(), code as u32);
+    }
+    std::process::exit(code)
 }
 
 /// Enable the debug and base-priority privileges, as OBS Studio's `main`

@@ -206,6 +206,49 @@ pub(crate) fn helper_command(obs_dir: &Path) -> Result<Command, String> {
     Ok(cmd)
 }
 
+/// Ties a plugin host (and the processes it starts: the browser's) to OBS
+/// Next: Windows ends them the moment OBS Next ends, even if it crashes.
+/// Before, a host could outlive it for minutes (stuck in plugins' shutdown
+/// code) still holding the browser's profile and devices, and the next
+/// session's browser sources and cameras failed.
+#[cfg(windows)]
+pub(crate) fn end_with_us(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
+    use win62::Win32::Foundation::HANDLE;
+    use win62::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    // One job for OBS Next's lifetime: its handle closes when we exit.
+    static JOB: OnceLock<Option<isize>> = OnceLock::new();
+    let job = JOB.get_or_init(|| unsafe {
+        let job = CreateJobObjectW(None, None).ok()?;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+        .ok()?;
+        Some(job.0 as isize)
+    });
+    if let Some(job) = *job {
+        unsafe {
+            let _ = AssignProcessToJobObject(
+                HANDLE(job as *mut std::ffi::c_void),
+                HANDLE(child.as_raw_handle()),
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn end_with_us(_child: &std::process::Child) {}
+
 fn run_helper(obs_dir: &Path) -> Result<HostReport, String> {
     let mut cmd = helper_command(obs_dir)?;
     cmd.stdin(Stdio::null())
@@ -214,6 +257,7 @@ fn run_helper(obs_dir: &Path) -> Result<HostReport, String> {
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("couldn't start plugin host: {e}"))?;
+    end_with_us(&child);
 
     // Drain stdout/stderr while waiting, so a large report can't fill the pipe.
     fn drain(

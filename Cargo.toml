@@ -1,6 +1,6 @@
 [package]
 name = "obs-next"
-version = "1.0.19"
+version = "1.0.20"
 edition = "2021"
 # Two binaries (app + plugin host): `cargo run` starts the app.
 default-run = "obs-next"
@@ -78,6 +78,9 @@ win62 = { package = "windows", version = "0.62", features = [
     "Win32_UI_Shell_PropertiesSystem",
     # Stream keys in Windows Credential Manager.
     "Win32_Security_Credentials",
+    # Plugin hosts end with OBS Next, even if it crashes.
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
     # Now Playing: what Windows' media controls show (Spotify, browsers…).
     "Foundation",
     "Media_Control",

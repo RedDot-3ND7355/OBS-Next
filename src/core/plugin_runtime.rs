@@ -1077,6 +1077,7 @@ fn spawn(rt: &mut Runtime) {
             return;
         }
     };
+    super::plugin_host::end_with_us(&child);
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         let _ = child.kill();
         rt.status = RuntimeStatus::Failed("couldn't talk to the plugin host".into());
