@@ -555,10 +555,21 @@ impl ObsNextApp {
 
         // ---- Start / continue / end a drag ----
         if resp.drag_started() {
-            if let Some(m) = mouse {
+            // Where the button went down: a drag starts only after the
+            // pointer has moved a few pixels, which could already be off
+            // the source that was pressed.
+            let pressed = ui.input(|i| i.pointer.press_origin()).or(mouse);
+            if let Some(m) = pressed {
+                let p = to_canvas(m);
+                // The selected source moves when it's under the pointer,
+                // even below others (as in OBS); otherwise the topmost.
+                let selected_here = selected.filter(|&j| {
+                    self.item_geometry(scene, j)
+                        .is_some_and(|(t, (w, h))| quad_contains(&t.pixel_corners(w, h), p))
+                });
                 let mode = match handle_at(self, m) {
                     Some(k) => Some((selected.unwrap_or(0), Mode::Corner(k))),
-                    None => pick(self, to_canvas(m)).map(|j| (j, Mode::Move)),
+                    None => selected_here.or_else(|| pick(self, p)).map(|j| (j, Mode::Move)),
                 };
                 self.canvas_drag = None;
                 self.selected_child = None;

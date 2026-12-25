@@ -106,6 +106,10 @@ on real hardware · `[ ]` planned
       them).
 - [x] Media (videos), browser, image, window/game capture, webcam and GDI+
       text sources showing in the preview
+- [x] Dragging on the preview moves the selected source when it's under
+      the pointer, even below others (as in OBS; it used to grab the
+      topmost one), and from where the button went down (a press near an
+      edge could slide off it before the drag began)
 - [x] Webcams that came back at a new USB path: Windows renames a USB
       device's path when it re-enumerates (another port or hub, or at
       boot: `…mi_00#9&3ac30af8&0&0000…` → `…#a&3ac30af8…`), and OBS's
