@@ -156,12 +156,12 @@ fn kind_label_of(source: &crate::core::capture::CaptureSource) -> String {
     }
 }
 
-/// OBS source types OBS Next already renders natively (or audio-only ones,
-/// which belong in the mixer): not offered again under plugins.
-const NATIVE_OBS_TYPES: [&str; 7] = [
+/// OBS source types OBS Next already renders natively: not offered again
+/// under plugins. (Game Capture isn't one: OBS Next has no hook of its own,
+/// so OBS's is offered.)
+const NATIVE_OBS_TYPES: [&str; 6] = [
     "monitor_capture",
     "window_capture",
-    "game_capture",
     "dshow_input",
     "browser_source",
     "image_source",
