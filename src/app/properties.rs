@@ -1206,9 +1206,14 @@ fn native_sheet(source: &CaptureSource, selected: Option<u64>) -> Sheet {
     }
 }
 
-/// Input Overlay settings: layout, controller, size and colours.
+/// Input Overlay settings: style, what it shows (keyboard / mouse or a
+/// controller model), the 3D view, size and colours.
 fn input_overlay_sheet(source: &CaptureSource) -> Sheet {
-    use crate::core::input_overlay::{OverlayLayout, OverlayStyle};
+    use crate::core::global_input::std_pad;
+    use crate::core::input_overlay::{
+        KeyboardPreset, OverlayLayout, OverlayStyle, View3D, PADDLE_OWN,
+    };
+    use crate::core::pad_models::PadModel;
     use crate::plugin_protocol::ListItem;
     let CaptureKind::InputOverlay { config } = &source.kind else {
         return Sheet {
@@ -1225,123 +1230,231 @@ fn input_overlay_sheet(source: &CaptureSource) -> Sheet {
         enabled: true,
         kind,
     };
-    let is_pad = matches!(
-        config.layout,
-        OverlayLayout::Xbox | OverlayLayout::PlayStation
-    );
-    let layouts = OverlayLayout::ALL
-        .into_iter()
-        .map(|l| ListItem {
-            label: l.label().into(),
-            value: config_layout_value(l),
-            disabled: false,
-        })
-        .collect();
-    let pads = (0..4)
-        .map(|i| ListItem {
-            label: format!("Controller {}", i + 1),
-            value: json!(i),
-            disabled: false,
-        })
-        .collect();
+    let list = |items: Vec<(String, Value)>| PropKind::List {
+        editable: false,
+        format: 3,
+        items: items
+            .into_iter()
+            .map(|(label, value)| ListItem {
+                label,
+                value,
+                disabled: false,
+            })
+            .collect(),
+    };
+    let int_list = |items: Vec<(String, i64)>| PropKind::List {
+        editable: false,
+        format: 1,
+        items: items
+            .into_iter()
+            .map(|(label, value)| ListItem {
+                label,
+                value: json!(value),
+                disabled: false,
+            })
+            .collect(),
+    };
+    let is_pad = config.layout.is_pad();
     let trainer = config.style == OverlayStyle::Trainer;
+    let three_d = config.draws_3d();
+    let spec = config.model.spec();
+    let ps = spec.ps;
+    let mut settings = config.to_settings();
     let styles = OverlayStyle::ALL
         .into_iter()
-        .map(|st| ListItem {
-            label: st.label().into(),
-            value: crate::core::input_overlay::InputOverlayConfig {
+        .map(|st| {
+            let c = crate::core::input_overlay::InputOverlayConfig {
                 style: st,
                 ..Default::default()
-            }
-            .to_settings()["style"]
-                .clone(),
-            disabled: false,
+            };
+            (st.label().to_string(), c.to_settings()["style"].clone())
         })
         .collect();
-    // The Aim Trainer style has its own palette; only the accent is yours.
+    let layouts = OverlayLayout::ALL
+        .into_iter()
+        .map(|l| (l.label().to_string(), config_layout_value(l)))
+        .collect();
+    let keyboards = KeyboardPreset::ALL
+        .into_iter()
+        .map(|k| (k.label().to_string(), json!(k.key())))
+        .collect();
+    let models = PadModel::ALL
+        .into_iter()
+        .map(|m| (m.label().to_string(), json!(m.key())))
+        .collect();
+    let views = View3D::ALL
+        .into_iter()
+        .map(|v| (v.label().to_string(), json!(v.key())))
+        .collect();
+    let pads = (0..4).map(|i| (format!("Controller {}", i + 1), i)).collect();
+    // What each paddle can light with.
+    let own = if config.model == PadModel::DualSenseEdge {
+        "Its own button"
+    } else {
+        "Nothing (the pad doesn't report it)"
+    };
+    let names: [(usize, &str, &str); 16] = [
+        (std_pad::A, "A", "Cross"),
+        (std_pad::B, "B", "Circle"),
+        (std_pad::X, "X", "Square"),
+        (std_pad::Y, "Y", "Triangle"),
+        (std_pad::LB, "LB", "L1"),
+        (std_pad::RB, "RB", "R1"),
+        (std_pad::LT, "LT", "L2"),
+        (std_pad::RT, "RT", "R2"),
+        (std_pad::LS, "Left stick click", "L3"),
+        (std_pad::RS, "Right stick click", "R3"),
+        (std_pad::UP, "D-pad up", "D-pad up"),
+        (std_pad::DOWN, "D-pad down", "D-pad down"),
+        (std_pad::LEFT, "D-pad left", "D-pad left"),
+        (std_pad::RIGHT, "D-pad right", "D-pad right"),
+        (std_pad::BACK, "View", "Create"),
+        (std_pad::START, "Menu", "Options"),
+    ];
+    let paddle_items = || {
+        let mut v = vec![(own.to_string(), PADDLE_OWN as i64)];
+        v.extend(
+            names
+                .iter()
+                .map(|(i, x, p)| (format!("Same as {}", if ps { p } else { x }), *i as i64)),
+        );
+        v
+    };
     let color = |name: &str, label: &str, visible: bool| {
         prop(name, label, visible, PropKind::Color { alpha: true })
     };
-    let mut settings = config.to_settings();
+    let mut props = vec![
+        prop("style", "Style", true, list(styles)),
+        prop("layout", "Shows", true, list(layouts)),
+        // Keyboard & mouse.
+        prop("show_keyboard", "Keyboard", !is_pad, PropKind::Bool),
+        prop(
+            "keyboard",
+            "Keyboard layout",
+            !is_pad && config.show_keyboard,
+            list(keyboards),
+        ),
+        prop("show_mouse", "Mouse", !is_pad, PropKind::Bool),
+        prop(
+            "games",
+            "Also games (programs)",
+            !is_pad && config.show_keyboard && config.keyboard.is_full() && !trainer,
+            PropKind::Text { mode: 0 },
+        ),
+        // Controller.
+        prop("model", "Controller model", is_pad, list(models)),
+        prop("pad", "Controller", is_pad, int_list(pads)),
+    ];
+    for (i, p) in spec.paddles.iter().enumerate() {
+        let label = if p.back {
+            format!("Back paddle {}", p.label)
+        } else {
+            format!("{} button {}", p.label, if p.pos.0 < 0.0 { "(left)" } else { "(right)" })
+        };
+        props.push(prop(
+            &format!("paddle_{}", i + 1),
+            &label,
+            is_pad && !trainer,
+            int_list(paddle_items()),
+        ));
+    }
+    props.extend([
+        // 3D.
+        prop("view", "Camera", three_d, list(views)),
+        prop("tilt", "Tilt with the left stick", three_d, PropKind::Bool),
+        prop("shadow", "Shadow underneath", three_d, PropKind::Bool),
+        prop("custom_body", "Own body colour", three_d && config.model_file.is_empty(), PropKind::Bool),
+        prop(
+            "body_color",
+            "Body colour",
+            three_d && config.body_color[3] > 0 && config.model_file.is_empty(),
+            PropKind::Color { alpha: false },
+        ),
+        prop(
+            "model_file",
+            "Own 3D model (.glb)",
+            three_d,
+            PropKind::Path {
+                mode: 0,
+                filter: "3D models (*.glb *.gltf)".into(),
+                default_path: String::new(),
+            },
+        ),
+        prop(
+            "scale",
+            "Drawing size",
+            true,
+            PropKind::Float {
+                min: 0.5,
+                max: 4.0,
+                step: 0.1,
+                slider: true,
+                suffix: "×".into(),
+            },
+        ),
+        prop(
+            "trail",
+            "Movement pad (trail and speed)",
+            trainer && !is_pad && config.show_mouse,
+            PropKind::Bool,
+        ),
+        color("key_color", "Key colour", !trainer && !three_d),
+        color(
+            "pressed_color",
+            if trainer || three_d {
+                "Accent colour"
+            } else {
+                "Pressed colour"
+            },
+            true,
+        ),
+        color("text_color", "Label colour", !trainer && !three_d),
+        color("outline_color", "Outline colour", !trainer && !three_d),
+        color("background", "Background", true),
+        prop("_about", "", true, PropKind::Text { mode: 3 }),
+    ]);
     let note = if is_pad {
-        "Reads Xbox, PlayStation (USB or Bluetooth) and most other controllers while any \
-         game has focus. Controller 1 is the first one connected."
+        let mut n = String::from(
+            "Reads Xbox, PlayStation (USB or Bluetooth) and most other controllers while any \
+             game has focus. Controller 1 is the first one connected.",
+        );
+        if !spec.paddles.is_empty() && !trainer {
+            n.push_str(
+                "\n\nMost back paddles send another button (whatever they're mapped to), so \
+                 pick that button for each one to light it. The DualSense Edge reports its \
+                 own back and Fn buttons.",
+            );
+        }
+        if three_d {
+            n.push_str(
+                "\n\nOwn 3D model: a .glb / .gltf lying flat (face up, the player's side \
+                 toward +Z, as Blender exports). Parts move by name: a, b, x, y, lb, rb, lt, \
+                 rt, stick_l, stick_r, dpad (or dpad_up…), view, menu, home, touchpad, \
+                 paddle_1…4, light. Sticks and triggers turn about their object's origin.",
+            );
+        }
+        n
+    } else if config.show_keyboard && config.keyboard.is_full() && !trainer {
+        "Works while any game has focus, including the mouse wheel and movement. Letters, \
+         digits and punctuation light up only while a game is in front (a fullscreen or \
+         borderless window, or a program listed above, e.g. \"valorant, cs2\"), so typing \
+         in a browser, Discord or OBS Next never shows on stream. Modifiers, F-keys, \
+         arrows and Space always light."
+            .to_string()
     } else {
         "Works while any game has focus, including the mouse wheel and movement. Typing \
          elsewhere never shows up on stream: only the keys drawn here light up (the Aim \
          Trainer style also lists held arrows, F-keys and similar, never letters or digits)."
+            .to_string()
     };
     let port = crate::core::overlay_server::port().unwrap_or(crate::core::overlay_server::PORTS[0]);
     settings["_about"] = json!(format!(
-        "{note}\n\nPrefer the web versions (including 3D)? Add a Browser Source with \
+        "{note}\n\nPrefer the web versions? Add a Browser Source with \
          http://127.0.0.1:{port}/overlay (controller), /overlay3d, /overlaykbm (keyboard & \
          mouse) or /overlaykbm3d. Help → Input overlays has copy buttons."
     ));
     Sheet {
-        props: vec![
-            prop(
-                "style",
-                "Style",
-                true,
-                PropKind::List {
-                    editable: false,
-                    format: 3,
-                    items: styles,
-                },
-            ),
-            prop(
-                "layout",
-                "Layout",
-                true,
-                PropKind::List {
-                    editable: false,
-                    format: 3,
-                    items: layouts,
-                },
-            ),
-            prop(
-                "pad",
-                "Controller",
-                is_pad,
-                PropKind::List {
-                    editable: false,
-                    format: 1,
-                    items: pads,
-                },
-            ),
-            prop(
-                "scale",
-                "Drawing size",
-                true,
-                PropKind::Float {
-                    min: 0.5,
-                    max: 4.0,
-                    step: 0.1,
-                    slider: true,
-                    suffix: "×".into(),
-                },
-            ),
-            prop(
-                "trail",
-                "Movement pad (trail and speed)",
-                trainer && !is_pad,
-                PropKind::Bool,
-            ),
-            color("key_color", "Key colour", !trainer),
-            color(
-                "pressed_color",
-                if trainer {
-                    "Accent colour"
-                } else {
-                    "Pressed colour"
-                },
-                true,
-            ),
-            color("text_color", "Label colour", !trainer),
-            color("outline_color", "Outline colour", !trainer),
-            color("background", "Background", true),
-            prop("_about", "", true, PropKind::Text { mode: 3 }),
-        ],
+        props,
         settings,
         revision: 0,
     }

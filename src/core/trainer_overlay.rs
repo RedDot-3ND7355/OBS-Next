@@ -8,7 +8,7 @@
 
 use super::capture::CapturedFrame;
 use super::global_input::{self, std_pad, Snapshot};
-use super::input_overlay::{InputOverlayConfig, OverlayLayout};
+use super::input_overlay::{InputOverlayConfig, KeyboardPreset};
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -1030,12 +1030,16 @@ struct Kbm {
 }
 
 impl Kbm {
-    fn new(layout: OverlayLayout, trail: bool) -> Self {
-        let (rows, show_keys, show_mouse): (&'static [Row], bool, bool) = match layout {
-            OverlayLayout::Wasd => (&COMPACT, true, true),
-            OverlayLayout::Mouse => (&COMPACT, false, true),
-            _ => (&FULL, true, true),
+    fn new(cfg: &InputOverlayConfig) -> Self {
+        let trail = cfg.trail;
+        // The trainer's two keyboards: compact (WASD) and its full one,
+        // which every bigger preset uses.
+        let rows: &'static [Row] = if cfg.keyboard == KeyboardPreset::Wasd {
+            &COMPACT
+        } else {
+            &FULL
         };
+        let (show_keys, show_mouse) = (cfg.show_keyboard || !cfg.show_mouse, cfg.show_mouse);
         let full = rows.len() == FULL.len();
         let kbw = if full { 7.75 * P } else { 5.2 * P };
         let kbh = rows.len() as f32 * P;
@@ -1563,10 +1567,12 @@ pub(crate) fn run(
     stop: &AtomicBool,
     font: Option<&Font>,
 ) {
-    let design = match config.layout {
-        OverlayLayout::Xbox => Design::Pad { ps: false },
-        OverlayLayout::PlayStation => Design::Pad { ps: true },
-        l => Design::Kbm(Kbm::new(l, config.trail)),
+    let design = if config.layout.is_pad() {
+        Design::Pad {
+            ps: config.model.ps(),
+        }
+    } else {
+        Design::Kbm(Kbm::new(&config))
     };
     let start = Instant::now();
     let mut motion = Motion::default();

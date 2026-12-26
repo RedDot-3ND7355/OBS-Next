@@ -7,55 +7,53 @@
 //! + XInput, whatever window is focused), shared with the web overlays OBS
 //! Next serves.
 //!
-//! Only the keys in the chosen layout are shown, so typing in chat or a
-//! password box never shows up as letters on stream.
+//! Only the keys in the chosen layout are shown. The small layouts (gaming
+//! keys, WASD) never include enough to spell anything; the full keyboards
+//! light letters, digits and punctuation only while a game is in front
+//! (`focus`), so typing in chat or a password box never shows up on stream.
 
 use super::capture::CapturedFrame;
 use super::global_input::{self, std_pad, Pad};
+use super::pad_models::{self, PadModel, PadSpec};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// What the overlay shows.
+///
+/// `Wasd`, `Mouse`, `Xbox` and `PlayStation` are how earlier versions saved
+/// these (now a keyboard preset, the mouse toggle and a controller model);
+/// they're turned into the new settings when loaded (`migrated`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum OverlayLayout {
-    /// Left-hand gaming keys (1–5, Q–T, A–G, Z–V, Shift, Ctrl, Alt, Space)
-    /// and a mouse.
+    /// Keyboard and / or mouse (`keyboard`, `show_keyboard`, `show_mouse`).
     #[default]
     KeyboardMouse,
-    /// W A S D, Shift, Ctrl, Space and the mouse buttons.
+    /// A controller (`model`).
+    Controller,
     Wasd,
-    /// Mouse buttons and wheel click only.
     Mouse,
-    /// Xbox-style controller.
     Xbox,
-    /// PlayStation-style controller.
     PlayStation,
 }
 
 impl OverlayLayout {
-    pub const ALL: [OverlayLayout; 5] = [
-        OverlayLayout::KeyboardMouse,
-        OverlayLayout::Wasd,
-        OverlayLayout::Mouse,
-        OverlayLayout::Xbox,
-        OverlayLayout::PlayStation,
-    ];
+    pub const ALL: [OverlayLayout; 2] = [OverlayLayout::KeyboardMouse, OverlayLayout::Controller];
 
     pub fn label(self) -> &'static str {
         match self {
-            OverlayLayout::KeyboardMouse => "Keyboard + mouse",
-            OverlayLayout::Wasd => "WASD + mouse (compact)",
-            OverlayLayout::Mouse => "Mouse",
-            OverlayLayout::Xbox => "Controller (Xbox)",
-            OverlayLayout::PlayStation => "Controller (PlayStation)",
+            OverlayLayout::KeyboardMouse | OverlayLayout::Wasd | OverlayLayout::Mouse => {
+                "Keyboard & mouse"
+            }
+            _ => "Controller",
         }
     }
 
     fn key(self) -> &'static str {
         match self {
             OverlayLayout::KeyboardMouse => "keyboard_mouse",
+            OverlayLayout::Controller => "controller",
             OverlayLayout::Wasd => "wasd",
             OverlayLayout::Mouse => "mouse",
             OverlayLayout::Xbox => "xbox",
@@ -64,14 +62,89 @@ impl OverlayLayout {
     }
 
     fn from_key(s: &str) -> Self {
-        Self::ALL
-            .into_iter()
-            .find(|l| l.key() == s)
-            .unwrap_or_default()
+        [
+            OverlayLayout::KeyboardMouse,
+            OverlayLayout::Controller,
+            OverlayLayout::Wasd,
+            OverlayLayout::Mouse,
+            OverlayLayout::Xbox,
+            OverlayLayout::PlayStation,
+        ]
+        .into_iter()
+        .find(|l| l.key() == s)
+        .unwrap_or_default()
     }
 
     pub fn is_pad(self) -> bool {
-        matches!(self, OverlayLayout::Xbox | OverlayLayout::PlayStation)
+        matches!(
+            self,
+            OverlayLayout::Controller | OverlayLayout::Xbox | OverlayLayout::PlayStation
+        )
+    }
+}
+
+/// Which keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum KeyboardPreset {
+    /// Left-hand gaming keys (1–5, Q–T, A–G, Z–V, Shift, Ctrl, Alt, Space).
+    #[default]
+    Gaming,
+    /// W A S D, Shift, Ctrl, Space.
+    Wasd,
+    /// 60%: the main block.
+    Sixty,
+    /// 65%: main block, arrows and a column of navigation keys.
+    SixtyFive,
+    /// 75%: 65% plus the F-key row, packed tight.
+    SeventyFive,
+    /// Tenkeyless: full keyboard without the number pad.
+    Tkl,
+    /// Full size, with the number pad.
+    Full,
+}
+
+impl KeyboardPreset {
+    pub const ALL: [KeyboardPreset; 7] = [
+        KeyboardPreset::Gaming,
+        KeyboardPreset::Wasd,
+        KeyboardPreset::Sixty,
+        KeyboardPreset::SixtyFive,
+        KeyboardPreset::SeventyFive,
+        KeyboardPreset::Tkl,
+        KeyboardPreset::Full,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            KeyboardPreset::Gaming => "Gaming keys (left hand)",
+            KeyboardPreset::Wasd => "WASD (compact)",
+            KeyboardPreset::Sixty => "60%",
+            KeyboardPreset::SixtyFive => "65%",
+            KeyboardPreset::SeventyFive => "75%",
+            KeyboardPreset::Tkl => "Tenkeyless (TKL)",
+            KeyboardPreset::Full => "Full size",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            KeyboardPreset::Gaming => "gaming",
+            KeyboardPreset::Wasd => "wasd",
+            KeyboardPreset::Sixty => "60",
+            KeyboardPreset::SixtyFive => "65",
+            KeyboardPreset::SeventyFive => "75",
+            KeyboardPreset::Tkl => "tkl",
+            KeyboardPreset::Full => "full",
+        }
+    }
+
+    fn from_key(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.key() == s)
+    }
+
+    /// Has letters / digits that only light while a game is in front.
+    pub fn is_full(self) -> bool {
+        !matches!(self, KeyboardPreset::Gaming | KeyboardPreset::Wasd)
     }
 }
 
@@ -83,14 +156,21 @@ pub enum OverlayStyle {
     Native,
     /// The aim trainer's overlay design (overlays/overlay*.html).
     Trainer,
+    /// Controllers as lit 3D models (`pad3d`).
+    Model3D,
 }
 
 impl OverlayStyle {
-    pub const ALL: [OverlayStyle; 2] = [OverlayStyle::Native, OverlayStyle::Trainer];
+    pub const ALL: [OverlayStyle; 3] = [
+        OverlayStyle::Native,
+        OverlayStyle::Model3D,
+        OverlayStyle::Trainer,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
-            OverlayStyle::Native => "OBS Next",
+            OverlayStyle::Native => "OBS Next (flat)",
+            OverlayStyle::Model3D => "3D model (controllers)",
             OverlayStyle::Trainer => "Aim Trainer",
         }
     }
@@ -99,6 +179,7 @@ impl OverlayStyle {
         match self {
             OverlayStyle::Native => "native",
             OverlayStyle::Trainer => "trainer",
+            OverlayStyle::Model3D => "3d",
         }
     }
 
@@ -111,11 +192,64 @@ impl OverlayStyle {
     /// Default accent (pressed) colour.
     fn accent(self) -> [u8; 4] {
         match self {
-            OverlayStyle::Native => [34, 211, 238, 255],
+            OverlayStyle::Native | OverlayStyle::Model3D => [34, 211, 238, 255],
             OverlayStyle::Trainer => [0x4f, 0xd1, 0xc5, 255],
         }
     }
 }
+
+/// Where the 3D camera looks from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum View3D {
+    /// From the player's seat, a little above.
+    #[default]
+    Front,
+    /// Straight down on the face.
+    Top,
+    /// Turned to show the left / right side.
+    Left,
+    Right,
+    /// From behind and below: triggers and back paddles.
+    Back,
+}
+
+impl View3D {
+    pub const ALL: [View3D; 5] = [
+        View3D::Front,
+        View3D::Top,
+        View3D::Left,
+        View3D::Right,
+        View3D::Back,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            View3D::Front => "Front (player's view)",
+            View3D::Top => "Top down",
+            View3D::Left => "Angled left",
+            View3D::Right => "Angled right",
+            View3D::Back => "Back (triggers and paddles)",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            View3D::Front => "front",
+            View3D::Top => "top",
+            View3D::Left => "left",
+            View3D::Right => "right",
+            View3D::Back => "back",
+        }
+    }
+
+    fn from_key(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.key() == s)
+    }
+}
+
+/// What a back paddle lights with: its own report (DualSense Edge), or the
+/// button it's mapped to (most paddles just send that button).
+pub const PADDLE_OWN: i32 = -1;
 
 /// An Input Overlay source's settings (saved with the scene).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -123,6 +257,25 @@ impl OverlayStyle {
 pub struct InputOverlayConfig {
     pub style: OverlayStyle,
     pub layout: OverlayLayout,
+    /// Keyboard & mouse: which keyboard, and which of the two to show.
+    pub keyboard: KeyboardPreset,
+    pub show_keyboard: bool,
+    pub show_mouse: bool,
+    /// More programs that count as games for the full keyboards' letters
+    /// (besides fullscreen ones), e.g. "valorant, cs2".
+    pub games: String,
+    /// Controller: which model it looks like.
+    pub model: PadModel,
+    /// Each back paddle: `PADDLE_OWN` or the `std_pad` button it mirrors.
+    pub paddles: [i32; 4],
+    /// 3D: camera, tilting with the sticks, the shadow below, and the body
+    /// colour (alpha 0: the model's own).
+    pub view: View3D,
+    pub tilt: bool,
+    pub shadow: bool,
+    pub body_color: [u8; 4],
+    /// 3D: a .glb / .gltf to use instead of the built-in model (empty: none).
+    pub model_file: String,
     /// Aim Trainer style: the mouse movement pad (dot, trail, speed).
     pub trail: bool,
     /// Which controller (0: the first one connected).
@@ -144,6 +297,17 @@ impl Default for InputOverlayConfig {
         Self {
             style: OverlayStyle::Native,
             layout: OverlayLayout::KeyboardMouse,
+            keyboard: KeyboardPreset::Gaming,
+            show_keyboard: true,
+            show_mouse: true,
+            games: String::new(),
+            model: PadModel::XboxSeries,
+            paddles: [PADDLE_OWN; 4],
+            view: View3D::Front,
+            tilt: true,
+            shadow: true,
+            body_color: [0, 0, 0, 0],
+            model_file: String::new(),
             trail: true,
             pad: 0,
             scale: 1.5,
@@ -156,7 +320,46 @@ impl Default for InputOverlayConfig {
     }
 }
 
+/// Loads a saved config, turning earlier versions' layouts into the new
+/// settings (for `CaptureKind`'s `deserialize_with`).
+pub fn load_config<'de, D: serde::Deserializer<'de>>(d: D) -> Result<InputOverlayConfig, D::Error> {
+    InputOverlayConfig::deserialize(d).map(InputOverlayConfig::migrated)
+}
+
 impl InputOverlayConfig {
+    /// Earlier versions' layouts as the new settings.
+    pub fn migrated(mut self) -> Self {
+        match self.layout {
+            OverlayLayout::Wasd => {
+                self.layout = OverlayLayout::KeyboardMouse;
+                self.keyboard = KeyboardPreset::Wasd;
+            }
+            OverlayLayout::Mouse => {
+                self.layout = OverlayLayout::KeyboardMouse;
+                self.show_keyboard = false;
+                self.show_mouse = true;
+            }
+            OverlayLayout::Xbox => {
+                self.layout = OverlayLayout::Controller;
+                self.model = PadModel::XboxSeries;
+            }
+            OverlayLayout::PlayStation => {
+                self.layout = OverlayLayout::Controller;
+                self.model = PadModel::DualSense;
+            }
+            _ => {}
+        }
+        if !self.show_keyboard && !self.show_mouse {
+            self.show_keyboard = true;
+        }
+        self
+    }
+
+    /// The 3D style is for controllers: keyboards draw flat.
+    pub fn draws_3d(&self) -> bool {
+        self.style == OverlayStyle::Model3D && self.layout.is_pad()
+    }
+
     /// As settings for the Properties window (colours the OBS way,
     /// 0xAABBGGRR, like the other colour pickers there).
     pub fn to_settings(&self) -> serde_json::Value {
@@ -164,6 +367,21 @@ impl InputOverlayConfig {
             "style": self.style.key(),
             "trail": self.trail,
             "layout": self.layout.key(),
+            "keyboard": self.keyboard.key(),
+            "show_keyboard": self.show_keyboard,
+            "show_mouse": self.show_mouse,
+            "games": self.games,
+            "model": self.model.key(),
+            "paddle_1": self.paddles[0],
+            "paddle_2": self.paddles[1],
+            "paddle_3": self.paddles[2],
+            "paddle_4": self.paddles[3],
+            "view": self.view.key(),
+            "tilt": self.tilt,
+            "shadow": self.shadow,
+            "custom_body": self.body_color[3] > 0,
+            "body_color": obs_color([self.body_color[0], self.body_color[1], self.body_color[2], 255]),
+            "model_file": self.model_file,
             "pad": self.pad,
             "scale": self.scale,
             "key_color": obs_color(self.key_color),
@@ -178,11 +396,15 @@ impl InputOverlayConfig {
     pub fn with_settings(&self, v: &serde_json::Value) -> Self {
         let color =
             |k: &str, old: [u8; 4]| v.get(k).and_then(|c| c.as_i64()).map(rgba).unwrap_or(old);
-        let mut next = self.with_settings_raw(v, color);
+        let mut next = self.with_settings_raw(v, color).migrated();
         // Switching style with the other style's default accent: take this
         // style's default (the trainer's teal / OBS Next's cyan).
         if next.style != self.style && next.pressed_color == self.style.accent() {
             next.pressed_color = next.style.accent();
+        }
+        // Another model: its paddles start as their own again.
+        if next.model != self.model {
+            next.paddles = [PADDLE_OWN; 4];
         }
         next
     }
@@ -192,21 +414,43 @@ impl InputOverlayConfig {
         v: &serde_json::Value,
         color: impl Fn(&str, [u8; 4]) -> [u8; 4],
     ) -> Self {
+        let str_of = |k: &str| v.get(k).and_then(|l| l.as_str());
+        let bool_of = |k: &str, old: bool| v.get(k).and_then(|t| t.as_bool()).unwrap_or(old);
+        let mut paddles = self.paddles;
+        for (i, p) in paddles.iter_mut().enumerate() {
+            if let Some(n) = v.get(format!("paddle_{}", i + 1)).and_then(|n| n.as_i64()) {
+                *p = (n as i32).clamp(PADDLE_OWN, std_pad::STANDARD as i32 - 1);
+            }
+        }
+        let custom_body = bool_of("custom_body", self.body_color[3] > 0);
+        let body_color = if custom_body {
+            let mut c = color("body_color", self.body_color);
+            c[3] = 255;
+            c
+        } else {
+            [0, 0, 0, 0]
+        };
         Self {
-            style: v
-                .get("style")
-                .and_then(|l| l.as_str())
-                .map(OverlayStyle::from_key)
-                .unwrap_or(self.style),
-            trail: v
-                .get("trail")
-                .and_then(|t| t.as_bool())
-                .unwrap_or(self.trail),
-            layout: v
-                .get("layout")
-                .and_then(|l| l.as_str())
-                .map(OverlayLayout::from_key)
-                .unwrap_or(self.layout),
+            style: str_of("style").map(OverlayStyle::from_key).unwrap_or(self.style),
+            trail: bool_of("trail", self.trail),
+            layout: str_of("layout").map(OverlayLayout::from_key).unwrap_or(self.layout),
+            keyboard: str_of("keyboard")
+                .and_then(KeyboardPreset::from_key)
+                .unwrap_or(self.keyboard),
+            show_keyboard: bool_of("show_keyboard", self.show_keyboard),
+            show_mouse: bool_of("show_mouse", self.show_mouse),
+            games: str_of("games").map(str::to_string).unwrap_or_else(|| self.games.clone()),
+            model: str_of("model")
+                .and_then(PadModel::from_key)
+                .unwrap_or(self.model),
+            paddles,
+            view: str_of("view").and_then(View3D::from_key).unwrap_or(self.view),
+            tilt: bool_of("tilt", self.tilt),
+            shadow: bool_of("shadow", self.shadow),
+            body_color,
+            model_file: str_of("model_file")
+                .map(|s| s.trim().trim_matches('"').to_string())
+                .unwrap_or_else(|| self.model_file.clone()),
             pad: v
                 .get("pad")
                 .and_then(|p| p.as_u64())
@@ -222,6 +466,14 @@ impl InputOverlayConfig {
             text_color: color("text_color", self.text_color),
             outline_color: color("outline_color", self.outline_color),
             background: color("background", self.background),
+        }
+    }
+
+    /// The button a paddle lights with (`paddles` index → `std_pad` index).
+    pub fn paddle_button(&self, i: usize) -> usize {
+        match self.paddles.get(i).copied().unwrap_or(PADDLE_OWN) {
+            n if n >= 0 => n as usize,
+            _ => std_pad::PADDLE1 + i.min(3),
         }
     }
 }
@@ -262,6 +514,8 @@ enum Shape {
     Rect(f32, f32, f32, f32, f32),
     /// cx, cy, radius.
     Circle(f32, f32, f32),
+    /// A controller's shell: model, where its origin is (px) and px per mm.
+    Body(PadModel, f32, f32, f32),
 }
 
 /// Label drawn on an element.
@@ -276,17 +530,35 @@ enum Mark {
     None,
 }
 
+/// A face button's own colour, from its label (letters: Xbox, symbols:
+/// PlayStation).
+fn face_lit(el: &El) -> Option<[u8; 4]> {
+    let Bind::Button(b) = el.bind else {
+        return None;
+    };
+    let ps = match el.mark {
+        Mark::Cross | Mark::Ring | Mark::Square | Mark::Triangle => true,
+        Mark::Text("A" | "B" | "X" | "Y") => false,
+        _ => return None,
+    };
+    pad_models::lit_color(ps, b).map(|c| [c[0], c[1], c[2], 255])
+}
+
 #[derive(Debug, Clone, Copy)]
 struct El {
     shape: Shape,
     bind: Bind,
     mark: Mark,
+    /// Lights only while a game is in front (full keyboards' letters).
+    private: bool,
 }
 
 struct Layout {
     width: f32,
     height: f32,
     elements: Vec<El>,
+    /// Controllers: where "not connected" goes (between the grips).
+    notice_y: f32,
 }
 
 const VK_LBUTTON: u32 = 0x01;
@@ -299,16 +571,32 @@ const U: f32 = 50.0;
 const MARGIN: f32 = 10.0;
 
 fn key(x: f32, y: f32, w: f32, vk: u32, label: &'static str) -> El {
+    key_wh(x, y, w, 1.0, vk, label, false)
+}
+
+/// A key `w` × `h` units at grid (x, y); `private`: lights only while a
+/// game is in front.
+fn key_wh(x: f32, y: f32, w: f32, h: f32, vk: u32, label: &'static str, private: bool) -> El {
     El {
         shape: Shape::Rect(
             MARGIN + x * U + 3.0,
             MARGIN + y * U + 3.0,
             w * U - 6.0,
-            U - 6.0,
+            h * U - 6.0,
             8.0,
         ),
         bind: Bind::Key(vk),
         mark: Mark::Text(label),
+        private,
+    }
+}
+
+fn el(shape: Shape, bind: Bind, mark: Mark) -> El {
+    El {
+        shape,
+        bind,
+        mark,
+        private: false,
     }
 }
 
@@ -317,88 +605,220 @@ fn mouse(out: &mut Vec<El>, x: f32, y: f32, w: f32, h: f32) {
     let (x0, y0) = (MARGIN + x * U, MARGIN + y * U);
     let (mw, mh) = (w * U, h * U);
     let half = mw / 2.0;
-    out.push(El {
-        shape: Shape::Rect(x0, y0, mw, mh, mw * 0.45),
-        bind: Bind::None,
-        mark: Mark::None,
-    });
+    out.push(el(Shape::Rect(x0, y0, mw, mh, mw * 0.45), Bind::None, Mark::None));
     let bh = mh * 0.4;
-    out.push(El {
-        shape: Shape::Rect(x0 + 5.0, y0 + 5.0, half - 8.0, bh, 14.0),
-        bind: Bind::Key(VK_LBUTTON),
-        mark: Mark::Text("L"),
-    });
-    out.push(El {
-        shape: Shape::Rect(x0 + half + 3.0, y0 + 5.0, half - 8.0, bh, 14.0),
-        bind: Bind::Key(VK_RBUTTON),
-        mark: Mark::Text("R"),
-    });
+    out.push(el(
+        Shape::Rect(x0 + 5.0, y0 + 5.0, half - 8.0, bh, 14.0),
+        Bind::Key(VK_LBUTTON),
+        Mark::Text("L"),
+    ));
+    out.push(el(
+        Shape::Rect(x0 + half + 3.0, y0 + 5.0, half - 8.0, bh, 14.0),
+        Bind::Key(VK_RBUTTON),
+        Mark::Text("R"),
+    ));
     // Wheel (click / scroll), between the buttons.
-    out.push(El {
-        shape: Shape::Rect(x0 + half - 6.0, y0 + bh * 0.25, 12.0, bh * 0.55, 6.0),
-        bind: Bind::Wheel,
-        mark: Mark::None,
-    });
+    out.push(el(
+        Shape::Rect(x0 + half - 6.0, y0 + bh * 0.25, 12.0, bh * 0.55, 6.0),
+        Bind::Wheel,
+        Mark::None,
+    ));
     // Movement.
-    out.push(El {
-        shape: Shape::Circle(x0 + half, y0 + mh * 0.72, mw * 0.2),
-        bind: Bind::Motion,
-        mark: Mark::None,
-    });
+    out.push(el(
+        Shape::Circle(x0 + half, y0 + mh * 0.72, mw * 0.2),
+        Bind::Motion,
+        Mark::None,
+    ));
     // Side buttons on the left edge.
     let sy = y0 + bh + 18.0;
-    out.push(El {
-        shape: Shape::Rect(x0 + 6.0, sy, 14.0, mh * 0.13, 6.0),
-        bind: Bind::Key(VK_XBUTTON2),
-        mark: Mark::None,
-    });
-    out.push(El {
-        shape: Shape::Rect(x0 + 6.0, sy + mh * 0.13 + 6.0, 14.0, mh * 0.13, 6.0),
-        bind: Bind::Key(VK_XBUTTON1),
-        mark: Mark::None,
-    });
+    out.push(el(
+        Shape::Rect(x0 + 6.0, sy, 14.0, mh * 0.13, 6.0),
+        Bind::Key(VK_XBUTTON2),
+        Mark::None,
+    ));
+    out.push(el(
+        Shape::Rect(x0 + 6.0, sy + mh * 0.13 + 6.0, 14.0, mh * 0.13, 6.0),
+        Bind::Key(VK_XBUTTON1),
+        Mark::None,
+    ));
 }
 
-fn layout(kind: OverlayLayout) -> Layout {
-    let mut e = Vec::new();
-    match kind {
-        OverlayLayout::KeyboardMouse => {
+/// One keyboard key: label, virtual key, width (units). vk 0: a gap.
+type K = (&'static str, u32, f32);
+
+/// Letters, digits and punctuation: what typing shows. Lit on the full
+/// keyboards only while a game is in front.
+fn is_text_key(vk: u32) -> bool {
+    matches!(vk, 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDE | 0xE2)
+}
+
+/// A row of keys from grid (x, y). Returns where it ends.
+fn row(e: &mut Vec<El>, x: f32, y: f32, keys: &[K], private: bool) -> f32 {
+    let mut x = x;
+    for &(label, vk, w) in keys {
+        if vk != 0 {
+            e.push(key_wh(x, y, w, 1.0, vk, label, private && is_text_key(vk)));
+        }
+        x += w;
+    }
+    x
+}
+
+const NUM_ROW: [K; 13] = [
+    ("1", 0x31, 1.0),
+    ("2", 0x32, 1.0),
+    ("3", 0x33, 1.0),
+    ("4", 0x34, 1.0),
+    ("5", 0x35, 1.0),
+    ("6", 0x36, 1.0),
+    ("7", 0x37, 1.0),
+    ("8", 0x38, 1.0),
+    ("9", 0x39, 1.0),
+    ("0", 0x30, 1.0),
+    ("-", 0xBD, 1.0),
+    ("=", 0xBB, 1.0),
+    ("Backspace", 0x08, 2.0),
+];
+const TOP_ROW: [K; 14] = [
+    ("Tab", 0x09, 1.5),
+    ("Q", 0x51, 1.0),
+    ("W", 0x57, 1.0),
+    ("E", 0x45, 1.0),
+    ("R", 0x52, 1.0),
+    ("T", 0x54, 1.0),
+    ("Y", 0x59, 1.0),
+    ("U", 0x55, 1.0),
+    ("I", 0x49, 1.0),
+    ("O", 0x4F, 1.0),
+    ("P", 0x50, 1.0),
+    ("[", 0xDB, 1.0),
+    ("]", 0xDD, 1.0),
+    ("\\", 0xDC, 1.5),
+];
+const HOME_ROW: [K; 13] = [
+    ("Caps", 0x14, 1.75),
+    ("A", 0x41, 1.0),
+    ("S", 0x53, 1.0),
+    ("D", 0x44, 1.0),
+    ("F", 0x46, 1.0),
+    ("G", 0x47, 1.0),
+    ("H", 0x48, 1.0),
+    ("J", 0x4A, 1.0),
+    ("K", 0x4B, 1.0),
+    ("L", 0x4C, 1.0),
+    (";", 0xBA, 1.0),
+    ("'", 0xDE, 1.0),
+    ("Enter", 0x0D, 2.25),
+];
+const SHIFT_KEYS: [K; 11] = [
+    ("Shift", 0xA0, 2.25),
+    ("Z", 0x5A, 1.0),
+    ("X", 0x58, 1.0),
+    ("C", 0x43, 1.0),
+    ("V", 0x56, 1.0),
+    ("B", 0x42, 1.0),
+    ("N", 0x4E, 1.0),
+    ("M", 0x4D, 1.0),
+    (",", 0xBC, 1.0),
+    (".", 0xBE, 1.0),
+    ("/", 0xBF, 1.0),
+];
+const FKEYS: [(&str, u32); 12] = [
+    ("F1", 0x70),
+    ("F2", 0x71),
+    ("F3", 0x72),
+    ("F4", 0x73),
+    ("F5", 0x74),
+    ("F6", 0x75),
+    ("F7", 0x76),
+    ("F8", 0x77),
+    ("F9", 0x78),
+    ("F10", 0x79),
+    ("F11", 0x7A),
+    ("F12", 0x7B),
+];
+
+/// The main block (number row to space bar) at grid (x, y), 15 units wide.
+/// `esc_first`: Esc in place of the backtick (60% / 65% / 75% boards).
+/// `compact_right`: the right side shrunk for arrows (65% / 75%).
+fn main_block(e: &mut Vec<El>, x: f32, y: f32, esc_first: bool, compact_right: bool) {
+    let first: K = if esc_first {
+        ("Esc", 0x1B, 1.0)
+    } else {
+        ("`", 0xC0, 1.0)
+    };
+    let x1 = row(e, x, y, &[first], true);
+    row(e, x1, y, &NUM_ROW, true);
+    row(e, x, y + 1.0, &TOP_ROW, true);
+    row(e, x, y + 2.0, &HOME_ROW, true);
+    let x3 = row(e, x, y + 3.0, &SHIFT_KEYS, true);
+    let rshift = if compact_right { 1.75 } else { 2.75 };
+    row(e, x3, y + 3.0, &[("Shift", 0xA1, rshift)], true);
+    if compact_right {
+        row(
+            e,
+            x,
+            y + 4.0,
+            &[
+                ("Ctrl", 0xA2, 1.25),
+                ("Win", 0x5B, 1.25),
+                ("Alt", 0xA4, 1.25),
+                ("Space", 0x20, 6.25),
+                ("Alt", 0xA5, 1.0),
+                ("Ctrl", 0xA3, 1.0),
+            ],
+            true,
+        );
+    } else {
+        row(
+            e,
+            x,
+            y + 4.0,
+            &[
+                ("Ctrl", 0xA2, 1.25),
+                ("Win", 0x5B, 1.25),
+                ("Alt", 0xA4, 1.25),
+                ("Space", 0x20, 6.25),
+                ("Alt", 0xA5, 1.25),
+                ("Win", 0x5C, 1.25),
+                ("Menu", 0x5D, 1.25),
+                ("Ctrl", 0xA3, 1.25),
+            ],
+            true,
+        );
+    }
+}
+
+/// Arrows with the up arrow at grid (x + 1, y) and the rest below it.
+fn arrows(e: &mut Vec<El>, x: f32, y: f32) {
+    e.push(key(x + 1.0, y, 1.0, 0x26, "↑"));
+    e.push(key(x, y + 1.0, 1.0, 0x25, "←"));
+    e.push(key(x + 1.0, y + 1.0, 1.0, 0x28, "↓"));
+    e.push(key(x + 2.0, y + 1.0, 1.0, 0x27, "→"));
+}
+
+/// A keyboard preset's keys. Returns (width, height) in units.
+fn keyboard(e: &mut Vec<El>, preset: KeyboardPreset) -> (f32, f32) {
+    match preset {
+        KeyboardPreset::Gaming => {
             e.push(key(0.0, 0.0, 1.0, 0x1B, "Esc"));
-            for (i, (vk, l)) in [
-                (0x31, "1"),
-                (0x32, "2"),
-                (0x33, "3"),
-                (0x34, "4"),
-                (0x35, "5"),
-            ]
-            .into_iter()
-            .enumerate()
+            for (i, (vk, l)) in [(0x31, "1"), (0x32, "2"), (0x33, "3"), (0x34, "4"), (0x35, "5")]
+                .into_iter()
+                .enumerate()
             {
                 e.push(key(1.0 + i as f32, 0.0, 1.0, vk, l));
             }
             e.push(key(0.0, 1.0, 1.5, 0x09, "Tab"));
-            for (i, (vk, l)) in [
-                (0x51, "Q"),
-                (0x57, "W"),
-                (0x45, "E"),
-                (0x52, "R"),
-                (0x54, "T"),
-            ]
-            .into_iter()
-            .enumerate()
+            for (i, (vk, l)) in [(0x51, "Q"), (0x57, "W"), (0x45, "E"), (0x52, "R"), (0x54, "T")]
+                .into_iter()
+                .enumerate()
             {
                 e.push(key(1.5 + i as f32, 1.0, 1.0, vk, l));
             }
             e.push(key(0.0, 2.0, 1.75, 0x14, "Caps"));
-            for (i, (vk, l)) in [
-                (0x41, "A"),
-                (0x53, "S"),
-                (0x44, "D"),
-                (0x46, "F"),
-                (0x47, "G"),
-            ]
-            .into_iter()
-            .enumerate()
+            for (i, (vk, l)) in [(0x41, "A"), (0x53, "S"), (0x44, "D"), (0x46, "F"), (0x47, "G")]
+                .into_iter()
+                .enumerate()
             {
                 e.push(key(1.75 + i as f32, 2.0, 1.0, vk, l));
             }
@@ -412,14 +832,9 @@ fn layout(kind: OverlayLayout) -> Layout {
             e.push(key(0.0, 4.0, 1.5, 0x11, "Ctrl"));
             e.push(key(1.5, 4.0, 1.25, 0x12, "Alt"));
             e.push(key(2.75, 4.0, 3.75, 0x20, "Space"));
-            mouse(&mut e, 7.1, 0.3, 2.4, 4.5);
-            Layout {
-                width: 9.5 * U + 2.0 * MARGIN,
-                height: 5.0 * U + 2.0 * MARGIN,
-                elements: e,
-            }
+            (6.5, 5.0)
         }
-        OverlayLayout::Wasd => {
+        KeyboardPreset::Wasd => {
             e.push(key(1.0, 0.0, 1.0, 0x57, "W"));
             e.push(key(0.0, 1.0, 1.0, 0x41, "A"));
             e.push(key(1.0, 1.0, 1.0, 0x53, "S"));
@@ -427,120 +842,248 @@ fn layout(kind: OverlayLayout) -> Layout {
             e.push(key(0.0, 2.0, 1.5, 0x10, "Shift"));
             e.push(key(1.5, 2.0, 1.5, 0x11, "Ctrl"));
             e.push(key(0.0, 3.0, 3.0, 0x20, "Space"));
-            mouse(&mut e, 3.5, 0.0, 2.0, 4.0);
-            Layout {
-                width: 5.5 * U + 2.0 * MARGIN,
-                height: 4.0 * U + 2.0 * MARGIN,
-                elements: e,
-            }
+            (3.0, 4.0)
         }
-        OverlayLayout::Mouse => {
-            mouse(&mut e, 0.0, 0.0, 2.4, 4.0);
-            Layout {
-                width: 2.4 * U + 2.0 * MARGIN,
-                height: 4.0 * U + 2.0 * MARGIN,
-                elements: e,
-            }
+        KeyboardPreset::Sixty => {
+            main_block(e, 0.0, 0.0, true, false);
+            (15.0, 5.0)
         }
-        OverlayLayout::Xbox | OverlayLayout::PlayStation => pad_layout(kind),
+        KeyboardPreset::SixtyFive | KeyboardPreset::SeventyFive => {
+            let y = if preset == KeyboardPreset::SeventyFive {
+                e.push(key(0.0, 0.0, 1.0, 0x1B, "Esc"));
+                for (i, (l, vk)) in FKEYS.into_iter().enumerate() {
+                    // Groups of four, a small gap between them.
+                    let gx = 1.25 + i as f32 + (i / 4) as f32 * 0.25;
+                    e.push(key(gx, 0.0, 1.0, vk, l));
+                }
+                e.push(key(15.0, 0.0, 1.0, 0x2C, "PrtSc"));
+                1.25
+            } else {
+                0.0
+            };
+            main_block(e, 0.0, y, preset == KeyboardPreset::SixtyFive, true);
+            e.push(key(15.0, y, 1.0, 0x2E, "Del"));
+            e.push(key(15.0, y + 1.0, 1.0, 0x21, "PgUp"));
+            e.push(key(15.0, y + 2.0, 1.0, 0x22, "PgDn"));
+            e.push(key(15.0, y + 3.0, 1.0, 0x23, "End"));
+            arrows(e, 13.0, y + 3.0);
+            (16.0, y + 5.0)
+        }
+        KeyboardPreset::Tkl | KeyboardPreset::Full => {
+            e.push(key(0.0, 0.0, 1.0, 0x1B, "Esc"));
+            for (i, (l, vk)) in FKEYS.into_iter().enumerate() {
+                let gx = 2.0 + i as f32 + (i / 4) as f32 * 0.5;
+                e.push(key(gx, 0.0, 1.0, vk, l));
+            }
+            let y = 1.25;
+            main_block(e, 0.0, y, false, false);
+            let nx = 15.25;
+            for (i, (l, vk)) in [("PrtSc", 0x2C), ("ScrLk", 0x91), ("Pause", 0x13)]
+                .into_iter()
+                .enumerate()
+            {
+                e.push(key(nx + i as f32, 0.0, 1.0, vk, l));
+            }
+            for (i, (l, vk)) in [("Ins", 0x2D), ("Home", 0x24), ("PgUp", 0x21)]
+                .into_iter()
+                .enumerate()
+            {
+                e.push(key(nx + i as f32, y, 1.0, vk, l));
+            }
+            for (i, (l, vk)) in [("Del", 0x2E), ("End", 0x23), ("PgDn", 0x22)]
+                .into_iter()
+                .enumerate()
+            {
+                e.push(key(nx + i as f32, y + 1.0, 1.0, vk, l));
+            }
+            arrows(e, nx, y + 3.0);
+            if preset == KeyboardPreset::Tkl {
+                return (nx + 3.0, y + 5.0);
+            }
+            let px = nx + 3.25;
+            let np = |e: &mut Vec<El>, x: f32, yy: f32, w: f32, h: f32, vk: u32, l: &'static str| {
+                e.push(key_wh(px + x, y + yy, w, h, vk, l, is_text_key(vk)));
+            };
+            np(e, 0.0, 0.0, 1.0, 1.0, 0x90, "Num");
+            np(e, 1.0, 0.0, 1.0, 1.0, 0x6F, "/");
+            np(e, 2.0, 0.0, 1.0, 1.0, 0x6A, "*");
+            np(e, 3.0, 0.0, 1.0, 1.0, 0x6D, "-");
+            for (i, (vk, l)) in [(0x67, "7"), (0x68, "8"), (0x69, "9")].into_iter().enumerate() {
+                np(e, i as f32, 1.0, 1.0, 1.0, vk, l);
+            }
+            np(e, 3.0, 1.0, 1.0, 2.0, 0x6B, "+");
+            for (i, (vk, l)) in [(0x64, "4"), (0x65, "5"), (0x66, "6")].into_iter().enumerate() {
+                np(e, i as f32, 2.0, 1.0, 1.0, vk, l);
+            }
+            for (i, (vk, l)) in [(0x61, "1"), (0x62, "2"), (0x63, "3")].into_iter().enumerate() {
+                np(e, i as f32, 3.0, 1.0, 1.0, vk, l);
+            }
+            np(e, 3.0, 3.0, 1.0, 2.0, global_input::VK_NUMPAD_ENTER, "Enter");
+            np(e, 0.0, 4.0, 2.0, 1.0, 0x60, "0");
+            np(e, 2.0, 4.0, 1.0, 1.0, 0x6E, ".");
+            (px + 4.0, y + 5.0)
+        }
     }
 }
 
-fn pad_layout(kind: OverlayLayout) -> Layout {
-    let ps = kind == OverlayLayout::PlayStation;
+fn layout(cfg: &InputOverlayConfig) -> Layout {
+    if cfg.layout.is_pad() {
+        return pad_layout(cfg);
+    }
+    let mut e = Vec::new();
+    let (kw, kh) = if cfg.show_keyboard || !cfg.show_mouse {
+        keyboard(&mut e, cfg.keyboard)
+    } else {
+        (0.0, 0.0)
+    };
+    let mut w = kw;
+    let mut h = kh;
+    if cfg.show_mouse {
+        // Beside the keyboard, as tall as it (within reason).
+        let (mw, mh) = if kh > 0.0 {
+            (2.4, (kh - 0.2).clamp(3.6, 4.5))
+        } else {
+            (2.4, 4.0)
+        };
+        let mx = if kw > 0.0 { kw + 0.6 } else { 0.0 };
+        let my = if kh > mh { kh - mh } else { 0.0 };
+        mouse(&mut e, mx, my + if kh > 0.0 && kh <= mh { 0.3 } else { 0.0 }, mw, mh);
+        w = mx + mw;
+        h = h.max(mh + if kh > 0.0 && kh <= mh { 0.3 } else { 0.0 });
+    }
+    Layout {
+        width: w * U + 2.0 * MARGIN,
+        height: h * U + 2.0 * MARGIN,
+        elements: e,
+        notice_y: 0.0,
+    }
+}
+
+/// Pixels per millimetre for flat controllers at drawing size 1.
+const PAD_K: f32 = 2.8;
+
+/// A controller model, flat, from its spec.
+fn pad_layout(cfg: &InputOverlayConfig) -> Layout {
+    let spec: &PadSpec = cfg.model.spec();
+    let ps = spec.ps;
+    let (x0, y0, x1, y1) = spec.bounds();
+    let k = PAD_K;
+    let (ox, oy) = (MARGIN - x0 * k, MARGIN - y0 * k);
+    let at = |(x, y): (f32, f32)| (ox + x * k, oy + y * k);
+    let rect = |(cx, cy): (f32, f32), w: f32, h: f32, r: f32| {
+        let (px, py) = at((cx, cy));
+        Shape::Rect(px - w * k / 2.0, py - h * k / 2.0, w * k, h * k, r * k)
+    };
+    let circle = |c: (f32, f32), r: f32| {
+        let (px, py) = at(c);
+        Shape::Circle(px, py, r * k)
+    };
     let mut e = Vec::new();
     let text = |t: &'static str| Mark::Text(t);
-    // Body.
-    e.push(El {
-        shape: Shape::Rect(10.0, 30.0, 420.0, 260.0, 110.0),
-        bind: Bind::None,
-        mark: Mark::None,
-    });
-    // Triggers and bumpers.
+    let top = spec.top();
+    // Triggers (behind the shell's top edge) and bumpers.
     let (lt, rt, lb, rb) = if ps {
         ("L2", "R2", "L1", "R1")
     } else {
         ("LT", "RT", "LB", "RB")
     };
-    e.push(El {
-        shape: Shape::Rect(70.0, 4.0, 70.0, 34.0, 9.0),
-        bind: Bind::Trigger(false),
-        mark: text(lt),
-    });
-    e.push(El {
-        shape: Shape::Rect(300.0, 4.0, 70.0, 34.0, 9.0),
-        bind: Bind::Trigger(true),
-        mark: text(rt),
-    });
-    e.push(El {
-        shape: Shape::Rect(55.0, 46.0, 100.0, 24.0, 11.0),
-        bind: Bind::Button(std_pad::LB),
-        mark: text(lb),
-    });
-    e.push(El {
-        shape: Shape::Rect(285.0, 46.0, 100.0, 24.0, 11.0),
-        bind: Bind::Button(std_pad::RB),
-        mark: text(rb),
-    });
-    // Sticks and d-pad: Xbox has the left stick up top, PlayStation the d-pad.
-    let (lstick, dpad) = if ps {
-        ((170.0, 220.0), (115.0, 135.0))
-    } else {
-        ((115.0, 135.0), (170.0, 220.0))
-    };
-    let rstick = (275.0, 220.0);
-    e.push(El {
-        shape: Shape::Circle(lstick.0, lstick.1, 38.0),
-        bind: Bind::Stick(false, std_pad::LS),
-        mark: Mark::None,
-    });
-    e.push(El {
-        shape: Shape::Circle(rstick.0, rstick.1, 38.0),
-        bind: Bind::Stick(true, std_pad::RS),
-        mark: Mark::None,
-    });
-    let (dx, dy) = dpad;
-    for (rect, mask) in [
-        ((dx - 13.0, dy - 41.0, 26.0, 29.0), std_pad::UP),
-        ((dx - 13.0, dy + 12.0, 26.0, 29.0), std_pad::DOWN),
-        ((dx - 41.0, dy - 13.0, 29.0, 26.0), std_pad::LEFT),
-        ((dx + 12.0, dy - 13.0, 29.0, 26.0), std_pad::RIGHT),
+    let (tx, tw) = spec.trigger;
+    e.push(el(rect((tx, top - 9.0), tw, 10.0, 3.0), Bind::Trigger(false), text(lt)));
+    e.push(el(rect((-tx, top - 9.0), tw, 10.0, 3.0), Bind::Trigger(true), text(rt)));
+    // Back paddles peek out under the grips (they're behind the shell).
+    let back: Vec<(usize, &pad_models::Paddle)> = spec
+        .paddles
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.back)
+        .collect();
+    // Spread out from the middle, inner ones first on each side.
+    let strip = y1 + 3.0;
+    for side in [-1.0f32, 1.0] {
+        let mut mine: Vec<&(usize, &pad_models::Paddle)> =
+            back.iter().filter(|(_, p)| p.pos.0.signum() == side).collect();
+        mine.sort_by(|a, b| a.1.pos.0.abs().total_cmp(&b.1.pos.0.abs()));
+        for (j, &&(i, p)) in mine.iter().enumerate() {
+            e.push(el(
+                rect((side * (24.0 + 21.0 * j as f32), strip + 4.0), 18.0, 7.0, 3.5),
+                Bind::Button(cfg.paddle_button(i)),
+                text(p.label),
+            ));
+        }
+    }
+    e.push(el(
+        Shape::Body(cfg.model, ox, oy, k),
+        Bind::None,
+        Mark::None,
+    ));
+    let (bx, bw) = spec.bumper;
+    e.push(el(rect((bx, top - 1.0), bw, 7.5, 3.5), Bind::Button(std_pad::LB), text(lb)));
+    e.push(el(rect((-bx, top - 1.0), bw, 7.5, 3.5), Bind::Button(std_pad::RB), text(rb)));
+    if let Some((c, w, h)) = spec.touchpad {
+        e.push(el(rect(c, w, h, 4.0), Bind::Button(std_pad::TOUCHPAD), Mark::None));
+    }
+    // Sticks.
+    let well = spec.well;
+    e.push(el(circle(spec.lstick, well), Bind::Stick(false, std_pad::LS), Mark::None));
+    e.push(el(circle(spec.rstick, well), Bind::Stick(true, std_pad::RS), Mark::None));
+    // D-pad.
+    let s = spec.dpad_size;
+    let (dx, dy) = spec.dpad;
+    if matches!(spec.dpad_kind, pad_models::DpadKind::Disc | pad_models::DpadKind::Hybrid) {
+        e.push(el(circle(spec.dpad, s * 0.56), Bind::None, Mark::None));
+    }
+    let arm = s * 0.36;
+    let len = s / 2.0 - s * 0.16;
+    let mid = s * 0.16 + len / 2.0;
+    for (c, w, h, mask) in [
+        ((dx, dy - mid), arm, len, std_pad::UP),
+        ((dx, dy + mid), arm, len, std_pad::DOWN),
+        ((dx - mid, dy), len, arm, std_pad::LEFT),
+        ((dx + mid, dy), len, arm, std_pad::RIGHT),
     ] {
-        e.push(El {
-            shape: Shape::Rect(rect.0, rect.1, rect.2, rect.3, 6.0),
-            bind: Bind::Button(mask),
-            mark: Mark::None,
-        });
+        e.push(el(rect(c, w, h, 1.6), Bind::Button(mask), Mark::None));
     }
     // Face buttons.
-    let (fx, fy) = (330.0, 135.0);
-    for ((ox, oy), mask, xbox, sym) in [
-        ((0.0, -31.0), std_pad::Y, "Y", Mark::Triangle),
-        ((0.0, 31.0), std_pad::A, "A", Mark::Cross),
-        ((-31.0, 0.0), std_pad::X, "X", Mark::Square),
-        ((31.0, 0.0), std_pad::B, "B", Mark::Ring),
-    ] {
-        e.push(El {
-            shape: Shape::Circle(fx + ox, fy + oy, 16.0),
-            bind: Bind::Button(mask),
-            mark: if ps { sym } else { text(xbox) },
-        });
+    for (mask, (fx, fy)) in pad_models::face_buttons(spec) {
+        let mark = match (ps, mask) {
+            (true, std_pad::Y) => Mark::Triangle,
+            (true, std_pad::A) => Mark::Cross,
+            (true, std_pad::X) => Mark::Square,
+            (true, _) => Mark::Ring,
+            (false, std_pad::Y) => text("Y"),
+            (false, std_pad::A) => text("A"),
+            (false, std_pad::X) => text("X"),
+            (false, _) => text("B"),
+        };
+        e.push(el(
+            circle((spec.face.0 + fx, spec.face.1 + fy), spec.face_r),
+            Bind::Button(mask),
+            mark,
+        ));
     }
-    // View / Menu (Share / Options).
-    e.push(El {
-        shape: Shape::Rect(190.0, 128.0, 26.0, 15.0, 7.0),
-        bind: Bind::Button(std_pad::BACK),
-        mark: Mark::None,
-    });
-    e.push(El {
-        shape: Shape::Rect(224.0, 128.0, 26.0, 15.0, 7.0),
-        bind: Bind::Button(std_pad::START),
-        mark: Mark::None,
-    });
+    // View / menu / share / home / mute.
+    for sm in spec.small {
+        let shape = match sm.shape {
+            pad_models::SmallShape::Round(r) => circle(sm.pos, r),
+            pad_models::SmallShape::Pill(w, h) => rect(sm.pos, w, h, w.min(h) / 2.0),
+        };
+        let bind = sm.button.map(Bind::Button).unwrap_or(Bind::None);
+        e.push(el(shape, bind, Mark::None));
+    }
+    // Front extra buttons (DualSense Edge Fn).
+    for (i, p) in spec.paddles.iter().enumerate().filter(|(_, p)| !p.back) {
+        e.push(el(
+            rect(p.pos, p.size.0, p.size.1, p.size.1 / 2.0),
+            Bind::Button(cfg.paddle_button(i)),
+            Mark::None,
+        ));
+    }
+    let extra = if back.is_empty() { 0.0 } else { 11.0 };
     Layout {
-        width: 440.0,
-        height: 300.0,
+        width: (x1 - x0) * k + 2.0 * MARGIN,
+        height: (y1 - y0 + extra) * k + 2.0 * MARGIN,
         elements: e,
+        notice_y: oy + (spec.chin() + 9.0) * k,
     }
 }
 
@@ -556,6 +1099,8 @@ struct InputState {
     wheel: i8,
     /// Movement dot offset, -80–80 each way.
     motion: (i16, i16),
+    /// A game is in front (full keyboards light their letters).
+    game: bool,
 }
 
 impl InputState {
@@ -569,6 +1114,9 @@ impl InputState {
 /// a smoothed movement dot.
 struct Tracker {
     pad: Option<usize>,
+    /// Full keyboard: check whether a game is in front (with these extra
+    /// program names).
+    games: Option<String>,
     last: Option<(f64, f64, f64)>,
     wheel_dir: i8,
     wheel_until: Option<std::time::Instant>,
@@ -579,6 +1127,8 @@ impl Tracker {
     fn new(config: &InputOverlayConfig) -> Self {
         Self {
             pad: config.layout.is_pad().then_some(config.pad as usize),
+            games: (!config.layout.is_pad() && config.show_keyboard && config.keyboard.is_full())
+                .then(|| config.games.clone()),
             last: None,
             wheel_dir: 0,
             wheel_until: None,
@@ -621,6 +1171,10 @@ impl Tracker {
             pad: self.pad.and_then(|i| snap.pads.get(i).cloned()),
             wheel: self.wheel_dir,
             motion,
+            game: self
+                .games
+                .as_deref()
+                .is_some_and(super::focus::game_focused),
         }
     }
 }
@@ -730,6 +1284,10 @@ fn shape_sd(shape: Shape, s: f32) -> impl Fn(f32, f32) -> f32 {
     move |x, y| match shape {
         Shape::Rect(rx, ry, w, h, r) => sd_rect(x, y, (rx * s, ry * s, w * s, h * s, r * s)),
         Shape::Circle(cx, cy, r) => sd_circle(x, y, (cx * s, cy * s, r * s)),
+        Shape::Body(m, ox, oy, k) => {
+            let k = k * s;
+            m.spec().outline_sd(((x - ox * s) / k, (y - oy * s) / k)) * k
+        }
     }
 }
 
@@ -747,6 +1305,15 @@ fn shape_bbox(shape: Shape, s: f32) -> (f32, f32, f32, f32) {
             (cx + r) * s + 1.0,
             (cy + r) * s + 1.0,
         ),
+        Shape::Body(m, ox, oy, k) => {
+            let (x0, y0, x1, y1) = m.spec().bounds();
+            (
+                (ox + x0 * k) * s - 1.0,
+                (oy + y0 * k) * s - 1.0,
+                (ox + x1 * k) * s + 1.0,
+                (oy + y1 * k) * s + 1.0,
+            )
+        }
     }
 }
 
@@ -754,11 +1321,12 @@ fn shape_center(shape: Shape) -> (f32, f32, f32, f32) {
     match shape {
         Shape::Rect(x, y, w, h, _) => (x + w / 2.0, y + h / 2.0, w, h),
         Shape::Circle(cx, cy, r) => (cx, cy, r * 2.0, r * 2.0),
+        Shape::Body(_, ox, oy, _) => (ox, oy, 0.0, 0.0),
     }
 }
 
 /// Text drawing (Segoe UI Semibold on Windows, egui's font otherwise).
-pub(crate) struct Font(ab_glyph::FontArc);
+pub(crate) struct Font(pub(crate) ab_glyph::FontArc);
 
 impl Font {
     pub(crate) fn load() -> Option<Self> {
@@ -973,20 +1541,20 @@ fn render(
             }
             Bind::Key(_) | Bind::Button(_) => {
                 let down = match el.bind {
+                    Bind::Key(_) if el.private && !st.game => false,
                     Bind::Key(vk) => st.key(vk),
                     Bind::Button(i) => pad.buttons[i] > 0.5,
                     _ => false,
                 };
-                let color = if down {
-                    cfg.pressed_color
-                } else {
-                    cfg.key_color
-                };
+                // Face buttons light in their own colour (green A, blue
+                // cross...); everything else in the pressed colour.
+                let lit = face_lit(el).unwrap_or(cfg.pressed_color);
+                let color = if down { lit } else { cfg.key_color };
                 c.paint(bbox, color, |x, y| fill(sd(x, y)));
                 c.paint(bbox, cfg.outline_color, |x, y| outline(sd(x, y), line));
                 // Labels on pressed keys use the key colour for contrast.
                 let ink = if down {
-                    contrast(cfg.pressed_color, cfg.text_color)
+                    contrast(lit, cfg.text_color)
                 } else {
                     cfg.text_color
                 };
@@ -1054,7 +1622,7 @@ fn render(
                 &mut c,
                 &label,
                 w as f32 / 2.0,
-                h as f32 - 14.0 * s,
+                layout.notice_y * s,
                 13.0 * s,
                 w as f32 * 0.9,
                 ink,
@@ -1090,7 +1658,10 @@ pub fn run(
         let Some(config) = current(&shared) else {
             return;
         };
-        if config.style == OverlayStyle::Trainer {
+        if config.draws_3d() {
+            let font = font.get_or_insert_with(Font::load);
+            super::pad3d::run(config, &shared, &frame, &stop, font.as_ref().map(|f| &f.0));
+        } else if config.style == OverlayStyle::Trainer {
             let font = trainer_font.get_or_insert_with(super::trainer_overlay::Font::load);
             super::trainer_overlay::run(config, &shared, &frame, &stop, font.as_ref());
         } else {
@@ -1113,6 +1684,17 @@ pub(crate) fn keep_going(
     !stop.load(Ordering::Relaxed) && shared.lock().is_ok_and(|c| *c == *config)
 }
 
+/// The flat style for `config` (the 3D style's fallback without a GPU).
+pub(crate) fn run_flat(
+    config: InputOverlayConfig,
+    shared: &Mutex<InputOverlayConfig>,
+    frame: &Mutex<CapturedFrame>,
+    stop: &AtomicBool,
+) {
+    let font = Font::load();
+    run_native(config, shared, frame, stop, font.as_ref());
+}
+
 /// The default style: read input ~120 times a second, and redraw into
 /// `frame` whenever something changed.
 fn run_native(
@@ -1122,7 +1704,7 @@ fn run_native(
     stop: &AtomicBool,
     font: Option<&Font>,
 ) {
-    let layout = layout(config.layout);
+    let layout = layout(&config);
     let mut tracker = Tracker::new(&config);
     let mut last: Option<InputState> = None;
     let mut pacer = Pacer::new();
@@ -1219,12 +1801,23 @@ mod tests {
     #[test]
     fn settings_round_trip() {
         let mut c = InputOverlayConfig::default();
-        c.layout = OverlayLayout::PlayStation;
+        c.layout = OverlayLayout::Controller;
+        c.model = PadModel::DualSenseEdge;
         c.style = OverlayStyle::Trainer;
+        c.keyboard = KeyboardPreset::Tkl;
+        c.show_mouse = false;
+        c.games = "valorant".into();
+        c.paddles = [std_pad::A as i32, PADDLE_OWN, 3, PADDLE_OWN];
+        c.view = View3D::Back;
+        c.tilt = false;
+        c.body_color = [10, 20, 30, 255];
+        c.model_file = "C:\\pads\\mine.glb".into();
         c.trail = false;
         c.pad = 2;
         c.pressed_color = [1, 2, 3, 4];
-        let back = InputOverlayConfig::default().with_settings(&c.to_settings());
+        let mut base = InputOverlayConfig::default();
+        base.model = PadModel::DualSenseEdge;
+        let back = base.with_settings(&c.to_settings());
         assert_eq!(back, c);
         // Switching style swaps a default accent, keeps a custom one.
         let d = InputOverlayConfig::default();
@@ -1232,31 +1825,190 @@ mod tests {
         assert_eq!(t.pressed_color, [0x4f, 0xd1, 0xc5, 255]);
         let n = c.with_settings(&serde_json::json!({ "style": "native" }));
         assert_eq!(n.pressed_color, [1, 2, 3, 4]);
+        // Body colour off: the model's own.
+        let off = c.with_settings(&serde_json::json!({ "custom_body": false }));
+        assert_eq!(off.body_color[3], 0);
+    }
+
+    #[test]
+    fn earlier_layouts_load_as_new_settings() {
+        let load = |v: serde_json::Value| load_config(v).unwrap();
+        let x = load(serde_json::json!({ "layout": "Xbox" }));
+        assert_eq!((x.layout, x.model), (OverlayLayout::Controller, PadModel::XboxSeries));
+        let p = load(serde_json::json!({ "layout": "PlayStation", "pad": 1 }));
+        assert_eq!((p.layout, p.model, p.pad), (OverlayLayout::Controller, PadModel::DualSense, 1));
+        let w = load(serde_json::json!({ "layout": "Wasd" }));
+        assert_eq!((w.layout, w.keyboard), (OverlayLayout::KeyboardMouse, KeyboardPreset::Wasd));
+        let m = load(serde_json::json!({ "layout": "Mouse" }));
+        assert!(!m.show_keyboard && m.show_mouse);
+        // And through the Properties window's keys.
+        let d = InputOverlayConfig::default();
+        let m = d.with_settings(&serde_json::json!({ "layout": "mouse" }));
+        assert_eq!(m.layout, OverlayLayout::KeyboardMouse);
+        assert!(!m.show_keyboard);
+        // Never both hidden.
+        let none = d.with_settings(&serde_json::json!({ "show_keyboard": false, "show_mouse": false }));
+        assert!(none.show_keyboard);
+    }
+
+    fn all_pressed() -> InputState {
+        let mut st = InputState::default();
+        st.keys = [u64::MAX; 4];
+        st.pad = Some(Pad {
+            id: String::new(),
+            buttons: [1.0; std_pad::COUNT],
+            axes: [1.0, -1.0, 0.0, 0.0],
+        });
+        st.wheel = 1;
+        st.motion = (12, -5);
+        st
+    }
+
+    fn configs() -> Vec<InputOverlayConfig> {
+        let mut out = Vec::new();
+        for k in KeyboardPreset::ALL {
+            for (kb, ms) in [(true, true), (true, false), (false, true)] {
+                out.push(InputOverlayConfig {
+                    keyboard: k,
+                    show_keyboard: kb,
+                    show_mouse: ms,
+                    scale: 1.0,
+                    ..Default::default()
+                });
+            }
+        }
+        for m in PadModel::ALL {
+            out.push(InputOverlayConfig {
+                layout: OverlayLayout::Controller,
+                model: m,
+                scale: 1.0,
+                ..Default::default()
+            });
+        }
+        out
     }
 
     #[test]
     fn draws_every_layout() {
-        for l in OverlayLayout::ALL {
-            let cfg = InputOverlayConfig {
-                layout: l,
-                scale: 1.0,
-                ..Default::default()
-            };
-            let lay = layout(l);
-            let mut st = InputState::default();
-            st.keys = [u64::MAX; 4];
-            st.pad = Some(Pad {
-                id: String::new(),
-                buttons: [1.0; std_pad::COUNT],
-                axes: [1.0, -1.0, 0.0, 0.0],
-            });
-            st.wheel = 1;
-            st.motion = (12, -5);
-            let (w, h, data) = render(&lay, &cfg, &st, None);
+        for cfg in configs() {
+            let lay = layout(&cfg);
+            let (w, h, data) = render(&lay, &cfg, &all_pressed(), None);
             assert_eq!(data.len(), (w * h * 4) as usize);
             // Something was drawn, and the corners stay transparent.
             assert!(data.chunks(4).any(|p| p[3] > 0));
-            assert_eq!(data[3], 0);
+            assert_eq!(data[3], 0, "{:?} {:?}", cfg.keyboard, cfg.model);
+            // Nothing outside the drawing.
+            for e in &lay.elements {
+                let (x0, y0, x1, y1) = shape_bbox(e.shape, 1.0);
+                assert!(x0 >= -1.5 && y0 >= -1.5, "{:?}", e.shape);
+                assert!(x1 <= lay.width + 1.5 && y1 <= lay.height + 1.5, "{:?} {:?}", cfg.model, e.shape);
+            }
         }
+    }
+
+    /// Flat drawings of every keyboard and controller, as PNGs in
+    /// $PAD3D_SHOTS.
+    #[test]
+    #[ignore]
+    fn flat_shots() {
+        let dir = std::path::PathBuf::from(std::env::var("PAD3D_SHOTS").expect("PAD3D_SHOTS"));
+        let font = Font::load();
+        let mut st = all_pressed();
+        st.keys = [0; 4];
+        for vk in [0x57u32, 0xA0, 0x20, 0x01, 0x26] {
+            st.keys[vk as usize / 64] |= 1 << (vk % 64);
+        }
+        st.game = true;
+        if let Some(p) = &mut st.pad {
+            p.buttons = [0.0; std_pad::COUNT];
+            p.buttons[std_pad::A] = 1.0;
+            p.buttons[std_pad::RT] = 0.6;
+            p.buttons[std_pad::PADDLE1] = 1.0;
+        }
+        for (i, cfg) in configs().into_iter().enumerate() {
+            if !cfg.show_keyboard && !cfg.layout.is_pad() && i > 2 {
+                continue;
+            }
+            let lay = layout(&cfg);
+            let (w, h, data) = render(&lay, &cfg, &st, font.as_ref());
+            let name = if cfg.layout.is_pad() {
+                format!("flat_{}", cfg.model.key())
+            } else {
+                format!("flat_kb_{}_{}{}", cfg.keyboard.key(), cfg.show_keyboard as u8, cfg.show_mouse as u8)
+            };
+            let mut rgb = Vec::new();
+            for p in data.chunks_exact(4) {
+                let bg = 34.0 * (1.0 - p[3] as f32 / 255.0);
+                rgb.extend_from_slice(&[(p[2] as f32 + bg) as u8, (p[1] as f32 + bg) as u8, (p[0] as f32 + bg) as u8]);
+            }
+            let f = std::fs::File::create(dir.join(format!("{name}.png"))).unwrap();
+            let mut e = png::Encoder::new(std::io::BufWriter::new(f), w, h);
+            e.set_color(png::ColorType::Rgb);
+            e.write_header().unwrap().write_image_data(&rgb).unwrap();
+        }
+    }
+
+    #[test]
+    fn full_keyboards_hide_typing_unless_a_game_is_in_front() {
+        let cfg = InputOverlayConfig {
+            keyboard: KeyboardPreset::Full,
+            show_mouse: false,
+            ..Default::default()
+        };
+        let lay = layout(&cfg);
+        let private: Vec<u32> = lay
+            .elements
+            .iter()
+            .filter(|e| e.private)
+            .filter_map(|e| match e.bind {
+                Bind::Key(vk) => Some(vk),
+                _ => None,
+            })
+            .collect();
+        // Letters, digits, punctuation, number pad: private.
+        for vk in [0x41, 0x5A, 0x30, 0x39, 0xBC, 0x65, 0x6B] {
+            assert!(private.contains(&vk), "{vk:#x}");
+        }
+        // Modifiers, F-keys, arrows, space: always.
+        let public = |vk: u32| {
+            lay.elements
+                .iter()
+                .any(|e| e.bind == Bind::Key(vk) && !e.private)
+        };
+        for vk in [0x20, 0x70, 0x26, 0xA0, 0xA3, 0x1B, 0x0D] {
+            assert!(public(vk), "{vk:#x}");
+        }
+        // Drawn with "A" held: lit only with a game in front.
+        let mut st = InputState::default();
+        st.keys[1] |= 1 << (0x41 - 64);
+        let (_, _, dark) = render(&lay, &cfg, &st, None);
+        st.game = true;
+        let (_, _, lit) = render(&lay, &cfg, &st, None);
+        assert_ne!(dark, lit);
+        let (_, _, idle) = render(&lay, &cfg, &InputState::default(), None);
+        st.game = false;
+        assert_eq!(dark, idle);
+        // The gaming keys are as before: always.
+        let g = layout(&InputOverlayConfig::default());
+        assert!(g.elements.iter().all(|e| !e.private));
+    }
+
+    #[test]
+    fn paddles_follow_their_mapping() {
+        let mut cfg = InputOverlayConfig {
+            layout: OverlayLayout::Controller,
+            model: PadModel::XboxElite2,
+            ..Default::default()
+        };
+        assert_eq!(cfg.paddle_button(0), std_pad::PADDLE1);
+        cfg.paddles[0] = std_pad::A as i32;
+        assert_eq!(cfg.paddle_button(0), std_pad::A);
+        let lay = layout(&cfg);
+        let lit = lay
+            .elements
+            .iter()
+            .filter(|e| e.bind == Bind::Button(std_pad::A))
+            .count();
+        assert_eq!(lit, 2, "A and paddle 1");
     }
 }

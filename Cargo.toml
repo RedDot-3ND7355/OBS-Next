@@ -1,6 +1,6 @@
 [package]
 name = "obs-next"
-version = "1.0.22"
+version = "1.0.23"
 edition = "2021"
 # Two binaries (app + plugin host): `cargo run` starts the app.
 default-run = "obs-next"
@@ -22,6 +22,10 @@ rfd = "0.15"
 libloading = "0.8"
 # Input Overlay labels (same crate egui draws text with).
 ab_glyph = "0.2"
+# Input Overlay 3D style: waits on wgpu's device setup (already in the build).
+pollster = "0.4"
+# Input Overlay 3D style: the user's own controller models (.glb / .gltf).
+gltf = { version = "1.4", default-features = false, features = ["import", "utils", "names"] }
 # Screenshots (PNG).
 png = "0.18"
 # Chat emote images (Twitch PNG; Kick PNG / GIF / WebP, first frame).

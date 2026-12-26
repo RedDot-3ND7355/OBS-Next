@@ -386,6 +386,23 @@ on real hardware · `[ ]` planned
       /api/overlay/* forwarded to aim.bnsbuddy.com for PB alerts (polling;
       the live stream endpoint isn't forwarded). Starts when a scene has a
       browser source pointing at one of these pages
+- [x] Input Overlay presets: 12 controller models (Xbox Series / One / 360 /
+      Elite Series 2, DualSense / DualShock 4 / DualSense Edge, SCUF Instinct
+      Pro / Reflex, GameSir G7 SE / T4 Kaleid / Cyclone 2; look-alikes from
+      measurements, no logos) flat and in 3D; keyboards: gaming keys, WASD,
+      60%, 65%, 75%, TKL, full size, with Keyboard / Mouse toggles. Full
+      keyboards light letters, digits and punctuation only while a game is in
+      front (fullscreen / borderless or a listed program; never browsers,
+      chat apps or OBS Next). Back paddles: each lights with the button it's
+      mapped to, or its own report (DualSense Edge back and Fn buttons, read
+      over HID). Earlier saved layouts load as the new settings
+- [x] Native 3D style (`pad3d`): each model built from distance functions
+      (surface nets, baked AO, two-tone shells, rubber grips, clear shell),
+      every stick, trigger, button, d-pad and paddle a moving part; drawn on
+      an offscreen wgpu device of its own (4× MSAA, studio lighting) and read
+      back, ~1.6 ms a frame. Cameras: front, top, angled left / right, back;
+      tilts with the left stick, soft shadow, own body colour. Own models:
+      .glb / .gltf whose parts move by name (a, stick_l, trigger_r, paddle_1…)
 
 ### B. Complete the OBS importer
 - [x] Profile import: video settings (base/output resolution, frame rate)

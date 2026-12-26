@@ -44,7 +44,16 @@ pub mod std_pad {
     pub const RIGHT: usize = 15;
     pub const HOME: usize = 16;
     pub const TOUCHPAD: usize = 17;
-    pub const COUNT: usize = 18;
+    /// Back paddles / extra buttons, past the browser's standard 18. Only
+    /// pads that report their own (DualSense Edge: back buttons, then Fn)
+    /// set these; most paddles send another button instead.
+    pub const PADDLE1: usize = 18;
+    pub const PADDLE2: usize = 19;
+    pub const PADDLE3: usize = 20;
+    pub const PADDLE4: usize = 21;
+    /// The standard layout's buttons.
+    pub const STANDARD: usize = 18;
+    pub const COUNT: usize = 22;
 }
 
 /// One controller, in the standard layout.
@@ -116,8 +125,15 @@ impl State {
             let v = v as usize & 255;
             vk[v / 64] |= 1 << (v % 64);
         };
-        for (v, _) in self.held.values() {
-            set(*v);
+        for (code, (v, _)) in &self.held {
+            // Numpad Enter has a bit of its own, not the main Enter's.
+            if code != "NumpadEnter" {
+                set(*v);
+            }
+            // Side-specific bits too, for full keyboards.
+            if let Some(side) = side_vk(code) {
+                set(side);
+            }
         }
         for (bit, v) in [
             (MB_LEFT, 1),
@@ -321,6 +337,24 @@ pub fn key_code(vk: u32, scan: u32, e0: bool) -> String {
     s.to_string()
 }
 
+/// Not a real key: the bit full keyboards light for Numpad Enter.
+pub const VK_NUMPAD_ENTER: u32 = 0xE8;
+
+/// The left / right virtual key of a side-specific key (both are set:
+/// the generic one and this).
+fn side_vk(code: &str) -> Option<u32> {
+    Some(match code {
+        "ShiftLeft" => 0xA0,
+        "ShiftRight" => 0xA1,
+        "ControlLeft" => 0xA2,
+        "ControlRight" => 0xA3,
+        "AltLeft" => 0xA4,
+        "AltRight" => 0xA5,
+        "NumpadEnter" => VK_NUMPAD_ENTER,
+        _ => return None,
+    })
+}
+
 /// Generic (left/right-less) virtual key for the bitset: the Input Overlay's
 /// Shift / Ctrl / Alt keys light for either side.
 fn generic_vk(vk: u32) -> u32 {
@@ -373,7 +407,7 @@ pub(crate) fn map_hid(vendor: u32, report: &HidReport, pad: &mut Pad) {
             }
         } else {
             let i = u as usize - 1;
-            if i >= COUNT || (UP..=RIGHT).contains(&i) {
+            if i >= STANDARD || (UP..=RIGHT).contains(&i) {
                 continue; // d-pad comes from the hat
             }
             i
@@ -468,6 +502,13 @@ pub(crate) fn map_sony(product: u32, report: &[u8], pad: &mut Pad) -> bool {
     pad.buttons[RS] = on(shoulder, 0x80);
     pad.buttons[HOME] = on(misc, 0x01);
     pad.buttons[TOUCHPAD] = on(misc, 0x02);
+    if product == 0x0df2 && full_ds {
+        // DualSense Edge: back buttons and Fn (when not remapped).
+        pad.buttons[PADDLE1] = on(misc, 0x40);
+        pad.buttons[PADDLE2] = on(misc, 0x80);
+        pad.buttons[PADDLE3] = on(misc, 0x10);
+        pad.buttons[PADDLE4] = on(misc, 0x20);
+    }
     let (up, right, down, left) = match face & 0x0f {
         0 => (1.0, 0.0, 0.0, 0.0),
         1 => (1.0, 1.0, 0.0, 0.0),

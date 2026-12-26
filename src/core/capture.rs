@@ -41,7 +41,7 @@ pub enum CaptureKind {
     /// Keyboard / mouse / controller drawn by OBS Next itself; reads input
     /// whatever window has focus (see `input_overlay`).
     InputOverlay {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "super::input_overlay::load_config")]
         config: super::input_overlay::InputOverlayConfig,
     },
     /// Twitch, YouTube and Kick chat in one feed, drawn by OBS Next (see
