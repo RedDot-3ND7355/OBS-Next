@@ -3,11 +3,15 @@
 //! (Discord's screen share) can pick it up.
 //!
 //! Windows' app-audio capture, which Discord uses, records what a process
-//! plays to the *default* output, after the app's own volume: muted, or
-//! sent to another device, it records silence (measured, and confirmed with
-//! Discord). So this always plays on the default output, following it when
-//! it changes, and is heard there too. It has an audio session of its own
-//! ("OBS Next projector" in the Volume Mixer).
+//! plays after the app's own volume: muted, it records silence (measured,
+//! and confirmed with Discord). It does record a stream on any output,
+//! though, so it can play on one nobody listens to: VB-CABLE's "CABLE
+//! Input" (see `core::vbcable`) is silent here, and Discord gets it either
+//! from the shared window or as its microphone ("CABLE Output").
+//!
+//! By default it plays on the default output, following it when it
+//! changes. It has an audio session of its own ("OBS Next projector" in
+//! the Volume Mixer).
 
 use super::audio_bus::{AudioBlock, AudioBus, SAMPLE_RATE, TRACKS};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -21,8 +25,9 @@ pub struct ProjectorAudio {
 }
 
 impl ProjectorAudio {
-    /// Play `track` (0-based) of the mix.
-    pub fn start(bus: Arc<AudioBus>, track: usize) -> Self {
+    /// Play `track` (0-based) of the mix on `device` (an output's name;
+    /// None: the default output, followed when it changes).
+    pub fn start(bus: Arc<AudioBus>, track: usize, device: Option<String>) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel::<AudioBlock>(64);
         bus.subscribe(tx);
         bus.hold();
@@ -31,7 +36,7 @@ impl ProjectorAudio {
         let (s, t) = (stop.clone(), track.clone());
         std::thread::Builder::new()
             .name("projector-audio".into())
-            .spawn(move || backend::run(rx, &s, &t))
+            .spawn(move || backend::run(rx, &s, &t, device.as_deref()))
             .ok();
         Self { stop, track, bus }
     }
@@ -62,16 +67,21 @@ mod backend {
     /// Most audio held in the output buffer: older blocks are dropped.
     const MAX_LATENCY_MS: u32 = 80;
 
-    pub fn run(rx: Receiver<AudioBlock>, stop: &AtomicBool, track: &AtomicUsize) {
+    pub fn run(rx: Receiver<AudioBlock>, stop: &AtomicBool, track: &AtomicUsize, device: Option<&str>) {
         // SAFETY: COM on this thread for the WASAPI calls below.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
+        // The last error, said once (a missing device retries every second).
+        let mut said = String::new();
         while !stop.load(Ordering::Relaxed) {
             // Plays until it stops, the device goes or the default output
             // changes; then opens the (new) default output.
-            if let Err(e) = play(&rx, stop, track) {
-                eprintln!("projector audio: {e}");
+            if let Err(e) = play(&rx, stop, track, device) {
+                if e != said {
+                    eprintln!("projector audio: {e}");
+                    said = e;
+                }
                 // Drain meanwhile so the mix doesn't back up.
                 let until = Instant::now() + Duration::from_secs(1);
                 while Instant::now() < until && !stop.load(Ordering::Relaxed) {
@@ -96,13 +106,30 @@ mod backend {
         }
     }
 
-    fn play(rx: &Receiver<AudioBlock>, stop: &AtomicBool, track: &AtomicUsize) -> Result<(), String> {
+    /// The output named `name` (its friendly name, as the device lists show).
+    unsafe fn named(en: &IMMDeviceEnumerator, name: &str) -> Option<IMMDevice> {
+        use win62::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+        let list = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).ok()?;
+        for i in 0..list.GetCount().ok()? {
+            let dev = list.Item(i).ok()?;
+            let Ok(store) = dev.OpenPropertyStore(STGM_READ) else { continue };
+            if store.GetValue(&PKEY_Device_FriendlyName).is_ok_and(|v| v.to_string() == name) {
+                return Some(dev);
+            }
+        }
+        None
+    }
+
+    fn play(rx: &Receiver<AudioBlock>, stop: &AtomicBool, track: &AtomicUsize, device: Option<&str>) -> Result<(), String> {
         let e = |e: win62::core::Error| e.to_string();
         // SAFETY: WASAPI shared-mode rendering; every pointer comes from the
         // API and is used within the buffer sizes it reports.
         unsafe {
             let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(e)?;
-            let dev = en.GetDefaultAudioEndpoint(eRender, eConsole).map_err(e)?;
+            let dev = match device {
+                Some(name) => named(&en, name).ok_or_else(|| format!("{name} isn't connected"))?,
+                None => en.GetDefaultAudioEndpoint(eRender, eConsole).map_err(e)?,
+            };
             let dev_id = default_id(&en);
             let client: IAudioClient = dev.Activate(CLSCTX_ALL, None).map_err(e)?;
             // 48 kHz stereo float, the mix's own format: Windows converts
@@ -140,7 +167,7 @@ mod backend {
                     return Ok(());
                 }
                 // Follow the default output (the one Discord records).
-                if checked.elapsed() > Duration::from_secs(2) {
+                if device.is_none() && checked.elapsed() > Duration::from_secs(2) {
                     checked = Instant::now();
                     if default_id(&en) != dev_id {
                         let _ = client.Stop();
@@ -174,7 +201,7 @@ mod backend {
 #[cfg(not(windows))]
 mod backend {
     use super::*;
-    pub fn run(rx: std::sync::mpsc::Receiver<AudioBlock>, stop: &AtomicBool, _t: &AtomicUsize) {
+    pub fn run(rx: std::sync::mpsc::Receiver<AudioBlock>, stop: &AtomicBool, _t: &AtomicUsize, _d: Option<&str>) {
         while !stop.load(Ordering::Relaxed) {
             if let Err(std::sync::mpsc::RecvTimeoutError::Disconnected) = rx.recv_timeout(std::time::Duration::from_millis(200)) {
                 return;
@@ -200,7 +227,7 @@ mod tests {
         feed.rate.store(SAMPLE_RATE, Ordering::Relaxed);
         feed.gain.store(1.0f32.to_bits(), Ordering::Relaxed);
         bus.set_feeds(vec![feed.clone()]);
-        let player = ProjectorAudio::start(bus.clone(), 0);
+        let player = ProjectorAudio::start(bus.clone(), 0, std::env::var("PA_DEVICE").ok());
         eprintln!("pid {}", std::process::id());
         let start = std::time::Instant::now();
         let mut t = 0usize;

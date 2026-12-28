@@ -1986,6 +1986,101 @@ fn boxed_icon(ui: &Ui, rect: Rect, icon: Icon, hovered: bool, active: bool) {
     icons::paint(p, rect.shrink(9.0), icon, fg);
 }
 
+impl ObsNextApp {
+    /// Start installing VB-CABLE (`poll_vbcable` picks up the result).
+    pub(super) fn install_vbcable(&mut self) {
+        let busy = matches!(self.vbcable.lock().map(|s| s.clone()), Ok(crate::core::vbcable::State::Working(_)));
+        if !busy {
+            crate::core::vbcable::install(self.vbcable.clone());
+        }
+    }
+
+    /// Every frame: an install that finished lists its devices and says so.
+    pub(super) fn poll_vbcable(&mut self) {
+        let done = match self.vbcable.lock() {
+            Ok(mut s) => match &*s {
+                crate::core::vbcable::State::Done => {
+                    *s = crate::core::vbcable::State::Idle;
+                    Some(Ok(()))
+                }
+                crate::core::vbcable::State::Failed(e) => {
+                    let e = e.clone();
+                    *s = crate::core::vbcable::State::Idle;
+                    Some(Err(e))
+                }
+                _ => None,
+            },
+            Err(_) => None,
+        };
+        match done {
+            Some(Ok(())) => {
+                self.audio_devices = crate::core::audio::list_devices();
+                self.notify("VB-CABLE is installed: pick it in a projector's Audio menu");
+            }
+            Some(Err(e)) => self.notify(e),
+            None => {}
+        }
+    }
+
+    fn vbcable_card(&mut self, ui: &mut Ui) {
+        let outputs: Vec<String> = self
+            .audio_devices
+            .iter()
+            .filter_map(|d| match d {
+                AudioDevice::Output(n) => Some(n.clone()),
+                _ => None,
+            })
+            .collect();
+        let installed = crate::core::vbcable::cable_input(&outputs).is_some();
+        ui.label(
+            RichText::new(
+                "A projector can play its audio into VB-CABLE (right-click it → Audio → \
+                 Output): you don't hear it, and Discord still gets it when you share the \
+                 projector window with sound. Or use it as Discord's microphone: Settings → \
+                 Voice & Video → Input Device: CABLE Output (it carries the stream's mix, \
+                 your mic too if it's in it), with Noise Suppression and Echo Cancellation \
+                 off so music comes through clean.",
+            )
+            .color(TEXT_DIM),
+        );
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "VB-CABLE is made by VB-Audio (www.vb-cable.com). It's donationware: free to \
+                 use, and all participations are welcome.",
+            )
+            .small()
+            .color(TEXT_DIM),
+        );
+        ui.add_space(8.0);
+        let state = self.vbcable.lock().map(|s| s.clone()).unwrap_or_default();
+        ui.horizontal(|ui| {
+            if installed {
+                ui.label(RichText::new("✔ Installed").color(LIVE));
+            } else if let crate::core::vbcable::State::Working(what) = &state {
+                ui.spinner();
+                ui.label(RichText::new(*what).color(TEXT_DIM));
+            } else if ui
+                .button("Install VB-CABLE")
+                .on_hover_text("Downloads VB-Audio's package from vb-audio.com and runs its setup (Windows asks for admin)")
+                .clicked()
+            {
+                self.install_vbcable();
+            }
+            if ui.button("VB-Audio's page / donate").clicked() {
+                super::chat_account::open_url(crate::core::vbcable::SITE);
+            }
+        });
+        if installed {
+            ui.label(
+                RichText::new("To remove it, run VB-Audio's setup again (from their page) and choose Remove.")
+                    .small()
+                    .color(TEXT_DIM),
+            );
+        }
+    }
+}
+
 pub(super) fn settings_card(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(PANEL)
@@ -2361,6 +2456,8 @@ impl ObsNextApp {
                 open_advanced = true;
             }
         });
+        ui.add_space(16.0);
+        settings_card(ui, "Virtual cable for Discord (VB-CABLE)", |ui| self.vbcable_card(ui));
         if device != self.monitoring_device {
             self.monitoring_device = device;
             self.save_settings_quietly();

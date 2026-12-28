@@ -46,6 +46,8 @@ pub(crate) struct Projector {
     sound: Sound,
     /// Mix track it plays (0-based).
     track: usize,
+    /// Output it plays on (a device name; None: the default output).
+    output: Option<String>,
     /// Playing while `sound` isn't Off.
     player: Option<crate::core::projector_audio::ProjectorAudio>,
 }
@@ -138,13 +140,14 @@ impl ObsNextApp {
             apply_fullscreen: false,
             sound: Sound::Off,
             track: 0,
+            output: None,
             player: None,
         });
     }
 
     /// Start, change or stop a projector's sound (one projector plays at a
     /// time, so a shared window never carries it twice).
-    fn set_sound(&self, list: &mut [Projector], id: u64, sound: Sound, track: usize) {
+    fn set_sound(&self, list: &mut [Projector], id: u64, sound: Sound, track: usize, output: Option<String>) {
         for pj in list.iter_mut() {
             if pj.id != id {
                 if sound != Sound::Off && pj.sound != Sound::Off {
@@ -155,12 +158,17 @@ impl ObsNextApp {
             }
             pj.sound = sound;
             pj.track = track;
+            if pj.output != output {
+                // Another device: a new stream.
+                pj.output = output.clone();
+                pj.player = None;
+            }
             match (sound, &pj.player) {
                 (Sound::Off, _) => pj.player = None,
                 (_, Some(p)) => p.set_track(track),
                 (_, None) => {
                     pj.player = self.engine.as_ref().map(|e| {
-                        crate::core::projector_audio::ProjectorAudio::start(e.audio_bus(), track)
+                        crate::core::projector_audio::ProjectorAudio::start(e.audio_bus(), track, output.clone())
                     });
                 }
             }
@@ -207,7 +215,18 @@ impl ObsNextApp {
         let mut list = std::mem::take(&mut self.projectors);
         let mut closed: Vec<u64> = Vec::new();
         let mut actions: Vec<MultiviewClick> = Vec::new();
-        let mut sound_change: Option<(u64, Sound, usize)> = None;
+        let mut sound_change: Option<(u64, Sound, usize, Option<String>)> = None;
+        let mut get_cable = false;
+        let outputs: Vec<String> = self
+            .audio_devices
+            .iter()
+            .filter_map(|d| match d {
+                crate::core::audio::AudioDevice::Output(n) => Some(n.clone()),
+                _ => None,
+            })
+            .collect();
+        let cable = crate::core::vbcable::cable_input(&outputs);
+        let cable_state = self.vbcable.lock().map(|s| s.clone()).unwrap_or_default();
         for pj in list.iter_mut() {
             let vid = ViewportId::from_hash_of(("obsnext-projector", pj.id));
             let title = format!("{} — Projector — OBS Next", pj.kind.title());
@@ -296,9 +315,45 @@ impl ObsNextApp {
                                     ui.close_menu();
                                 }
                                 ui.menu_button(sound_label(pj.sound), |ui| {
-                                    let (mut sound, mut track) = (pj.sound, pj.track);
+                                    let (mut sound, mut track, mut output) = (pj.sound, pj.track, pj.output.clone());
                                     ui.radio_value(&mut sound, Sound::Off, "Off");
-                                    ui.radio_value(&mut sound, Sound::Loud, "Play out loud");
+                                    ui.radio_value(&mut sound, Sound::Loud, "Play");
+                                    ui.separator();
+                                    ui.label(egui::RichText::new("Output").small().color(TEXT_DIM));
+                                    ui.radio_value(&mut output, None, "Default output (Discord screen share)");
+                                    if let Some(c) = &cable {
+                                        ui.radio_value(&mut output, Some(c.clone()), "VB-CABLE (silent here)");
+                                    }
+                                    ui.menu_button("Other output", |ui| {
+                                        widgets::menu_scroll(ui, |ui| {
+                                            for name in &outputs {
+                                                ui.radio_value(&mut output, Some(name.clone()), name);
+                                            }
+                                        });
+                                    });
+                                    if cable.is_none() {
+                                        match &cable_state {
+                                            crate::core::vbcable::State::Working(what) => {
+                                                ui.horizontal(|ui| {
+                                                    ui.spinner();
+                                                    ui.label(egui::RichText::new(*what).small().color(TEXT_DIM));
+                                                });
+                                            }
+                                            _ => {
+                                                if ui
+                                                    .button("Install VB-CABLE…")
+                                                    .on_hover_text(
+                                                        "VB-Audio's free virtual cable (donationware, vb-cable.com): \
+                                                         the projector plays into it unheard, and Discord still gets \
+                                                         it. Settings → Audio has the details.",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    get_cable = true;
+                                                }
+                                            }
+                                        }
+                                    }
                                     ui.separator();
                                     ui.label(egui::RichText::new("Track").small().color(TEXT_DIM));
                                     ui.horizontal(|ui| {
@@ -308,15 +363,16 @@ impl ObsNextApp {
                                     });
                                     ui.label(
                                         egui::RichText::new(
-                                            "The stream's mix (track 1) by default, on your \
-                                             default output. Share this window in Discord with \
-                                             its sound on: Discord gets what you hear.",
+                                            "The stream's mix (track 1) by default. Share this window \
+                                             in Discord with sound on. With VB-CABLE you don't hear \
+                                             it; Discord can also take it as its microphone (Input \
+                                             Device: CABLE Output).",
                                         )
                                         .small()
                                         .color(TEXT_DIM),
                                     );
-                                    if (sound, track) != (pj.sound, pj.track) {
-                                        sound_change = Some((pj.id, sound, track));
+                                    if (sound, track, &output) != (pj.sound, pj.track, &pj.output) {
+                                        sound_change = Some((pj.id, sound, track, output));
                                     }
                                 });
                                 if ui.button("Close projector").clicked() {
@@ -343,8 +399,11 @@ impl ObsNextApp {
                 }
             });
         }
-        if let Some((id, sound, track)) = sound_change {
-            self.set_sound(&mut list, id, sound, track);
+        if let Some((id, sound, track, output)) = sound_change {
+            self.set_sound(&mut list, id, sound, track, output);
+        }
+        if get_cable {
+            self.install_vbcable();
         }
         list.retain(|p| !closed.contains(&p.id));
         // Opened from inside a projector's menu while drawing: keep them.
@@ -503,7 +562,7 @@ pub(crate) enum MultiviewClick {
 fn sound_label(s: Sound) -> &'static str {
     match s {
         Sound::Off => "Audio: off",
-        Sound::Loud => "Audio: out loud",
+        Sound::Loud => "Audio: on",
     }
 }
 

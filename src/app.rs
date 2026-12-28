@@ -308,6 +308,8 @@ pub struct ObsNextApp {
     mixer: AudioMixer,
     /// Inputs + loopback outputs found on this machine (refreshable from the mixer).
     audio_devices: Vec<AudioDevice>,
+    /// Installing VB-CABLE (Settings → Audio, a projector's Audio menu).
+    vbcable: crate::core::vbcable::Shared,
     /// Mixer changed since last save (saved once the mouse is released).
     mixer_dirty: bool,
     profile_name: String,
@@ -624,6 +626,7 @@ impl ObsNextApp {
             outputs,
             mixer,
             audio_devices: list_devices(),
+            vbcable: Default::default(),
             mixer_dirty: false,
             profile_name: "Streaming".into(),
             collection_name: "Default".into(),
@@ -3051,6 +3054,7 @@ impl eframe::App for ObsNextApp {
         self.paint_drop_target(ctx, floating::WinId::Main);
         widgets::paint_focus_ring(ctx);
         self.floating_windows(ctx);
+        self.poll_vbcable();
         self.projector_windows(ctx);
         // No live canvas on screen (Settings, Help, the preview tab hidden
         // behind another): canvas frames stop waking the UI.
