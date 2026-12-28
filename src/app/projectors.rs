@@ -1,7 +1,8 @@
 //! Projectors: Program, Preview, a Multiview, or one scene / group /
 //! source (drawn on a canvas of its own, live) in their own window, put
 //! fullscreen on any display (double-click, or F11; Esc leaves fullscreen,
-//! then closes).
+//! then closes). A projector can also play the stream's audio, so sharing
+//! its window (Discord) carries the sound: see `core::projector_audio`.
 
 use super::*;
 use crate::ui::theme::*;
@@ -27,12 +28,26 @@ impl ProjectorKind {
     }
 }
 
+/// What a projector does with the stream's audio.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Sound {
+    Off,
+    /// On the default output (heard here too: Discord records only what
+    /// you hear, see `core::projector_audio`).
+    Loud,
+}
+
 pub(crate) struct Projector {
     id: u64,
     kind: ProjectorKind,
     fullscreen: bool,
     /// Fullscreen changed: tell the window once.
     apply_fullscreen: bool,
+    sound: Sound,
+    /// Mix track it plays (0-based).
+    track: usize,
+    /// Playing while `sound` isn't Off.
+    player: Option<crate::core::projector_audio::ProjectorAudio>,
 }
 
 fn solo_key(id: u64) -> String {
@@ -121,7 +136,35 @@ impl ObsNextApp {
             kind,
             fullscreen: false,
             apply_fullscreen: false,
+            sound: Sound::Off,
+            track: 0,
+            player: None,
         });
+    }
+
+    /// Start, change or stop a projector's sound (one projector plays at a
+    /// time, so a shared window never carries it twice).
+    fn set_sound(&self, list: &mut [Projector], id: u64, sound: Sound, track: usize) {
+        for pj in list.iter_mut() {
+            if pj.id != id {
+                if sound != Sound::Off && pj.sound != Sound::Off {
+                    pj.sound = Sound::Off;
+                    pj.player = None;
+                }
+                continue;
+            }
+            pj.sound = sound;
+            pj.track = track;
+            match (sound, &pj.player) {
+                (Sound::Off, _) => pj.player = None,
+                (_, Some(p)) => p.set_track(track),
+                (_, None) => {
+                    pj.player = self.engine.as_ref().map(|e| {
+                        crate::core::projector_audio::ProjectorAudio::start(e.audio_bus(), track)
+                    });
+                }
+            }
+        }
     }
 
     /// Single scene / source projectors: (extra canvas key, what it shows).
@@ -164,6 +207,7 @@ impl ObsNextApp {
         let mut list = std::mem::take(&mut self.projectors);
         let mut closed: Vec<u64> = Vec::new();
         let mut actions: Vec<MultiviewClick> = Vec::new();
+        let mut sound_change: Option<(u64, Sound, usize)> = None;
         for pj in list.iter_mut() {
             let vid = ViewportId::from_hash_of(("obsnext-projector", pj.id));
             let title = format!("{} — Projector — OBS Next", pj.kind.title());
@@ -251,6 +295,30 @@ impl ObsNextApp {
                                     pj.apply_fullscreen = true;
                                     ui.close_menu();
                                 }
+                                ui.menu_button(sound_label(pj.sound), |ui| {
+                                    let (mut sound, mut track) = (pj.sound, pj.track);
+                                    ui.radio_value(&mut sound, Sound::Off, "Off");
+                                    ui.radio_value(&mut sound, Sound::Loud, "Play out loud");
+                                    ui.separator();
+                                    ui.label(egui::RichText::new("Track").small().color(TEXT_DIM));
+                                    ui.horizontal(|ui| {
+                                        for t in 0..crate::core::audio_bus::TRACKS {
+                                            ui.selectable_value(&mut track, t, format!("{}", t + 1));
+                                        }
+                                    });
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "The stream's mix (track 1) by default, on your \
+                                             default output. Share this window in Discord with \
+                                             its sound on: Discord gets what you hear.",
+                                        )
+                                        .small()
+                                        .color(TEXT_DIM),
+                                    );
+                                    if (sound, track) != (pj.sound, pj.track) {
+                                        sound_change = Some((pj.id, sound, track));
+                                    }
+                                });
                                 if ui.button("Close projector").clicked() {
                                     closed.push(pj.id);
                                     ui.close_menu();
@@ -274,6 +342,9 @@ impl ObsNextApp {
                     }
                 }
             });
+        }
+        if let Some((id, sound, track)) = sound_change {
+            self.set_sound(&mut list, id, sound, track);
         }
         list.retain(|p| !closed.contains(&p.id));
         // Opened from inside a projector's menu while drawing: keep them.
@@ -427,6 +498,13 @@ impl ObsNextApp {
 pub(crate) enum MultiviewClick {
     Preview(usize),
     Program(usize),
+}
+
+fn sound_label(s: Sound) -> &'static str {
+    match s {
+        Sound::Off => "Audio: off",
+        Sound::Loud => "Audio: out loud",
+    }
 }
 
 /// A name tag at the bottom left of a view.

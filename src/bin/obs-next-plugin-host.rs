@@ -609,10 +609,27 @@ unsafe fn boot(
         let locale = CString::new("en-US").unwrap();
         let config_c = CString::new(config.to_string_lossy().as_bytes()).unwrap_or_default();
         let version = cstr((obs.version)());
-        if is_streamlabs_version(&version) {
+        // By its version ("32.1.1sl33"), or by where it lives: Streamlabs
+        // Desktop keeps libobs in obs-studio-node, whatever it calls itself.
+        let in_streamlabs = obs_dir
+            .ancestors()
+            .any(|a| a.file_name().is_some_and(|n| n.eq_ignore_ascii_case("obs-studio-node")));
+        if is_streamlabs_version(&version) || in_streamlabs {
             STREAMLABS.store(true, std::sync::atomic::Ordering::Relaxed);
-            log_line(&format!("obs-next: Streamlabs libobs {version}"));
         }
+        // Debug builds: OBSNEXT_LAYOUT=obs|streamlabs forces the guess (to
+        // test the fallback in `reset_av`).
+        #[cfg(debug_assertions)]
+        match std::env::var("OBSNEXT_LAYOUT").as_deref() {
+            Ok("obs") => STREAMLABS.store(false, std::sync::atomic::Ordering::Relaxed),
+            Ok("streamlabs") => STREAMLABS.store(true, std::sync::atomic::Ordering::Relaxed),
+            _ => {}
+        }
+        log_line(&format!(
+            "obs-next: libobs {version} from {} ({} layout)",
+            obs_dir.display(),
+            if STREAMLABS.load(std::sync::atomic::Ordering::Relaxed) { "Streamlabs" } else { "OBS Studio" }
+        ));
         // libobs looks for its effects in ../../data/libobs; Streamlabs'
         // sits in data/libobs next to it.
         let beside = obs_dir.join("data").join("libobs");
@@ -2549,11 +2566,33 @@ mod live {
             range: COLOR_RANGE.load(std::sync::atomic::Ordering::Relaxed),
             scale_type: SCALE_TYPE.load(std::sync::atomic::Ordering::Relaxed),
         };
+        let copy = video;
         match reset_video(video.leak_for_libobs()) {
             0 => Ok(()),
+            // Invalid parameters: libobs read our settings in the other
+            // layout (a Streamlabs fork we didn't recognise, or the other
+            // way round). It stops before starting anything, so try that.
+            OBS_VIDEO_INVALID_PARAM => {
+                let sl = !STREAMLABS.load(std::sync::atomic::Ordering::Relaxed);
+                STREAMLABS.store(sl, std::sync::atomic::Ordering::Relaxed);
+                log_line(&format!(
+                    "obs-next: libobs rejected the video settings; trying the {} layout",
+                    if sl { "Streamlabs" } else { "OBS Studio" }
+                ));
+                match reset_video(copy.leak_for_libobs()) {
+                    0 => Ok(()),
+                    code => {
+                        STREAMLABS.store(!sl, std::sync::atomic::Ordering::Relaxed);
+                        Err(format!("libobs couldn't start video (error {OBS_VIDEO_INVALID_PARAM}, then {code} with the other settings layout)"))
+                    }
+                }
+            }
             code => Err(format!("libobs couldn't start video (error {code})")),
         }
     }
+
+    /// `obs_reset_video`'s OBS_VIDEO_INVALID_PARAM.
+    const OBS_VIDEO_INVALID_PARAM: i32 = -3;
 
     fn adapter_index(luid: Option<(u32, i32)>) -> u32 {
         let Some((lo, hi)) = luid else { return 0 };

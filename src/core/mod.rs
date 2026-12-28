@@ -38,6 +38,7 @@ pub mod pad_models;
 pub mod pad_shape;
 pub mod plugin_host;
 pub mod plugin_runtime;
+pub mod projector_audio;
 pub mod secrets;
 pub mod stream_delay;
 pub mod trainer_overlay;
