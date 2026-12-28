@@ -1211,7 +1211,7 @@ fn native_sheet(source: &CaptureSource, selected: Option<u64>) -> Sheet {
 fn input_overlay_sheet(source: &CaptureSource) -> Sheet {
     use crate::core::global_input::std_pad;
     use crate::core::input_overlay::{
-        KeyboardPreset, OverlayLayout, OverlayStyle, View3D, PADDLE_OWN,
+        KeyboardPreset, Model3D, OverlayLayout, OverlayStyle, View3D, MODELS_3D, PADDLE_OWN,
     };
     use crate::core::pad_models::PadModel;
     use crate::plugin_protocol::ListItem;
@@ -1282,6 +1282,18 @@ fn input_overlay_sheet(source: &CaptureSource) -> Sheet {
         .into_iter()
         .map(|m| (m.label().to_string(), json!(m.key())))
         .collect();
+    // 3D: one entry per shape, the aim trainer's two, then the user's file.
+    let mut models3d: Vec<(String, Value)> = vec![
+        ("Aim Trainer PlayStation".to_string(), json!("trainer_ps")),
+        ("Aim Trainer Xbox".to_string(), json!("trainer_xbox")),
+    ];
+    let mut shown: Vec<PadModel> = MODELS_3D.to_vec();
+    if !shown.contains(&config.model) && config.shape3d() == Model3D::Built {
+        shown.push(config.model);
+    }
+    models3d.extend(shown.into_iter().map(|m| (m.label().to_string(), json!(m.key()))));
+    models3d.push(("Own model file…".to_string(), json!("file")));
+    let own_file = config.shape3d() == Model3D::File;
     let views = View3D::ALL
         .into_iter()
         .map(|v| (v.label().to_string(), json!(v.key())))
@@ -1342,7 +1354,8 @@ fn input_overlay_sheet(source: &CaptureSource) -> Sheet {
             PropKind::Text { mode: 0 },
         ),
         // Controller.
-        prop("model", "Controller model", is_pad, list(models)),
+        prop("model", "Controller model", is_pad && !three_d, list(models)),
+        prop("model3d", "Controller model", is_pad && three_d, list(models3d)),
         prop("pad", "Controller", is_pad, int_list(pads)),
     ];
     for (i, p) in spec.paddles.iter().enumerate() {
@@ -1361,19 +1374,19 @@ fn input_overlay_sheet(source: &CaptureSource) -> Sheet {
     props.extend([
         // 3D.
         prop("view", "Camera", three_d, list(views)),
-        prop("tilt", "Tilt with the left stick", three_d, PropKind::Bool),
+        prop("tilt", "Tilt with the left stick", three_d && is_pad, PropKind::Bool),
         prop("shadow", "Shadow underneath", three_d, PropKind::Bool),
-        prop("custom_body", "Own body colour", three_d && config.model_file.is_empty(), PropKind::Bool),
+        prop("custom_body", "Own body colour", three_d && is_pad && !own_file, PropKind::Bool),
         prop(
             "body_color",
             "Body colour",
-            three_d && config.body_color[3] > 0 && config.model_file.is_empty(),
+            three_d && is_pad && config.body_color[3] > 0 && !own_file,
             PropKind::Color { alpha: false },
         ),
         prop(
             "model_file",
-            "Own 3D model (.glb)",
-            three_d,
+            "Model file (.glb / .gltf)",
+            three_d && is_pad && own_file,
             PropKind::Path {
                 mode: 0,
                 filter: "3D models (*.glb *.gltf)".into(),
@@ -1394,8 +1407,8 @@ fn input_overlay_sheet(source: &CaptureSource) -> Sheet {
         ),
         prop(
             "trail",
-            "Movement pad (trail and speed)",
-            trainer && !is_pad && config.show_mouse,
+            if three_d { "Mouse trail" } else { "Movement pad (trail and speed)" },
+            (trainer || three_d) && !is_pad && config.show_mouse,
             PropKind::Bool,
         ),
         color("key_color", "Key colour", !trainer && !three_d),
@@ -1425,7 +1438,7 @@ fn input_overlay_sheet(source: &CaptureSource) -> Sheet {
                  own back and Fn buttons.",
             );
         }
-        if three_d {
+        if three_d && own_file {
             n.push_str(
                 "\n\nOwn 3D model: a .glb / .gltf lying flat (face up, the player's side \
                  toward +Z, as Blender exports). Parts move by name: a, b, x, y, lb, rb, lt, \

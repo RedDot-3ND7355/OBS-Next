@@ -147,7 +147,8 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     let auv = vec2<f32>(mix(part.label.x, part.label.z, i.uv.x), mix(part.label.y, part.label.w, i.uv.y));
     let a = textureSampleLevel(tex, samp, auv, 0.0).r;
     base = mix(base, part.label_color.rgb, a);
-    emis = emis + part.label_color.rgb * a * (0.3 + 2.2 * part.label_color.a);
+    // The print glows on its own (dark print on a lit key stays dark).
+    emis = mix(emis, part.label_color.rgb * (0.3 + 2.2 * part.label_color.a), a);
   }
   let v = normalize(g.eye.xyz - i.wpos);
   let metal = part.misc.x;
@@ -204,6 +205,8 @@ pub struct Renderer {
     meshes: Vec<Gpu>,
     /// 0: the label atlas; then the scene's images.
     textures: Vec<wgpu::BindGroup>,
+    /// Each label slot's atlas rectangle.
+    rects: Vec<[f32; 4]>,
     targets: Option<Targets>,
 }
 
@@ -435,7 +438,7 @@ impl Renderer {
                 ],
             })
         };
-        let (aw, ah, atlas) = label_atlas(font);
+        let (aw, ah, atlas, rects) = label_atlas(font, &scene.texts);
         textures.push(upload(aw, ah, wgpu::TextureFormat::R8Unorm, &atlas, 1));
         for img in &scene.images {
             textures.push(upload(
@@ -460,6 +463,7 @@ impl Renderer {
             part_layout,
             meshes,
             textures,
+            rects,
             targets: None,
         })
     }
@@ -552,7 +556,10 @@ impl Renderer {
                 f.extend_from_slice(&[p.zones[z][0], p.zones[z][1], p.zones[z][2], p.rough[z]]);
             }
             f.extend_from_slice(&[p.emissive[0], p.emissive[1], p.emissive[2], 0.0]);
-            let (rect, color, glow) = p.label.unwrap_or(([0.0; 4], [0.0; 3], 0.0));
+            let (rect, color, glow) = p
+                .label
+                .map(|(slot, c, g)| (self.rects.get(slot).copied().unwrap_or([0.0; 4]), c, g))
+                .unwrap_or(([0.0; 4], [0.0; 3], 0.0));
             f.extend_from_slice(&rect);
             f.extend_from_slice(&[color[0], color[1], color[2], glow]);
             let mode = if p.shadow {
@@ -727,11 +734,66 @@ fn part_buffer(
     (buffer, bg)
 }
 
-/// Face button symbols, one 64 px cell each (`Glyph` order), as coverage.
-fn label_atlas(font: Option<&ab_glyph::FontArc>) -> (u32, u32, Vec<u8>) {
+/// Draw `text` centred at (cx, cy), `size` px, into a coverage image `w`
+/// wide (clipped to the rectangle x0..x1, y0..y1).
+#[allow(clippy::too_many_arguments)]
+fn draw_text(
+    px: &mut [u8],
+    w: usize,
+    font: &ab_glyph::FontArc,
+    text: &str,
+    (cx, cy): (f32, f32),
+    size: f32,
+    (x0, y0, x1, y1): (i32, i32, i32, i32),
+) {
+    use ab_glyph::{Font as _, ScaleFont as _};
+    let sf = font.as_scaled(size);
+    let width: f32 = text.chars().map(|ch| sf.h_advance(font.glyph_id(ch))).sum();
+    let baseline = cy + (sf.ascent() + sf.descent()) / 2.0;
+    let mut x = cx - width / 2.0;
+    for ch in text.chars() {
+        let id = font.glyph_id(ch);
+        let glyph = id.with_scale_and_position(size, ab_glyph::point(x, baseline));
+        x += sf.h_advance(id);
+        if let Some(o) = font.outline_glyph(glyph) {
+            let b = o.px_bounds();
+            o.draw(|gx, gy, v| {
+                let px_x = b.min.x as i32 + gx as i32;
+                let px_y = b.min.y as i32 + gy as i32;
+                if (x0..x1).contains(&px_x) && (y0..y1).contains(&px_y) {
+                    let i = px_y as usize * w + px_x as usize;
+                    px[i] = px[i].max((v.clamp(0.0, 1.0) * 255.0) as u8);
+                }
+            });
+        }
+    }
+}
+
+/// The label atlas, as coverage: the symbols (one 64 px cell each, `Glyph`
+/// order) in the first row, then the scene's texts (keycaps, 48 px tall and
+/// as wide as their key's top). Returns it and each label's rectangle (u0,
+/// v0, u1, v1): the symbols', then the texts'.
+fn label_atlas(
+    font: Option<&ab_glyph::FontArc>,
+    texts: &[(String, f32)],
+) -> (u32, u32, Vec<u8>, Vec<[f32; 4]>) {
     const CELL: usize = 64;
+    const TEXT_H: usize = 48;
     let n = Glyph::ALL.len();
-    let (w, h) = (CELL * n, CELL);
+    let w = 1024usize.max(CELL * n);
+    // Lay the texts out in rows.
+    let mut places = Vec::with_capacity(texts.len());
+    let (mut x, mut y) = (0usize, CELL);
+    for (_, aspect) in texts {
+        let tw = ((TEXT_H as f32 * aspect.clamp(0.3, 12.0)).round() as usize).clamp(8, w);
+        if x + tw > w {
+            x = 0;
+            y += TEXT_H;
+        }
+        places.push((x, y, tw));
+        x += tw;
+    }
+    let h = if texts.is_empty() { CELL } else { y + TEXT_H };
     let mut px = vec![0u8; w * h];
     let seg = |p: (f32, f32), a: (f32, f32), b: (f32, f32)| {
         let (bax, bay) = (b.0 - a.0, b.1 - a.1);
@@ -739,9 +801,35 @@ fn label_atlas(font: Option<&ab_glyph::FontArc>) -> (u32, u32, Vec<u8>) {
         let t = ((pax * bax + pay * bay) / (bax * bax + bay * bay)).clamp(0.0, 1.0);
         ((pax - bax * t).powi(2) + (pay - bay * t).powi(2)).sqrt()
     };
+    let rect_line = |p: (f32, f32), x0: f32, y0: f32, x1: f32, y1: f32| {
+        let qx = (p.0 - (x0 + x1) / 2.0).abs() - (x1 - x0) / 2.0;
+        let qy = (p.1 - (y0 + y1) / 2.0).abs() - (y1 - y0) / 2.0;
+        let out = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0);
+        out.abs()
+    };
+    // The Xbox button's two strokes (quadratic curves), as polylines.
+    let curve = |a: (f32, f32), c: (f32, f32), b: (f32, f32)| -> Vec<(f32, f32)> {
+        (0..=12)
+            .map(|i| {
+                let t = i as f32 / 12.0;
+                let u = 1.0 - t;
+                (
+                    u * u * a.0 + 2.0 * u * t * c.0 + t * t * b.0,
+                    u * u * a.1 + 2.0 * u * t * c.1 + t * t * b.1,
+                )
+            })
+            .collect()
+    };
+    let c = CELL as f32 / 2.0;
+    let strokes = [
+        curve((c - 13.5, c - 15.0), (c, c - 2.0), (c + 13.5, c + 15.0)),
+        curve((c + 13.5, c - 15.0), (c, c - 2.0), (c - 13.5, c + 15.0)),
+    ];
+    let poly = |p: (f32, f32), pts: &[(f32, f32)]| {
+        pts.windows(2).map(|w| seg(p, w[0], w[1])).fold(f32::MAX, f32::min)
+    };
     for (gi, g) in Glyph::ALL.iter().enumerate() {
         let ox = gi * CELL;
-        let c = CELL as f32 / 2.0;
         let line = 3.4;
         let k = 15.0;
         let dist = |x: f32, y: f32| -> Option<f32> {
@@ -760,36 +848,41 @@ fn label_atlas(font: Option<&ab_glyph::FontArc>) -> (u32, u32, Vec<u8>) {
                     let d = (c + k * 1.1, c + k * 0.75);
                     seg(p, a, b).min(seg(p, b, d)).min(seg(p, d, a)) - line
                 }
+                Glyph::View => rect_line(p, c - 13.0, c - 10.0, c + 3.0, c + 4.0)
+                    .min(rect_line(p, c - 3.0, c - 4.0, c + 13.0, c + 10.0))
+                    - 2.0,
+                Glyph::Menu => [-9.0f32, 0.0, 9.0]
+                    .iter()
+                    .map(|dy| seg(p, (c - 13.0, c + dy), (c + 13.0, c + dy)))
+                    .fold(f32::MAX, f32::min)
+                    - 2.3,
+                Glyph::Guide => {
+                    let ring = (((x - c).powi(2) + (y - c).powi(2)).sqrt() - 22.0).abs() - 2.0;
+                    ring.min(poly(p, &strokes[0]) - 2.8).min(poly(p, &strokes[1]) - 2.8)
+                }
                 _ => return None,
             })
         };
         let letter = match g {
-            Glyph::A => Some('A'),
-            Glyph::B => Some('B'),
-            Glyph::X => Some('X'),
-            Glyph::Y => Some('Y'),
+            Glyph::A => Some("A"),
+            Glyph::B => Some("B"),
+            Glyph::X => Some("X"),
+            Glyph::Y => Some("Y"),
+            Glyph::PsLogo => Some("PS"),
             _ => None,
         };
-        if let Some(ch) = letter {
+        if let Some(t) = letter {
             let Some(font) = font else { continue };
-            use ab_glyph::{Font as _, ScaleFont as _};
-            let size = 46.0;
-            let sf = font.as_scaled(size);
-            let id = font.glyph_id(ch);
-            let adv = sf.h_advance(id);
-            let baseline = c + (sf.ascent() + sf.descent()) / 2.0;
-            let glyph = id.with_scale_and_position(size, ab_glyph::point(c - adv / 2.0, baseline));
-            if let Some(o) = font.outline_glyph(glyph) {
-                let b = o.px_bounds();
-                o.draw(|gx, gy, v| {
-                    let x = b.min.x as i32 + gx as i32;
-                    let y = b.min.y as i32 + gy as i32;
-                    if (0..CELL as i32).contains(&x) && (0..CELL as i32).contains(&y) {
-                        let i = y as usize * w + ox + x as usize;
-                        px[i] = px[i].max((v.clamp(0.0, 1.0) * 255.0) as u8);
-                    }
-                });
-            }
+            let size = if t.len() > 1 { 30.0 } else { 46.0 };
+            draw_text(
+                &mut px,
+                w,
+                font,
+                t,
+                (ox as f32 + c, c),
+                size,
+                (ox as i32, 0, (ox + CELL) as i32, CELL as i32),
+            );
             continue;
         }
         for y in 0..CELL {
@@ -801,5 +894,25 @@ fn label_atlas(font: Option<&ab_glyph::FontArc>) -> (u32, u32, Vec<u8>) {
             }
         }
     }
-    (w as u32, h as u32, px)
+    let (fw, fh) = (w as f32, h as f32);
+    let mut rects: Vec<[f32; 4]> = (0..n)
+        .map(|i| [(i * CELL) as f32 / fw, 0.0, ((i + 1) * CELL) as f32 / fw, CELL as f32 / fh])
+        .collect();
+    for ((text, _), &(x, y, tw)) in texts.iter().zip(&places) {
+        if let Some(font) = font {
+            let len = text.chars().count().max(1) as f32;
+            let size = (TEXT_H as f32 * 0.62).min(tw as f32 * 0.8 / (len * 0.62).max(1.0));
+            draw_text(
+                &mut px,
+                w,
+                font,
+                text,
+                (x as f32 + tw as f32 / 2.0, y as f32 + TEXT_H as f32 / 2.0),
+                size,
+                (x as i32, y as i32, (x + tw) as i32, (y + TEXT_H) as i32),
+            );
+        }
+        rects.push([x as f32 / fw, y as f32 / fh, (x + tw) as f32 / fw, (y + TEXT_H) as f32 / fh]);
+    }
+    (w as u32, h as u32, px, rects)
 }

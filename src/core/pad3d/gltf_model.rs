@@ -317,6 +317,7 @@ pub fn load(path: &Path) -> Result<Scene, String> {
             label: None,
             lit,
             base,
+            mouse: false,
         });
     }
     sc.finish();

@@ -170,7 +170,7 @@ impl OverlayStyle {
     pub fn label(self) -> &'static str {
         match self {
             OverlayStyle::Native => "OBS Next (flat)",
-            OverlayStyle::Model3D => "3D model (controllers)",
+            OverlayStyle::Model3D => "3D model",
             OverlayStyle::Trainer => "Aim Trainer",
         }
     }
@@ -247,6 +247,28 @@ impl View3D {
     }
 }
 
+/// Which 3D controller model: a built-in one (`model`), one of the aim
+/// trainer's, or the user's own file (`model_file`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Model3D {
+    Built,
+    TrainerPs,
+    TrainerXbox,
+    File,
+}
+
+/// The built-in models the 3D style lists (one per shape; the brands that
+/// share a shell stay in the flat style's list).
+pub const MODELS_3D: [PadModel; 7] = [
+    PadModel::XboxSeries,
+    PadModel::XboxElite2,
+    PadModel::XboxOne,
+    PadModel::Xbox360,
+    PadModel::DualSense,
+    PadModel::DualSenseEdge,
+    PadModel::DualShock4,
+];
+
 /// What a back paddle lights with: its own report (DualSense Edge), or the
 /// button it's mapped to (most paddles just send that button).
 pub const PADDLE_OWN: i32 = -1;
@@ -276,6 +298,9 @@ pub struct InputOverlayConfig {
     pub body_color: [u8; 4],
     /// 3D: a .glb / .gltf to use instead of the built-in model (empty: none).
     pub model_file: String,
+    /// 3D: which model (none: saved before there was a choice, so the file
+    /// if there is one).
+    pub model3d: Option<Model3D>,
     /// Aim Trainer style: the mouse movement pad (dot, trail, speed).
     pub trail: bool,
     /// Which controller (0: the first one connected).
@@ -308,6 +333,7 @@ impl Default for InputOverlayConfig {
             shadow: true,
             body_color: [0, 0, 0, 0],
             model_file: String::new(),
+            model3d: None,
             trail: true,
             pad: 0,
             scale: 1.5,
@@ -355,9 +381,27 @@ impl InputOverlayConfig {
         self
     }
 
-    /// The 3D style is for controllers: keyboards draw flat.
     pub fn draws_3d(&self) -> bool {
-        self.style == OverlayStyle::Model3D && self.layout.is_pad()
+        self.style == OverlayStyle::Model3D
+    }
+
+    /// Which 3D model is picked.
+    pub fn shape3d(&self) -> Model3D {
+        self.model3d.unwrap_or(if self.model_file.is_empty() {
+            Model3D::Built
+        } else {
+            Model3D::File
+        })
+    }
+
+    /// The 3D model choice as the Properties window's list value.
+    pub fn model3d_key(&self) -> &'static str {
+        match self.shape3d() {
+            Model3D::Built => self.model.key(),
+            Model3D::TrainerPs => "trainer_ps",
+            Model3D::TrainerXbox => "trainer_xbox",
+            Model3D::File => "file",
+        }
     }
 
     /// As settings for the Properties window (colours the OBS way,
@@ -382,6 +426,7 @@ impl InputOverlayConfig {
             "custom_body": self.body_color[3] > 0,
             "body_color": obs_color([self.body_color[0], self.body_color[1], self.body_color[2], 255]),
             "model_file": self.model_file,
+            "model3d": self.model3d_key(),
             "pad": self.pad,
             "scale": self.scale,
             "key_color": obs_color(self.key_color),
@@ -430,6 +475,36 @@ impl InputOverlayConfig {
         } else {
             [0, 0, 0, 0]
         };
+        // The flat style's model list and the 3D one: whichever changed.
+        let mut model = self.model;
+        let mut model3d = self.model3d;
+        if let Some(m) = str_of("model").and_then(PadModel::from_key) {
+            if m != self.model {
+                model = m;
+                model3d = Some(Model3D::Built);
+            }
+        }
+        if let Some(k) = str_of("model3d") {
+            if k != self.model3d_key() {
+                match k {
+                    "trainer_ps" => {
+                        model3d = Some(Model3D::TrainerPs);
+                        model = PadModel::DualShock4;
+                    }
+                    "trainer_xbox" => {
+                        model3d = Some(Model3D::TrainerXbox);
+                        model = PadModel::XboxSeries;
+                    }
+                    "file" => model3d = Some(Model3D::File),
+                    k => {
+                        if let Some(m) = PadModel::from_key(k) {
+                            model = m;
+                            model3d = Some(Model3D::Built);
+                        }
+                    }
+                }
+            }
+        }
         Self {
             style: str_of("style").map(OverlayStyle::from_key).unwrap_or(self.style),
             trail: bool_of("trail", self.trail),
@@ -440,9 +515,8 @@ impl InputOverlayConfig {
             show_keyboard: bool_of("show_keyboard", self.show_keyboard),
             show_mouse: bool_of("show_mouse", self.show_mouse),
             games: str_of("games").map(str::to_string).unwrap_or_else(|| self.games.clone()),
-            model: str_of("model")
-                .and_then(PadModel::from_key)
-                .unwrap_or(self.model),
+            model,
+            model3d,
             paddles,
             view: str_of("view").and_then(View3D::from_key).unwrap_or(self.view),
             tilt: bool_of("tilt", self.tilt),
@@ -926,6 +1000,41 @@ fn keyboard(e: &mut Vec<El>, preset: KeyboardPreset) -> (f32, f32) {
     }
 }
 
+/// A key of a keyboard preset, for the 3D style: where it is (key units),
+/// what it reads and lights with.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Cap {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub vk: u32,
+    pub label: &'static str,
+    pub private: bool,
+}
+
+/// A keyboard preset's keys and its size (units).
+pub(crate) fn keycaps(preset: KeyboardPreset) -> (Vec<Cap>, f32, f32) {
+    let mut e = Vec::new();
+    let (w, h) = keyboard(&mut e, preset);
+    let caps = e
+        .iter()
+        .filter_map(|el| match (el.shape, el.bind, el.mark) {
+            (Shape::Rect(x, y, kw, kh, _), Bind::Key(vk), Mark::Text(label)) => Some(Cap {
+                x: (x - 3.0 - MARGIN) / U,
+                y: (y - 3.0 - MARGIN) / U,
+                w: (kw + 6.0) / U,
+                h: (kh + 6.0) / U,
+                vk,
+                label,
+                private: el.private,
+            }),
+            _ => None,
+        })
+        .collect();
+    (caps, w, h)
+}
+
 fn layout(cfg: &InputOverlayConfig) -> Layout {
     if cfg.layout.is_pad() {
         return pad_layout(cfg);
@@ -1091,16 +1200,16 @@ fn pad_layout(cfg: &InputOverlayConfig) -> Layout {
 
 /// What the overlay shows right now (compared to skip redraws).
 #[derive(Debug, Default, Clone, PartialEq)]
-struct InputState {
+pub(crate) struct InputState {
     /// Held keys / mouse buttons (virtual-key bitset).
-    keys: [u64; 4],
-    pad: Option<Pad>,
+    pub keys: [u64; 4],
+    pub pad: Option<Pad>,
     /// Scrolling: -1 up, 1 down, 0 still.
-    wheel: i8,
+    pub wheel: i8,
     /// Movement dot offset, -80–80 each way.
-    motion: (i16, i16),
+    pub motion: (i16, i16),
     /// A game is in front (full keyboards light their letters).
-    game: bool,
+    pub game: bool,
 }
 
 impl InputState {
@@ -1112,7 +1221,7 @@ impl InputState {
 
 /// Turns the shared input into what this overlay draws: wheel flashes and
 /// a smoothed movement dot.
-struct Tracker {
+pub(crate) struct Tracker {
     pad: Option<usize>,
     /// Full keyboard: check whether a game is in front (with these extra
     /// program names).
@@ -1124,7 +1233,7 @@ struct Tracker {
 }
 
 impl Tracker {
-    fn new(config: &InputOverlayConfig) -> Self {
+    pub(crate) fn new(config: &InputOverlayConfig) -> Self {
         Self {
             pad: config.layout.is_pad().then_some(config.pad as usize),
             games: (!config.layout.is_pad() && config.show_keyboard && config.keyboard.is_full())
@@ -1138,7 +1247,7 @@ impl Tracker {
 
     /// Called every tick (~8 ms).
     /// `now`: when this frame will be shown; `dt`: seconds since the last.
-    fn read(&mut self, now: Instant, dt: f64) -> InputState {
+    pub(crate) fn read(&mut self, now: Instant, dt: f64) -> InputState {
         let snap = global_input::snapshot();
         let (dx, dy, dw) = match self.last {
             Some((mx, my, w)) => (snap.mx - mx, snap.my - my, snap.wheel - w),
@@ -1812,6 +1921,7 @@ mod tests {
         c.tilt = false;
         c.body_color = [10, 20, 30, 255];
         c.model_file = "C:\\pads\\mine.glb".into();
+        c.model3d = Some(Model3D::File);
         c.trail = false;
         c.pad = 2;
         c.pressed_color = [1, 2, 3, 4];
@@ -1819,6 +1929,18 @@ mod tests {
         base.model = PadModel::DualSenseEdge;
         let back = base.with_settings(&c.to_settings());
         assert_eq!(back, c);
+        // Saved before the 3D model choice: a file means the file.
+        let mut old = c.clone();
+        old.model3d = None;
+        assert_eq!(old.shape3d(), Model3D::File);
+        // Picking the aim trainer's PlayStation pad, then a built-in one.
+        let t = base.with_settings(&serde_json::json!({ "model3d": "trainer_ps" }));
+        assert_eq!((t.shape3d(), t.model), (Model3D::TrainerPs, PadModel::DualShock4));
+        let s = t.with_settings(&serde_json::json!({ "model3d": "xbox_one", "model": "dualshock4" }));
+        assert_eq!((s.shape3d(), s.model), (Model3D::Built, PadModel::XboxOne));
+        // The flat style's list changing takes over.
+        let f = s.with_settings(&serde_json::json!({ "model3d": "xbox_one", "model": "dualsense" }));
+        assert_eq!((f.shape3d(), f.model), (Model3D::Built, PadModel::DualSense));
         // Switching style swaps a default accent, keeps a custom one.
         let d = InputOverlayConfig::default();
         let t = d.with_settings(&serde_json::json!({ "style": "trainer" }));
